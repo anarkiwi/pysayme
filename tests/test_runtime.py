@@ -113,6 +113,12 @@ def fixture_rt(tmp_path, monkeypatch):
             "rtmods/ballast.py": "held = b'\\x01' * (96 << 20)\n",
             "rtmods/ballast2.py": "held = b'\\x01' * (96 << 20)\n",
             "rtmods/slow.py": "import time\ntime.sleep(0.5)\n",
+            "rtmods/stall.py": (
+                "import sys, time\n\ndef stall(x):\n"
+                "    sys.modules['rtmods.dep'] = None\n    time.sleep(60)\n"
+            ),
+            "rtmods/dep.py": "",
+            "rtmods/victim.py": "import rtmods.dep\n\ndef twice(x):\n    return 2 * x\n",
             "rtmods/spike.py": "import time\nx = b'\\x01' * (256 << 20)\ndel x\ntime.sleep(0.5)\n",
         },
     )
@@ -171,6 +177,41 @@ def test_workers_verdict_does_not_depend_on_a_childs_history():
     for order in (tasks, tasks[::-1], tasks[1:] + tasks[:1]):
         with runtime.Workers(runtime.module_exports, 1, memory=budget) as pool:
             assert dict(zip(order, pool.map(order, 30, progress=False))) == alone
+
+
+SEEN = []
+
+
+def remember(task):
+    """`task`'s name and the names of the tasks its child ran before it, after
+    sleeping its seconds."""
+    name, seconds = task
+    SEEN.append(name)
+    time.sleep(seconds)
+    return tuple(SEEN)
+
+
+def test_workers_history_does_not_depend_on_lane_speed():
+    names = ["a", "b", "c", "d", "e"]
+    got = []
+    for slow in names[:2]:
+        tasks = [(n, 0.5 if n == slow else 0.0) for n in names]
+        with runtime.Workers(remember, 2) as pool:
+            got.append(pool.map(tasks, 30, progress=False))
+    assert got[0] == got[1]
+    assert got[0][4] == ("a", "c", "e")
+
+
+def test_workers_retire_a_child_whose_task_failed(rt):
+    def task(module, name):
+        return ((str(rt), module, name), ((),), (("int",),), 0)
+
+    stall, victim = task("rtmods.stall", "stall"), task("rtmods.victim", "twice")
+    with runtime.Workers(probe.run, 1) as pool:
+        alone = pool.map([victim], 30, progress=False)[0]
+    with runtime.Workers(probe.run, 1) as pool:
+        got = pool.map([stall, victim], 30, progress=False)
+    assert alone is not None and got == [None, alone]
 
 
 @pytest.mark.usefixtures("rt")

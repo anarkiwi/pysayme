@@ -287,11 +287,19 @@ falls on it. A callable that times out, overruns its memory or kills its child i
 skipped, and a fresh child takes the next task.
 
 Children are reused, so a child carries the imports, memory and state of the tasks
-it ran before; which tasks those were depends on how the parallel lanes interleave.
-A task's verdict must not: a task that fails on a reused child runs again on a fresh
-one, and the fresh child's verdict stands. A reused child already over its budget is
-replaced before it is given a task. Each call gets fresh inputs, so in-place mutation
-cannot leak into later probes.
+it ran before. What a task yields must be the same from run to run:
+- lane `k` of `n` runs tasks `k, k + n, ...` in order on its own child, so what a
+  child has run before a task is fixed by the task list and `jobs`, not by which
+  lane finishes first;
+- a child whose task failed is ended, whether it was killed or answered no
+  fingerprint (an unresolvable target, or a call past `CALL_TIMEOUT`, which may
+  have been interrupted halfway through a lazy import and left a broken module in
+  `sys.modules`);
+- a task that fails on a reused child runs again on a fresh one, and the fresh
+  child's verdict stands;
+- a reused child already over its budget is replaced before it is given a task.
+
+Each call gets fresh inputs, so in-place mutation cannot leak into later probes.
 
 **Caching.** Library fingerprints are cached per distribution, next to its index
 and under the same key, as a dict from (path, binding, kind tuple) to fingerprint.
