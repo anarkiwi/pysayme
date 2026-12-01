@@ -160,16 +160,35 @@ def memory_total():
     return total
 
 
-def resident(pid):
-    """Resident bytes of process `pid`, 0 once it has gone."""
+def _status(pid, field):
     try:
         with open(f"/proc/{pid}/status", encoding="ascii") as f:
             for line in f:
-                if line.startswith("VmRSS:"):
+                if line.startswith(field):
                     return int(line.split()[1]) * 1024
     except OSError:
         pass
     return 0
+
+
+def resident(pid):
+    """Resident bytes of process `pid`, 0 once it has gone."""
+    return _status(pid, "VmRSS:")
+
+
+def peak(pid):
+    """Most resident bytes process `pid` has held since its start or its last
+    `reset_peak`, 0 once it has gone."""
+    return _status(pid, "VmHWM:")
+
+
+def reset_peak(pid):
+    """Start process `pid`'s `peak` again from its present resident memory."""
+    try:
+        with open(f"/proc/{pid}/clear_refs", "w", encoding="ascii") as f:
+            f.write("5")
+    except OSError:
+        pass
 
 
 def _serve(fn, home, conn):
@@ -192,10 +211,14 @@ def _serve(fn, home, conn):
 
 class Workers:
     """Spawned children, isolated from the caller's output, working directory and
-    thread pools, that run `fn` on tasks. A task whose child dies, overruns its
-    timeout or holds more than `memory` resident bytes yields None, and a fresh
-    child takes the next task. `memory` defaults to an even share of
-    `memory_total()` between the children and the caller."""
+    thread pools, that run `fn` on tasks. A task fails when its child dies,
+    overruns its timeout, reaches more than `memory` resident bytes while it runs,
+    or `fn` answers None; it then yields None, and its child, which may hold a half
+    done import or other broken state, is ended so a fresh child takes the next
+    task. A child reused from earlier tasks carries their imports and state, so a
+    task that fails in one runs again in a fresh child, whose verdict stands.
+    `memory` defaults to an even share of `memory_total()` between the children
+    and the caller."""
 
     def __init__(self, fn, jobs=1, memory=None):
         self.fn, self.jobs = fn, max(1, jobs or os.cpu_count() or 1)
@@ -205,7 +228,7 @@ class Workers:
             prefix="pysayme-"
         )
         self._lock = threading.Lock()
-        self._idle = []
+        self._idle = [None] * self.jobs
 
     def _start(self):
         recv, send = self._ctx.Pipe()
@@ -227,7 +250,7 @@ class Workers:
 
     def _wait(self, worker, seconds):
         """True once `worker` has answered within `seconds`; False if it has not, or
-        if its resident memory passes the budget first."""
+        if its peak resident memory passes the budget first."""
         deadline = time.monotonic() + seconds
         while True:
             left = deadline - time.monotonic()
@@ -235,8 +258,38 @@ class Workers:
                 return False
             if worker[1].poll(min(WATCH_S, left)):
                 return True
-            if resident(worker[0].pid) > self.memory:
+            if peak(worker[0].pid) > self.memory:
                 return False
+
+    def _attempt(self, worker, task, seconds):
+        """`(done, result)` of `task` on `worker`: done when it answered a result
+        other than None within `seconds` and its peak resident memory over the
+        task stayed in budget."""
+        pid = worker[0].pid
+        reset_peak(pid)
+        try:
+            worker[1].send(task)
+            if not self._wait(worker, seconds):
+                return False, None
+            out = worker[1].recv()
+        except (EOFError, OSError):
+            return False, None
+        return out is not None and peak(pid) <= self.memory, out
+
+    def _run(self, worker, task, seconds):
+        """`(worker or None, result)` of `task`, on `worker` if it is given and in
+        budget, else on a fresh child; a failure on a reused child is run again on a
+        fresh one."""
+        if worker is not None and resident(worker[0].pid) > self.memory:
+            self._stop(worker)
+            worker = None
+        fresh = worker is None
+        worker = worker or self._start()
+        done, out = self._attempt(worker, task, seconds)
+        if done:
+            return worker, out
+        self._stop(worker)
+        return (None, None) if fresh else self._run(None, task, seconds)
 
     @staticmethod
     def _stop(worker):
@@ -246,41 +299,24 @@ class Workers:
 
     def map(self, tasks, timeout, desc="work", progress=True, unit="task"):
         """[result or None] of each of `tasks`; `timeout` is seconds, or a function
-        of the task giving them."""
+        of the task giving them. Lane `k` of `n` runs tasks `k, k + n, ...` in turn
+        on its own child, so the tasks each child has run before a task are fixed
+        by the task list, not by how fast the lanes go."""
         tasks = list(tasks)
         out = [None] * len(tasks)
-        todo = iter(enumerate(tasks))
         limit = timeout if callable(timeout) else lambda _: timeout
         opts = {"desc": desc, "unit": unit, "leave": False, "file": sys.stderr}
+        n = min(self.jobs, len(tasks))
 
-        def lane(shown):
-            with self._lock:
-                worker = self._idle.pop() if self._idle else None
-                item = next(todo, None)
-            while item is not None:
-                worker = worker or self._start()
-                try:
-                    worker[1].send(item[1])
-                    done = self._wait(worker, limit(item[1]))
-                    if done:
-                        out[item[0]] = worker[1].recv()
-                except (EOFError, OSError):
-                    done = False
-                if not done:
-                    self._stop(worker)
-                    worker = None
+        def lane(k, shown):
+            worker = self._idle[k]
+            for i in range(k, len(tasks), n):
+                worker, out[i] = self._run(worker, tasks[i], limit(tasks[i]))
                 shown.update()
-                with self._lock:
-                    item = next(todo, None)
-            if worker is not None:
-                with self._lock:
-                    self._idle.append(worker)
+            self._idle[k] = worker
 
         with tqdm(total=len(tasks), disable=not progress, **opts) as shown:
-            lanes = [
-                threading.Thread(target=lane, args=(shown,))
-                for _ in range(min(self.jobs, len(tasks)))
-            ]
+            lanes = [threading.Thread(target=lane, args=(k, shown)) for k in range(n)]
             for t in lanes:
                 t.start()
             for t in lanes:
@@ -289,8 +325,9 @@ class Workers:
 
     def close(self):
         for worker in self._idle:
-            self._stop(worker)
-        self._idle = []
+            if worker is not None:
+                self._stop(worker)
+        self._idle = [None] * self.jobs
         self._home.cleanup()
 
     def __enter__(self):
