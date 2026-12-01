@@ -23,7 +23,7 @@ from tqdm import tqdm
 
 from . import extract, runtime
 
-INDEX_VERSION = 8
+INDEX_VERSION = 9
 SOURCE_SUFFIXES = (".py", ".pyi")
 PARALLEL_MIN_FILES = 64
 _SKIP_DIRS = frozenset(("tests", "test", "testing", "__pycache__"))

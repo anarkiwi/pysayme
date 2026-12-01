@@ -227,6 +227,28 @@ def test_fingerprint_gates():
     )
 
 
+def test_fingerprint_masks_whole_number_cuts_of_an_input():
+    arrays = [[probe.make(F, 0, 0, i)] for i in range(probe.N_PROBES)]
+    for cut in probe.near_identities(arrays[0][0]):
+        assert cut.dtype.kind in "if" and np.all(cut == np.round(cut))
+    for fn in (
+        lambda x: x.astype(np.int64),
+        np.floor,
+        lambda x: np.ceil(x).astype(np.int64),
+        np.rint,
+        lambda x: [np.trunc(x)],
+    ):
+        assert not probe.fingerprint([fn(a[0]) for a in arrays], arrays).exact_ok
+    for fn in (
+        lambda x: np.cumsum(x.astype(np.int64)),
+        lambda x: np.trunc(2 * x),
+        lambda x: x.astype(np.int64) + 1,
+    ):
+        assert probe.fingerprint([fn(a[0]) for a in arrays], arrays).exact_ok
+    assert not probe.near_identities(np.arange(4)) and not probe.near_identities(1.5)
+    assert not probe.near_identities(np.ones(1))
+
+
 def slow(n):
     time.sleep(n / 100)
     return n + 1

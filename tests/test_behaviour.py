@@ -10,9 +10,14 @@ from pysayme.cli import main
 
 LIB = {
     "behavelib/__init__.py": """
-        from ._impl import checksum, mean_a, mean_b, pick, ramp, square, unit
+        from ._impl import (
+            checksum, fill, int_cumsum, mean_a, mean_b, pick, ramp, square, unit
+        )
 
-        __all__ = ["checksum", "mean_a", "mean_b", "pick", "ramp", "square", "unit"]
+        __all__ = [
+            "checksum", "fill", "int_cumsum", "mean_a", "mean_b", "pick", "ramp",
+            "square", "unit",
+        ]
     """,
     "behavelib/_impl.py": '''
         import numpy as np
@@ -57,6 +62,14 @@ LIB = {
 
         def mean_b(x: np.ndarray) -> float:
             return float(np.sum(x) / len(x))
+
+
+        def fill(size: int, value: np.ndarray) -> np.ndarray:
+            return np.full_like(value, value, dtype=type(size))
+
+
+        def int_cumsum(x: np.ndarray) -> np.ndarray:
+            return np.cumsum(x.astype(np.int64))
     ''',
 }
 
@@ -123,6 +136,23 @@ PROJECT = {
             return text
 
 
+        def shares(want: int, have: np.ndarray) -> np.ndarray:
+            have = np.asarray(have, dtype=np.int64)
+            out, left = np.zeros_like(have), int(min(want, have.sum()))
+            for rest, at in enumerate(np.argsort(have, kind="stable")):
+                out[at] = min(have[at], left // (len(have) - rest))
+                left -= int(out[at])
+            return out
+
+
+        def running(x: np.ndarray) -> np.ndarray:
+            total, out = 0, []
+            for v in x:
+                total += int(v)
+                out.append(total)
+            return np.array(out)
+
+
         class Holder:
             @staticmethod
             def sq(n: int) -> int:
@@ -137,6 +167,7 @@ KEYS = {
     "app/calc.py:last -> behavelib:pick",
     "app/calc.py:normalise -> behavelib:unit",
     "app/calc.py:Holder.sq -> behavelib:square",
+    "app/calc.py:running -> behavelib:int_cumsum",
 }
 
 

@@ -245,8 +245,13 @@ area, also match.
 
 A fingerprint is the tuple of digests over the probes. It distinguishes a function
 only when at least two of its outputs are distinct, informative (a value, not an
-exception or an opaque object) and not equal to one of the call's inputs. This rule
-drops constant functions, exception-only ones and identities. It does not drop a
+exception or an opaque object) and not equal to one of the call's inputs, nor to
+a float array input of 2 or more elements cut to whole numbers (`np.trunc`,
+`np.floor`, `np.ceil` or `np.rint`, as floats or as int64). This rule drops
+constant functions, exception-only ones, identities, and casts of an input to
+integers, which any two functions that pass an array through `int64` share. It
+compares outputs to those exact values, so an output that is the cut array
+changed in any way (summed, scaled, shifted) still informs. It does not drop a
 transform that maps empty input to empty output.
 
 **Binding.** A library callable runs with its defaults. It also runs with one
@@ -300,6 +305,13 @@ it ran before. What a task yields must be the same from run to run:
 - a reused child already over its budget is replaced before it is given a task.
 
 Each call gets fresh inputs, so in-place mutation cannot leak into later probes.
+
+`tools/` holds the pool's debugging tools: `trace_workers.py` runs a pysayme
+command recording every task's child, outcome, memory and result digest;
+`compare_traces.py` lists the tasks whose results differ between traced runs;
+`replay_child.py` reruns one child's tasks in order in one process, naming why each
+fails; and `trace_figure.py` plots a phase's child memory against the budget and
+one child's results.
 
 **Caching.** Library fingerprints are cached per distribution, next to its index
 and under the same key, as a dict from (path, binding, kind tuple) to fingerprint.
