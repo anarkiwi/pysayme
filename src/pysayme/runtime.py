@@ -160,16 +160,35 @@ def memory_total():
     return total
 
 
-def resident(pid):
-    """Resident bytes of process `pid`, 0 once it has gone."""
+def _status(pid, field):
     try:
         with open(f"/proc/{pid}/status", encoding="ascii") as f:
             for line in f:
-                if line.startswith("VmRSS:"):
+                if line.startswith(field):
                     return int(line.split()[1]) * 1024
     except OSError:
         pass
     return 0
+
+
+def resident(pid):
+    """Resident bytes of process `pid`, 0 once it has gone."""
+    return _status(pid, "VmRSS:")
+
+
+def peak(pid):
+    """Most resident bytes process `pid` has held since its start or its last
+    `reset_peak`, 0 once it has gone."""
+    return _status(pid, "VmHWM:")
+
+
+def reset_peak(pid):
+    """Start process `pid`'s `peak` again from its present resident memory."""
+    try:
+        with open(f"/proc/{pid}/clear_refs", "w", encoding="ascii") as f:
+            f.write("5")
+    except OSError:
+        pass
 
 
 def _serve(fn, home, conn):
@@ -193,8 +212,11 @@ def _serve(fn, home, conn):
 class Workers:
     """Spawned children, isolated from the caller's output, working directory and
     thread pools, that run `fn` on tasks. A task whose child dies, overruns its
-    timeout or holds more than `memory` resident bytes yields None, and a fresh
-    child takes the next task. `memory` defaults to an even share of
+    timeout or reaches more than `memory` resident bytes while it runs yields
+    None, and a fresh child takes the next task. A child reused from earlier tasks
+    carries their imports and state, so a task that fails in one runs again in a
+    fresh child, whose verdict stands: what a task yields does not depend on which
+    tasks its child ran before. `memory` defaults to an even share of
     `memory_total()` between the children and the caller."""
 
     def __init__(self, fn, jobs=1, memory=None):
@@ -227,7 +249,7 @@ class Workers:
 
     def _wait(self, worker, seconds):
         """True once `worker` has answered within `seconds`; False if it has not, or
-        if its resident memory passes the budget first."""
+        if its peak resident memory passes the budget first."""
         deadline = time.monotonic() + seconds
         while True:
             left = deadline - time.monotonic()
@@ -235,8 +257,37 @@ class Workers:
                 return False
             if worker[1].poll(min(WATCH_S, left)):
                 return True
-            if resident(worker[0].pid) > self.memory:
+            if peak(worker[0].pid) > self.memory:
                 return False
+
+    def _attempt(self, worker, task, seconds):
+        """`(done, result)` of `task` on `worker`: done when it answered within
+        `seconds` and its peak resident memory over the task stayed in budget."""
+        pid = worker[0].pid
+        reset_peak(pid)
+        try:
+            worker[1].send(task)
+            if not self._wait(worker, seconds):
+                return False, None
+            out = worker[1].recv()
+        except (EOFError, OSError):
+            return False, None
+        return peak(pid) <= self.memory, out
+
+    def _run(self, worker, task, seconds):
+        """`(worker or None, result)` of `task`, on `worker` if it is given and in
+        budget, else on a fresh child; a failure on a reused child is run again on a
+        fresh one."""
+        if worker is not None and resident(worker[0].pid) > self.memory:
+            self._stop(worker)
+            worker = None
+        fresh = worker is None
+        worker = worker or self._start()
+        done, out = self._attempt(worker, task, seconds)
+        if done:
+            return worker, out
+        self._stop(worker)
+        return (None, None) if fresh else self._run(None, task, seconds)
 
     @staticmethod
     def _stop(worker):
@@ -258,17 +309,7 @@ class Workers:
                 worker = self._idle.pop() if self._idle else None
                 item = next(todo, None)
             while item is not None:
-                worker = worker or self._start()
-                try:
-                    worker[1].send(item[1])
-                    done = self._wait(worker, limit(item[1]))
-                    if done:
-                        out[item[0]] = worker[1].recv()
-                except (EOFError, OSError):
-                    done = False
-                if not done:
-                    self._stop(worker)
-                    worker = None
+                worker, out[item[0]] = self._run(worker, item[1], limit(item[1]))
                 shown.update()
                 with self._lock:
                     item = next(todo, None)

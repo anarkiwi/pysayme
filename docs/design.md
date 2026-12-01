@@ -276,13 +276,22 @@ Each call has `probe.CALL_TIMEOUT` (2 s, against probes of at most 64 elements),
 signalled by SIGALRM and raised as a `BaseException` so library `except Exception`
 blocks do not swallow it. C code that holds the interpreter past twice that is ended
 by faulthandler's C watchdog thread, which exits the child. Each task also has a
-parent-side deadline as a backstop. The parent also reads each child's resident
-memory while it waits, and ends a child that holds more than its budget
-(`child-memory`, by default an even share of the machine's or cgroup's memory
+parent-side deadline as a backstop. The parent restarts each child's peak resident
+memory (`VmHWM`, through `/proc/<pid>/clear_refs`) when it sends a task, reads it
+while it waits and again after the answer, and ends a child whose peak passes its
+budget (`child-memory`, by default an even share of the machine's or cgroup's memory
 between the children and the parent), so a probe that sizes an array from a
-nonsense argument cannot take the machine's memory. A callable that times out,
-overruns its memory or kills its child is skipped, and a fresh child takes the next task. Each call gets fresh
-inputs, so in-place mutation cannot leak into later probes.
+nonsense argument cannot take the machine's memory. Reading the peak rather than
+sampling the present memory means a short allocation counts whether or not a sample
+falls on it. A callable that times out, overruns its memory or kills its child is
+skipped, and a fresh child takes the next task.
+
+Children are reused, so a child carries the imports, memory and state of the tasks
+it ran before; which tasks those were depends on how the parallel lanes interleave.
+A task's verdict must not: a task that fails on a reused child runs again on a fresh
+one, and the fresh child's verdict stands. A reused child already over its budget is
+replaced before it is given a task. Each call gets fresh inputs, so in-place mutation
+cannot leak into later probes.
 
 **Caching.** Library fingerprints are cached per distribution, next to its index
 and under the same key, as a dict from (path, binding, kind tuple) to fingerprint.

@@ -110,6 +110,10 @@ def fixture_rt(tmp_path, monkeypatch):
             "rtmods/bad.py": "raise ImportError('no')\n",
             "rtmods/noisy.py": "print('noise')\nimport sys\nprint('x', file=sys.stderr)\n",
             "rtmods/hog.py": "import time\nheld = b'\\x01' * (1 << 30)\ntime.sleep(60)\n",
+            "rtmods/ballast.py": "held = b'\\x01' * (96 << 20)\n",
+            "rtmods/ballast2.py": "held = b'\\x01' * (96 << 20)\n",
+            "rtmods/slow.py": "import time\ntime.sleep(0.5)\n",
+            "rtmods/spike.py": "import time\nx = b'\\x01' * (256 << 20)\ndel x\ntime.sleep(0.5)\n",
         },
     )
     monkeypatch.syspath_prepend(str(path))
@@ -148,9 +152,43 @@ def test_workers_end_a_child_past_its_memory():
         assert time.monotonic() - start < 30
 
 
+def child_budget(extra):
+    """`extra` bytes over what an idle child that has run one task holds."""
+    with runtime.Workers(runtime.module_exports, 1) as pool:
+        pool.map(["rtmods"], 30, progress=False)
+        return runtime.resident(pool._idle[0][0].pid) + extra  # pylint: disable=W0212
+
+
+@pytest.mark.usefixtures("rt")
+def test_workers_verdict_does_not_depend_on_a_childs_history():
+    tasks = ["rtmods.ballast", "rtmods.ballast2", "rtmods.slow"]
+    budget = child_budget(144 << 20)
+    alone = {}
+    for t in tasks:
+        with runtime.Workers(runtime.module_exports, 1, memory=budget) as pool:
+            alone[t] = pool.map([t], 30, progress=False)[0]
+    assert None not in alone.values()
+    for order in (tasks, tasks[::-1], tasks[1:] + tasks[:1]):
+        with runtime.Workers(runtime.module_exports, 1, memory=budget) as pool:
+            assert dict(zip(order, pool.map(order, 30, progress=False))) == alone
+
+
+@pytest.mark.usefixtures("rt")
+def test_workers_judge_a_tasks_peak_not_a_sample(monkeypatch):
+    monkeypatch.setattr(runtime, "WATCH_S", 10.0)
+    budget = child_budget(144 << 20)
+    with runtime.Workers(runtime.module_exports, 1, memory=budget) as pool:
+        assert pool.map(["rtmods.spike", "rtmods"], 30, progress=False)[0] is None
+    with runtime.Workers(runtime.module_exports, 1, memory=1 << 40) as pool:
+        assert pool.map(["rtmods.spike"], 30, progress=False)[0] is not None
+
+
 def test_memory_reading(tmp_path):
     assert runtime.resident(os.getpid()) > 0
     assert runtime.resident(2**22 + 1) == 0
+    assert runtime.peak(os.getpid()) >= runtime.resident(os.getpid()) > 0
+    assert runtime.peak(2**22 + 1) == 0
+    runtime.reset_peak(2**22 + 1)
     assert (
         0
         < runtime.memory_total()
