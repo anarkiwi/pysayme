@@ -22,8 +22,8 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --group dev
-      - run: uv run black --check src tests
-      - run: uv run pylint src tests
+      - run: uv run black --check src tests tools
+      - run: uv run pylint src tests tools
 
   test:
     runs-on: ubuntu-latest

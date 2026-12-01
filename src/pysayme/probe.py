@@ -465,10 +465,30 @@ class Fingerprint(NamedTuple):
     scale_ok: bool
 
 
+ROUNDINGS = (np.trunc, np.floor, np.ceil, np.rint)
+
+
+def near_identities(x):
+    """What `x` is when passed through cut to whole numbers: each of `ROUNDINGS`
+    of a float array of 2 or more elements, as floats and as int64; none for
+    anything else."""
+    if not isinstance(x, np.ndarray) or x.dtype.kind != "f" or x.size < 2:
+        return []
+    whole = [r(x) for r in ROUNDINGS]
+    return whole + [w.astype(np.int64) for w in whole]
+
+
+def _passed_through(args, scale):
+    return frozenset(
+        digest(v, scale)[0] for a in args for v in (a, *near_identities(a))
+    )
+
+
 def fingerprint(outputs, inputs):
     """Fingerprint of `outputs` given each probe's `inputs`. It distinguishes when,
-    with inputs passed through masked, 2+ distinct outputs inform, and two probes
-    whose inputs differ only in array values give different outputs."""
+    with inputs passed through masked (unchanged, or a float array cut to whole
+    numbers), 2+ distinct outputs inform, and two probes whose inputs differ only
+    in array values give different outputs."""
     shapes = [
         tuple(np.shape(a) if isinstance(a, np.ndarray) else digest(a) for a in args)
         for args in inputs
@@ -478,7 +498,7 @@ def fingerprint(outputs, inputs):
     ]
     parts = []
     for scale in (False, True):
-        masks = [frozenset(digest(a, scale)[0] for a in args) for args in inputs]
+        masks = [_passed_through(args, scale) for args in inputs]
         seen = [digest(o, scale, m) for o, m in zip(outputs, masks)]
         useful = {d for d, ok in seen if ok}
         varies = not pairs or any(seen[i][0] != seen[j][0] for i, j in pairs)
