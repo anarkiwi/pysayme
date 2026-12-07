@@ -23,7 +23,7 @@ from tqdm import tqdm
 
 from . import extract, runtime
 
-INDEX_VERSION = 9
+INDEX_VERSION = 10
 SOURCE_SUFFIXES = (".py", ".pyi")
 PARALLEL_MIN_FILES = 64
 _SKIP_DIRS = frozenset(("tests", "test", "testing", "__pycache__"))
@@ -97,9 +97,10 @@ class Index(NamedTuple):
     key: str | None
 
 
-def index_file(entry, min_shingles=12, k=extract.K):
+def index_file(entry, min_shingles=12, k=extract.K, detail=False):
     """(functions, constants, [Module]) of one (path, display, module) entry; a
-    ``.pyi`` stub contributes its Module record only."""
+    ``.pyi`` stub contributes its Module record only. `detail` as in
+    extract.functions."""
     path, display, module = entry
     tree = extract.parse(path)
     if tree is None:
@@ -109,7 +110,7 @@ def index_file(entry, min_shingles=12, k=extract.K):
     if path.suffix == ".pyi":
         return [], [], info
     return (
-        extract.functions(tree, display, module, min_shingles, k),
+        extract.functions(tree, display, module, min_shingles, k, detail),
         extract.constants(tree, display, module),
         info,
     )
@@ -119,10 +120,12 @@ def _index_star(args):
     return index_file(*args)
 
 
-def index_each(entries, desc, jobs=None, min_shingles=12, k=extract.K, progress=True):
+def index_each(
+    entries, desc, jobs=None, min_shingles=12, k=extract.K, progress=True, detail=False
+):
     """index_file() of each of `entries`, in one process pool when many."""
     jobs = jobs or os.cpu_count() or 1
-    work = [(e, min_shingles, k) for e in entries]
+    work = [(e, min_shingles, k, detail) for e in entries]
     opts = {"desc": desc, "unit": "file", "total": len(work), "leave": False}
     opts.update(file=sys.stderr, disable=not progress)
     if jobs > 1 and len(work) >= PARALLEL_MIN_FILES:
@@ -142,9 +145,11 @@ def _concat(results):
     return funcs, consts, mods
 
 
-def index_files(entries, desc, jobs=None, min_shingles=12, k=extract.K, progress=True):
+def index_files(
+    entries, desc, jobs=None, min_shingles=12, k=extract.K, progress=True, detail=False
+):
     """Concatenated (functions, constants, Modules) of `entries`."""
-    return _concat(index_each(entries, desc, jobs, min_shingles, k, progress))
+    return _concat(index_each(entries, desc, jobs, min_shingles, k, progress, detail))
 
 
 def cache_dir():
@@ -340,6 +345,12 @@ def _publish(items, best):
 def indexes(dists, **kw):
     """Index of each installed distribution of `dists`; names not installed are
     warned and skipped."""
+    return list(indexes_by_name(dists, **kw).values())
+
+
+def indexes_by_name(dists, **kw):
+    """{name: Index} of each installed distribution of `dists`, in order; names not
+    installed are warned and skipped."""
     found = []
     for name in dists:
         entries = dist_files(name)
@@ -347,7 +358,7 @@ def indexes(dists, **kw):
             warnings.warn(f"pysayme: distribution {name!r} is not installed")
         else:
             found.append((name, entries))
-    return build(found, **kw)
+    return dict(zip((n for n, _ in found), build(found, **kw)))
 
 
 def naming(idx):

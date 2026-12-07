@@ -1,4 +1,4 @@
-"""The worker-pool trace tools: trace, compare, replay and figure."""
+"""The debugging tools: worker-pool traces, report comparison, pair explanation."""
 
 import subprocess
 import sys
@@ -6,13 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from conftest import write_tree
+from conftest import UNRELATED, write_tree
 from pysayme import probe, runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 # pylint: disable=wrong-import-position,wrong-import-order,import-error
+import compare_reports
 import compare_traces
+import explain_pair
 import replay_child
 import trace_figure
 import trace_workers
@@ -90,3 +92,39 @@ def test_trace_figure(traced, tmp_path):
     assert trace_figure.main(args + [str(pid)]) == 0
     assert out.stat().st_size > 0
     assert trace_figure.main(args) == 0
+
+
+def test_compare_reports(project, capsys):
+    (project / "proj" / "other.py").write_text(UNRELATED.replace("unrelated(", "o("))
+    src = Path(__file__).resolve().parents[1] / "src"
+    got = compare_reports.report(src, project)
+    assert "proj/mod.py:unrelated -> proj/other.py:o" in got["found"]
+    assert got["dists"] == ["fakelib"] and got["allow"] == []
+    old = {"found": {"a": "", "b": ""}, "allow": ["a", "x"], "dists": ["d", "e"]}
+    new = {"found": {"b": "", "c": ""}, "allow": ["a", "x"], "dists": ["e"]}
+    assert compare_reports.compare(old, new) == {
+        "dropped": ["a"],
+        "added": ["c"],
+        "stale before": ["x"],
+        "stale now": ["a", "x"],
+        "dists dropped": ["d"],
+    }
+    assert compare_reports.main([str(src), str(src), str(project)]) == 0
+    assert "dropped (0):" in capsys.readouterr().out
+
+
+def test_explain_pair(tmp_path, capsys):
+    body = "    return _fmt(x, width=80, sep=' | ', pad='.', head=True, tail=K)\n"
+    write_tree(
+        tmp_path,
+        {
+            "a.py": "def f(x):\n" + body + "def _fmt(x, **kw):\n    return x\n",
+            "b.py": "def g(x):\n" + body.replace("K", "f(x)"),
+        },
+    )
+    out = explain_pair.explain(tmp_path, "a.py:f -> b.py:g")
+    assert out[0].startswith("sizes ") and out[2] == "g calls f: True"
+    assert out[3].startswith("cut ['_fmt']: ")
+    assert out[4].startswith("shared callee _fmt (project: True) sites 1 1")
+    assert explain_pair.main(["a.py:f -> b.py:g", "--base", str(tmp_path)]) == 0
+    assert "f calls g: False" in capsys.readouterr().out

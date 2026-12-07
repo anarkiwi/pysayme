@@ -31,7 +31,7 @@ def tree(src):
 
 def test_vocabulary():
     names, consts = semantic.vocabulary([tree(LIB)])
-    assert {"MAGIC", "SMALL", "outer", "inner", "Box", "cached", "NAME"} <= names
+    assert {"MAGIC", "outer", "inner", "Box", "cached", "NAME"} <= names
     assert "len" not in names and "x" not in names
     assert consts == {0xCAFE: {"MAGIC"}}
 

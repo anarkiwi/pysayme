@@ -228,15 +228,17 @@ def write_tree(root, files):
     return root
 
 
-def install(site, name, files):
-    """Write distribution `name`'s `files` and its dist-info under `site`."""
+def install(site, name, files, requires=()):
+    """Write distribution `name`'s `files` and its dist-info, requiring
+    `requires`, under `site`."""
     write_tree(site, files)
-    info = Path(site, f"{name}-1.0.dist-info")
+    info = Path(site, f"{name.replace('-', '_')}-1.0.dist-info")
     info.mkdir()
+    needs = "".join(f"Requires-Dist: {r}\n" for r in requires)
     info.joinpath("METADATA").write_text(
-        f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n", "utf-8"
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n{needs}", "utf-8"
     )
-    record = [f"{rel},," for rel in files] + [f"{name}-1.0.dist-info/METADATA,,"]
+    record = [f"{rel},," for rel in files] + [f"{info.name}/METADATA,,"]
     info.joinpath("RECORD").write_text("\n".join(record) + "\n", "utf-8")
     return Path(site)
 

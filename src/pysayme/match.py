@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import sparse
 
-from .extract import Func
+from .extract import Func, trivial
 
 COPY = 0.45
 INLINED = 0.70
@@ -158,6 +158,19 @@ def _rivals(pi, li, library, n, callees=True):
     return np.bincount(pairs, minlength=n)
 
 
+def _calls(caller, target):
+    return bool(caller.calls) and target.name in caller.calls
+
+
+def _in_scope(pi, li, scope):
+    """Pairs whose project side is wide or whose library side is in scope:
+    `scope` is (bool per project item, bool per library item), or None."""
+    if scope is None:
+        return np.ones(len(pi), bool)
+    wide, narrow = (np.asarray(x, bool) for x in scope)
+    return wide[pi] | narrow[li]
+
+
 def find(
     project,
     library,
@@ -167,19 +180,26 @@ def find(
     private=False,
     ambiguous=False,
     jobs=1,
+    scope=None,
 ):
     """Best library match of each project Func that has one, best score first.
 
     *copy*: shingle-set Jaccard >= `copy`. *inlined*: a share >= `inlined` of a
     library function's shingles (it having >= `min_inlined`) is in the project one.
-    Only public matches unless `private`; only unambiguous ones unless `ambiguous`."""
+    Only public, unambiguous (unless `private`, `ambiguous`) pairs in `scope`
+    (_in_scope) whose project side does not call the library side."""
     if not project or not library:
         return []
     pi, li, is_inl, score = _join(project, library, copy, inlined, min_inlined, jobs)
+    keep = _in_scope(pi, li, scope)
+    pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
     rivals = _rivals(pi, li, library, len(project))
+    keep = np.fromiter(
+        (not _calls(project[i], library[j]) for i, j in zip(pi, li)), bool, len(pi)
+    )
     if not private:
-        public = np.fromiter((f.public for f in library), bool, len(library))[li]
-        pi, li, is_inl, score = pi[public], li[public], is_inl[public], score[public]
+        keep &= np.fromiter((f.public for f in library), bool, len(library))[li]
+    pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
     order = np.lexsort((li, -score, ~is_inl, pi))
     rows, first = np.unique(pi[order], return_index=True)
     first = order[first]
@@ -206,6 +226,51 @@ def _nested(funcs, pi, li):
     return out
 
 
+def _without(f, callees):
+    """`f`'s shingles less those only its calls to `callees` hold."""
+    held = [f.calls[c][1] for c in callees]
+    return np.setdiff1d(f.shingles, np.concatenate(held))
+
+
+def _shared_call(a, b, inl, defined, thresholds):
+    """Whether what (a, b) share is their calls to project functions (`defined`)
+    both call, one of them at a single site: cut from both, they leave less than
+    `min_shingles`, or under half the shared shingles and no longer qualify. `b` is
+    the inlined side when `inl`; `thresholds` is (copy, inlined, min_shingles)."""
+    copy, inlined, min_shingles = thresholds
+    cut = [
+        c
+        for c in set(a.calls or ()) & set(b.calls or ()) & defined
+        if min(a.calls[c][0], b.calls[c][0]) == 1
+    ]
+    if not cut:
+        return False
+    ra, rb = _without(a, cut), _without(b, cut)
+    if min(len(ra), len(rb)) < min_shingles:
+        return True
+    was = len(np.intersect1d(a.shingles, b.shingles, assume_unique=True))
+    both = len(np.intersect1d(ra, rb, assume_unique=True))
+    if 2 * both >= was:
+        return False
+    if inl:
+        return both < inlined * len(rb)
+    return both < copy * (len(ra) + len(rb) - both)
+
+
+def _related(funcs, pi, li, is_inl, defined, thresholds):
+    """Mask of the pairs that stay copies: neither side calls the other, and what
+    they share is not a call to one project function (_shared_call)."""
+    keep = np.ones(len(pi), bool)
+    for n, (i, j) in enumerate(zip(pi, li)):
+        a, b = funcs[i], funcs[j]
+        keep[n] = not (
+            _calls(a, b)
+            or _calls(b, a)
+            or _shared_call(a, b, is_inl[n], defined, thresholds)
+        )
+    return keep
+
+
 def find_self(
     funcs,
     copy=COPY,
@@ -213,17 +278,23 @@ def find_self(
     min_inlined=MIN_INLINED,
     ambiguous=False,
     jobs=1,
+    defined=None,
+    min_shingles=12,
 ):
     """Project Funcs duplicating other project Funcs, by path then qualname.
 
-    One self-join: each copy pair once, each inlined pair as (helper, inliner). Only
-    pairs whose copying sides each match one shape, unless `ambiguous`."""
+    One self-join: each copy pair once, each inlined pair as (helper, inliner), whose
+    copying sides each match one shape unless `ambiguous`, and that pass _related
+    (`defined` names project functions; by default the Funcs' own names)."""
     if not funcs:
         return []
     pi, li, is_inl, score = _join(funcs, funcs, copy, inlined, min_inlined, jobs)
     keep = ~_nested(funcs, pi, li)
     pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
     rivals = _rivals(pi, li, funcs, len(funcs), callees=False)
+    defined = {f.name for f in funcs} if defined is None else set(defined)
+    keep = _related(funcs, pi, li, is_inl, defined, (copy, inlined, min_shingles))
+    pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
     rank = np.empty(len(funcs), np.int64)
     rank[np.lexsort(([f.qualname for f in funcs], [f.path for f in funcs]))] = (
         np.arange(len(funcs))
@@ -274,23 +345,32 @@ def _name(c):
     return c.qualname.rsplit(":", 1)[-1]
 
 
-def find_constants(project, library, private=False):
+def find_constants(project, library, private=False, scope=None):
     """(project Const, library Const) pairs: the same public name bound to the same
-    value, or the same collection of 3+ items (not a range) under any name."""
+    value, or the same collection of 3+ items (not a range) under any name. Values
+    that carry no information (extract.trivial) never match; with `scope` (as in
+    _in_scope) only pairs in scope do."""
+    wide, narrow = scope or ([True] * len(project), [True] * len(library))
     by_name, by_value = defaultdict(list), defaultdict(list)
-    for c in library:
+    for c, ok in zip(library, narrow):
         name = _name(c)
         if not private and (name.startswith("_") or not c.public):
             continue
+        if trivial(c.value, name):
+            continue
         v = canonical(c.value)
-        by_name[name, v].append(c)
+        by_name[name, v].append((c, ok))
         if isinstance(c.value, (tuple, dict)) and len(c.value) >= 3:
             if not _progression(c.value):
-                by_value[v].append(c)
+                by_value[v].append((c, ok))
     out = []
-    for c in project:
+    for c, any_ok in zip(project, wide):
+        if trivial(c.value, _name(c)):
+            continue
         v = canonical(c.value)
-        hits = by_name.get((_name(c), v)) or by_value.get(v)
-        if hits:
-            out.append((c, hits[0]))
+        for table, key in ((by_name, (_name(c), v)), (by_value, v)):
+            hits = [lib for lib, ok in table.get(key, ()) if any_ok or ok]
+            if hits:
+                out.append((c, hits[0]))
+                break
     return out

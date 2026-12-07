@@ -159,9 +159,10 @@ def _joins(lib):
     return exact, scale
 
 
-def _hits(fps, exact, scale):
+def _hits(fps, exact, scale, allowed=None):
     """(scale?, [(path, binding, kinds)]) of a project function's fingerprints:
-    exact matches, else scale-normalised ones."""
+    exact matches, else scale-normalised ones; only library paths in `allowed`
+    unless it is None."""
     for is_scale, table in ((False, exact), (True, scale)):
         hits = [
             (path, binding, kinds)
@@ -170,6 +171,7 @@ def _hits(fps, exact, scale):
             for path, binding in table.get(
                 (kinds, fp.scale if is_scale else fp.exact), ()
             )
+            if allowed is None or path in allowed
         ]
         if hits:
             return is_scale, sorted(hits, key=_order)
@@ -181,10 +183,6 @@ def _order(hit):
     return path.count("."), path, len(binding), repr(hit)
 
 
-def _name(path):
-    return path.rsplit(":", 1)[-1].rsplit(".", 1)[-1]
-
-
 def _agree(a, b, is_scale):
     if a is None or b is None:
         return False
@@ -194,12 +192,19 @@ def _agree(a, b, is_scale):
 
 
 def find(
-    project, idx, jobs=None, cache=True, ambiguous=False, progress=True, memory=None
+    project,
+    idx,
+    jobs=None,
+    cache=True,
+    ambiguous=False,
+    progress=True,
+    memory=None,
+    scope=None,
 ):
     """Findings of the project Candidates whose fingerprints join library callables
-    of a single name (several if `ambiguous`) that agree with them again on fresh
-    probes; a function that calls a callable it behaves like is a wrapper. A probe
-    whose child holds more than `memory` resident bytes gives no fingerprint."""
+    of one name (several if `ambiguous`), agreeing again on fresh probes; callers of
+    a callable they behave like are wrappers. Probes over `memory` bytes give none;
+    `scope`, given a Candidate, names the library paths it may match (None: any)."""
     demand = sorted({t for c in project for t in c.tuples})
     with runtime.Workers(probe.run, jobs, memory) as pool:
         lib = library_fingerprints(idx, demand, pool, cache, progress)
@@ -208,8 +213,9 @@ def find(
         exact, scale = _joins(lib)
         pending = []
         for c, fps in zip(project, got):
-            is_scale, hits = _hits(fps or {}, exact, scale)
-            names = {_name(h[0]) for h in hits}
+            allowed = scope(c) if scope else None
+            is_scale, hits = _hits(fps or {}, exact, scale, allowed)
+            names = {extract.short_name(h[0]) for h in hits}
             if not names or names & c.names:
                 continue
             if len(names) == 1 or ambiguous:

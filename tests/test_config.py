@@ -4,7 +4,7 @@ from textwrap import dedent
 
 import pytest
 
-from conftest import write_tree
+from conftest import install, write_tree
 from pysayme import config, load_config
 
 
@@ -78,7 +78,7 @@ def pyproject(tmp_path, text):
             [tool.pysayme]
             """,
             {"requirements.txt": "rr\n"},
-            ["fakelib", "pytest"],
+            ["fakelib"],
         ),
         (
             """
@@ -131,3 +131,125 @@ def test_unknown_keys(tmp_path, key):
     path = pyproject(tmp_path, f"[tool.pysayme]\n{key} = 1\n")
     with pytest.raises(ValueError, match=key):
         load_config(path)
+
+
+@pytest.fixture(name="env")
+def fixture_env(site):
+    """Installed: fakelib, down (requires proj), further (requires down), extra-only
+    (requires proj only in an extra), pytest-fake, and a copy named pysayme."""
+    install(site, "down", {"down/__init__.py": ""}, ["proj>=1"])
+    install(site, "further", {"further/__init__.py": ""}, ["down"])
+    install(site, "extra-only", {"extra_only/__init__.py": ""}, ['proj; extra == "x"'])
+    install(site, "pytest-fake", {"pytest_fake/__init__.py": ""})
+    install(site, "pysayme-fake", {"pysayme_fake/__init__.py": ""})
+    return site
+
+
+def test_dependents(env):
+    assert config.dependents("proj") == {"down", "further"}
+    assert config.dependents("Down") == {"further"}
+    assert config.dependents(None) == set() and config.dependents("fakelib") == set()
+    assert env.is_dir()
+
+
+SCOPED = """
+    [project]
+    name = "proj"
+    dependencies = ["fakelib>=1"]
+    [project.optional-dependencies]
+    dev = ["pytest-fake", "down", "further", "extra-only", "missing-pysayme"]
+    plot = ["pysayme-fake"]
+    [tool.pysayme]
+    """
+
+
+@pytest.mark.usefixtures("env")
+@pytest.mark.parametrize(
+    "extra, dists, runtime, optional",
+    [
+        (
+            "",
+            ["fakelib", "extra-only", "pysayme-fake"],
+            ["fakelib"],
+            ["extra-only", "pysayme-fake"],
+        ),
+        (
+            'tool-dists = []\nextra-dists = ["down"]',
+            ["fakelib", "pytest-fake", "extra-only", "pysayme-fake", "down"],
+            ["fakelib"],
+            ["pytest-fake", "down", "extra-only", "pysayme-fake"],
+        ),
+        (
+            'ignore-dists = ["fakelib"]',
+            ["extra-only", "pysayme-fake"],
+            [],
+            ["extra-only", "pysayme-fake"],
+        ),
+        (
+            'dists = ["fakelib", "down", "pytest-fake"]',
+            ["fakelib", "pytest-fake"],
+            None,
+            [],
+        ),
+        (
+            'tool-dists = ["pysayme-*"]',
+            ["fakelib", "pytest-fake", "extra-only"],
+            ["fakelib"],
+            ["pytest-fake", "extra-only"],
+        ),
+    ],
+)
+def test_scoped_discovery(tmp_path, extra, dists, runtime, optional):
+    cfg = load_config(pyproject(tmp_path, SCOPED + extra))
+    assert (cfg.dists, cfg.runtime, cfg.optional) == (dists, runtime, optional)
+    assert cfg.project["name"] == "proj"
+
+
+@pytest.mark.usefixtures("env")
+def test_tool_dist_kept_when_runtime(tmp_path):
+    text = '[project]\ndependencies = ["pytest-fake", "pysayme"]\n[tool.pysayme]\n'
+    cfg = load_config(pyproject(tmp_path, text))
+    assert (cfg.dists, cfg.runtime) == (["pytest-fake"], ["pytest-fake"])
+    text = '[tool.pysayme]\nrequirements = "r.txt"\n'
+    (tmp_path / "r.txt").write_text("pytest-fake\nfakelib\n")
+    cfg = load_config(pyproject(tmp_path, text))
+    assert (cfg.dists, cfg.runtime) == (["fakelib"], None)
+
+
+@pytest.mark.parametrize(
+    "rel, wide",
+    [
+        ("tests/test_a.py", True),
+        ("src/pkg/tests/helpers.py", True),
+        ("test_top.py", True),
+        ("src/pkg/test_util.py", True),
+        ("conftest.py", True),
+        ("src/pkg/conftest.py", True),
+        ("tools/trace.py", True),
+        ("scripts/run.py", True),
+        ("src/pkg/tools/x.py", False),
+        ("src/pkg/core.py", False),
+        ("pkg/contest.py", False),
+    ],
+)
+def test_wide_paths(rel, wide):
+    assert config.Config().wide(rel) is wide
+
+
+def test_test_paths_key_and_package_scope(tmp_path):
+    path = pyproject(tmp_path, '[tool.pysayme]\ntest-paths = ["bench/*"]\n')
+    cfg = load_config(path)
+    assert cfg.wide("bench/b.py") and not cfg.wide("tests/test_a.py")
+    assert cfg.package_scope({"x"}, {}) is None
+    cfg.runtime, cfg.optional = ["Fake_Lib"], ["plot-lib", "dev-lib"]
+    tops = {"plot-lib": {"plotlib"}, "dev-lib": {"devlib"}}
+    assert cfg.package_scope({"plotlib", "os"}, tops) == {"fake-lib", "plot-lib"}
+    assert cfg.package_scope(set(), tops) == {"fake-lib"}
+
+
+@pytest.mark.usefixtures("env")
+def test_runtime_dependency_in_a_cycle_is_kept(tmp_path):
+    text = '[project]\nname = "proj"\ndependencies = ["down"]\n'
+    text += 'optional-dependencies = {dev = ["further"]}\n[tool.pysayme]\n'
+    cfg = load_config(pyproject(tmp_path, text))
+    assert (cfg.dists, cfg.runtime, cfg.optional) == (["down"], ["down"], [])
