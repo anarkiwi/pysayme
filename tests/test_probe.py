@@ -217,7 +217,7 @@ def test_digest_tells_containers_and_scalar_origins_apart():
 
 def test_shape_probes():
     n = probe.n_probes(probe.SHAPES)
-    assert n == probe.KINDLY + probe.N_FOREIGN
+    assert n == probe.KINDLY + probe.N_FOREIGN + probe.N_PAIRS
     ints = [probe.make(I, probe.SHAPES, 0, i) for i in range(probe.KINDLY)]
     assert ints[0] is True and ints[2] == -7
     assert len(probe.make(F, probe.SHAPES, 0, 0)) == 1200
@@ -228,16 +228,40 @@ def test_shape_probes():
         "float", probe.SHAPES, 1, 1
     )
     assert len(probe.make(Y, probe.SHAPES, 0, 2)) == 5
-    foreign = [probe.make(F, probe.SHAPES, 0, i) for i in range(probe.KINDLY, n)]
+    pairs = probe.KINDLY + probe.N_FOREIGN
+    foreign = [probe.make(F, probe.SHAPES, 0, i) for i in range(probe.KINDLY, pairs)]
     assert foreign[0] is None and "a/b/c" in foreign
     assert probe.make(I, probe.SHAPES, 1, probe.KINDLY) == "a/b/c"
     assert probe.make(C, probe.SHAPES, 0, 2).dtype == np.complex128
 
 
+@pytest.mark.parametrize("kind", [F, C, B, Y])
+def test_shape_probes_repeat_values(kind):
+    x = probe.make(kind, probe.SHAPES, 0, 3)
+    assert len(x) == len(probe.REPEATED) and len(set(list(x))) < len(x)
+    assert x[0] == x[2] and not np.array_equal(x, probe.make(kind, probe.SHAPES, 1, 3))
+
+
+def test_pair_probes_are_equal_only_up_to_a_tolerance_or_a_sequence_type():
+    pairs = probe.KINDLY + probe.N_FOREIGN
+    for i in range(pairs, probe.n_probes(probe.SHAPES)):
+        a, b, c = (probe.make(F, probe.SHAPES, j, i) for j in range(3))
+        assert a != b and b == c and repr(a) != repr(b)
+    assert {type(probe.make(I, probe.SHAPES, j, pairs + 3)) for j in (0, 1)} == {
+        list,
+        tuple,
+    }
+    assert probe.make("int", probe.SHAPES, 0, 3) != probe.make(
+        "int", probe.SHAPES, 1, 3
+    )
+    assert probe.make("float", probe.SHAPES, 1, 3) == 2.5
+
+
 def test_shape_digests():
     late, err = probe.Raised("_Late"), probe.Raised("TypeError")
-    got = probe.shape_digests(["a", [1.0], late, err, object()])
-    assert got[0][2] and not got[1][2] and got[2:] == ((), None, ())
+    got = probe.shape_digests(["a", [1.0], late, err, object(), np.True_, False])
+    assert got[0][2] == "s" and got[1][2] == "" and got[2:5] == ((), None, ())
+    assert got[5][2] == got[6][2] == "b" and got[5][0] != got[6][0]
     assert got[1][0] == probe.digest([1.0])[0]
     assert got[1][1] == probe.digest([1.0], True)[0]
 

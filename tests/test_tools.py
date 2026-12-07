@@ -148,7 +148,9 @@ def test_explain_behaviour(tmp_path, capsys):
     out = explain_behaviour.explain(mine, theirs, ("f8[]",), [0, probe.SHAPES])
     assert len(out) == probe.N_PROBES + probe.n_probes(probe.SHAPES)
     assert out[0].startswith("probe 0 = in [array(")
-    assert out[probe.N_PROBES + probe.KINDLY].startswith("shape 3 X in [None]")
+    assert out[probe.N_PROBES + probe.KINDLY].startswith(
+        f"shape {probe.KINDLY} X in [None]"
+    )
     key = "fmt.py:text -> numpy:array2string"
     assert explain_behaviour.main([key, "--base", str(tmp_path), "--set", "1"]) == 0
     got = capsys.readouterr().out

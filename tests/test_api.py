@@ -551,7 +551,7 @@ def test_list_and_str_lookalikes_do_not_match(real, tmp_path):
 
 CMPLIB = {
     "cmplib/__init__.py": """
-        __all__ = ["config_equals"]
+        __all__ = ["config_equals", "all_close", "uniq"]
 
 
         def _parts_equal(a, b):
@@ -566,11 +566,40 @@ CMPLIB = {
                 return same and _parts_equal(q1.weight, q2.weight)
             except AttributeError:
                 return q1 == q2
+
+
+        def all_close(a, b, rtol=1e-9):
+            if isinstance(a, dict) and isinstance(b, dict):
+                return sorted(a) == sorted(b) and all(
+                    all_close(a[k], b[k], rtol) for k in a
+                )
+            seq = (list, tuple)
+            if isinstance(a, seq) and isinstance(b, seq):
+                return len(a) == len(b) and all(
+                    map(lambda x, y: all_close(x, y, rtol), a, b)
+                )
+            if isinstance(a, float) or isinstance(b, float):
+                if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                    return abs(a - b) <= rtol * max(abs(a), abs(b))
+            return a == b
+
+
+        def uniq(seq, idfun=None, as_list=True):
+            seen, out = set(), []
+            for s in seq:
+                k = s if idfun is None else idfun(s)
+                if k not in seen:
+                    seen.add(k)
+                    out.append(s)
+            return out if as_list else iter(out)
     """,
 }
 CMPAPP = {
     "capp/__init__.py": "",
     "capp/nest.py": """
+        import math
+
+
         def nested_close(a, b):
             if isinstance(a, dict):
                 return (
@@ -587,29 +616,81 @@ CMPAPP = {
 
         def exactly(a, b):
             return a == b
+
+
+        def tree_equal(a, b, *, rtol=1e-9, atol=0.0) -> bool:
+            if a is b:
+                return True
+            if a is None or b is None:
+                return a is b
+            num = (int, float)
+            if isinstance(a, num) and isinstance(b, num):
+                if isinstance(a, float) or isinstance(b, float):
+                    return math.isclose(a, b, rel_tol=rtol, abs_tol=atol)
+                return a == b
+            if isinstance(a, dict) and isinstance(b, dict):
+                return a.keys() == b.keys() and all(
+                    tree_equal(a[k], b[k], rtol=rtol, atol=atol) for k in a
+                )
+            if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+                if not (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple))):
+                    return False
+                return len(a) == len(b) and all(
+                    tree_equal(x, y, rtol=rtol, atol=atol)
+                    for x, y in zip(a, b, strict=True)
+                )
+            return a == b
+
+
+        def as_list(spec):
+            return list(spec)
+
+
+        def unique(seq):
+            return list(dict.fromkeys(seq))
     """,
 }
 
 
-def test_tolerant_equality_is_not_exact_equality(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "lib, want",
+    [
+        ("cmplib:config_equals", "capp/nest.py:exactly"),
+        ("cmplib:all_close", "capp/nest.py:tree_equal"),
+        ("cmplib:uniq", "capp/nest.py:unique"),
+    ],
+)
+def test_tolerant_equality_is_not_exact_equality(tmp_path, monkeypatch, lib, want):
     site = install(tmp_path / "site", "cmplib", CMPLIB)
     monkeypatch.syspath_prepend(str(site))
     root = write_tree(tmp_path / "proj", CMPAPP)
     project = behaviour.project_candidates(sources.project_files(["capp"], root))
-    idx = sources.indexes(["cmplib"], jobs=2, progress=False)
+    idx = [
+        i._replace(callables=[c for c in i.callables if c.path == lib])
+        for i in sources.indexes(["cmplib"], jobs=2, progress=False)
+    ]
     found = behaviour.find(project, idx, 2, False, progress=False)
-    assert {f.key() for f in found} == {"capp/nest.py:exactly -> cmplib:config_equals"}
+    assert {f.key() for f in found} == {f"{want} -> {lib}"}
 
 
 def test_shapes_agree():
-    s, t, n = (b"1", b"1", True), (b"2", b"2", True), (b"3", b"3", False)
-    kindly = (s, (), None)
+    s, t, n = (b"1", b"1", "s"), (b"2", b"2", "s"), (b"3", b"3", "")
+    kindly = (s, (), None, n)
     assert behaviour.shapes_agree(None, kindly, False)
     assert behaviour.shapes_agree(kindly + (None, s), kindly + (None, s), False)
     assert not behaviour.shapes_agree(kindly + (None,), kindly + (s,), False)
     assert not behaviour.shapes_agree(kindly + (s,), kindly + (t,), True)
     assert behaviour.shapes_agree(kindly + ((),), kindly + (s,), False)
-    numeric = (n, n, n)
+    numeric = (n, n, n, n)
     assert behaviour.shapes_agree(numeric + (None,), numeric + (n,), False)
-    assert behaviour.shapes_agree((n, None, n, s), (n, n, (), t), False)
-    assert not behaviour.shapes_agree((n,) * 3, (n, s, n), False)
+    assert behaviour.shapes_agree((n, None, n, n, s), (n, n, (), n, t), False)
+    assert not behaviour.shapes_agree((n,) * 4, (n, s, n, n), False)
+
+
+def test_shapes_agree_on_pair_probes_only_for_truth_values():
+    yes, no, num = (b"y", b"y", "b"), (b"n", b"n", "b"), (b"3", b"3", "")
+    head = (num,) * (probe.KINDLY + probe.N_FOREIGN)
+    assert not behaviour.shapes_agree(head + (yes,), head + (no,), False)
+    assert behaviour.shapes_agree(head + (yes,), head + (yes,), False)
+    assert behaviour.shapes_agree(head + (yes, None), head + (num, no), False)
+    assert behaviour.shapes_agree(head + ((), yes), head + (no, ()), False)

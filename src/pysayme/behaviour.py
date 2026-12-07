@@ -271,18 +271,23 @@ def find(
 
 def shapes_agree(mine, theirs, is_scale):
     """Whether both sides agree on the shape probes (probe.shape_digests): on each
-    probe of the parameters' kinds where both give a value, the same value; and,
-    when either side gives a str there, on each foreign input the same value or
-    an exception from both. A side whose run failed proves nothing."""
+    probe of the parameters' kinds where both give a value, the same value; when
+    either side gives a str there, on each foreign input the same value or an
+    exception from both; and on each pair probe where both give a truth value,
+    the same one. A side whose run failed proves nothing."""
     if mine is None or theirs is None:
         return True
     kindly = list(zip(mine, theirs))[: probe.KINDLY]
-    textual = any(p and p[2] for pair in kindly for p in pair)
+    textual = any(p and p[2] == "s" for pair in kindly for p in pair)
     pick = 1 if is_scale else 0
+    pairs = probe.KINDLY + probe.N_FOREIGN
     for i, (a, b) in enumerate(zip(mine, theirs)):
         if a == () or b == ():
             continue
-        if i >= probe.KINDLY and textual:
+        if i >= pairs:
+            if a and b and a[2] == b[2] == "b" and a[0] != b[0]:
+                return False
+        elif i >= probe.KINDLY and textual:
             if (a is None) != (b is None) or (a and a[pick] != b[pick]):
                 return False
         elif i < probe.KINDLY and a and b and a[pick] != b[pick]:

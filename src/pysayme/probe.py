@@ -41,8 +41,10 @@ PROBES = (
 N_PROBES = 4
 EDGE = 2
 SHAPES = 3
-KINDLY = 3
+KINDLY = 4
 N_FOREIGN = 7
+N_PAIRS = 4
+REPEATED = (3, 1, 3, 2, 1, 0, 2)
 _ARRAYS = (
     "ndarray",
     "NDArray",
@@ -448,12 +450,48 @@ def _foreign(i):
     return values[i % N_FOREIGN]
 
 
+def _pair(i, param):
+    """Pair probe `i` for parameter position `param`: values that compare equal
+    under a tolerance or across sequence types but not under ``==``."""
+    near = 0.1 + 0.2
+    pairs = (
+        (near, 0.3),
+        ([1.0, near], [1.0, 0.3]),
+        ({"k": near}, {"k": 0.3}),
+        ([1.0, 2.5], (1.0, 2.5)),
+    )
+    return pairs[i][min(param, 1)]
+
+
+def _repeated(kind, param):
+    """A probe of `kind` holding repeated values, offset by `param`."""
+    if kind == "int":
+        return 2 + param
+    if kind == "float":
+        return 1.5 + param
+    if kind == "bytes":
+        return bytes(v + param for v in REPEATED)
+    x = np.array(REPEATED, np.float64) + param
+    if kind == "bool[]":
+        return x % 2 == 1
+    return x * (1 + 1j) if kind == "c16[]" else x
+
+
 def _shaped(kind, param, index):
     """Shape probe `index` for parameter position `param`: KINDLY probes of
     `kind` (a long array, a bool for an int, a large float; values a hair apart
-    across parameters, ints included; tiny magnitudes), then foreign inputs."""
+    across parameters, ints included; tiny magnitudes; repeated values), then
+    foreign inputs, then pair probes."""
+    if index >= KINDLY + N_FOREIGN:
+        return _pair(index - KINDLY - N_FOREIGN, param)
     if index >= KINDLY:
         return _foreign(index - KINDLY + param)
+    if index == 3:
+        return _repeated(kind, param)
+    return _kindly(kind, param, index)
+
+
+def _kindly(kind, param, index):
     rng = _rng(SHAPES, kind, 0, index)
     if kind == "int":
         return (True, 6, np.int64(-7))[index]
@@ -490,7 +528,7 @@ def make(kind, probe_set, param, index):
 def n_probes(probe_set):
     """The number of probes in probe set `probe_set`."""
     if probe_set == SHAPES:
-        return KINDLY + N_FOREIGN
+        return KINDLY + N_FOREIGN + N_PAIRS
     return len(PROBES[probe_set]["int"])
 
 
@@ -701,16 +739,23 @@ def edge_digests(outputs):
     return tuple(out)
 
 
+def _tag(x):
+    if isinstance(x, str):
+        return "s"
+    return "b" if isinstance(x, (bool, np.bool_)) else ""
+
+
 def shape_digests(outputs):
     """Per shape probe, edge_digests' (exact, scale-normalised) digests of an
-    output and whether it is a str; None for an exception; () for a call past
-    EDGE_TIMEOUT or an output that does not inform."""
+    output and its tag: "s" for a str, "b" for a truth value, else ""; None for
+    an exception; () for a call past EDGE_TIMEOUT or an output that does not
+    inform."""
     out = []
     for o, e in zip(outputs, edge_digests(outputs)):
         if isinstance(o, Raised):
             out.append(() if o.name == "_Late" else None)
         else:
-            out.append((*e, isinstance(o, str)) if e else ())
+            out.append((*e, _tag(o)) if e else ())
     return tuple(out)
 
 

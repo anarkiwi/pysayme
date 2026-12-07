@@ -434,23 +434,33 @@ there are any, else scale hits ("up to scale"). Then:
 3. Each surviving pair runs again on the verification set, and is reported only if
    the digests agree again and the project outputs still distinguish it.
 4. Each verified pair runs on the shape set, built to tell apart functions that
-   agree only on small, regular 1-D inputs. Its first 3 probes are of the
+   agree only on small, regular 1-D inputs. Its first 4 probes are of the
    parameters' own kinds: a 1200-element array, `True` for an int and
    `2.5e6 + 0.125` for a float; values a hair apart across parameters (arrays
    scaled by `1 + 1e-12` per position and holding `6 + 6e-12`, ints of 6, floats
-   `0.1 + 0.2` and `0.3`); and tiny magnitudes (`1.25e-7`, `np.int64(-7)`). A pair
-   is dropped when a probe on which both sides return a value gives different
+   `0.1 + 0.2` and `0.3`); tiny magnitudes (`1.25e-7`, `np.int64(-7)`); and
+   repeated values (arrays and bytes of `3, 1, 3, 2, 1, 0, 2` offset by
+   position, so `list(x)` is not a function that drops duplicates). A pair is
+   dropped when a probe on which both sides return a value gives different
    values, so `take(a, i)` is not `a[i][()]` (a bool index), nor is a tolerant
-   equality an exact one. The other 7 probes are foreign inputs: `None`, a str
+   equality an exact one. The next 7 probes are foreign inputs: `None`, a str
    holding `/`, a list, a 2-D array, a dict, a ragged nested list and a numpy
    scalar, offset by position. They count only when either side returns a str
-   on the first 3, and then a pair is dropped unless each gives the same value
+   on the first 4, and then a pair is dropped unless each gives the same value
    on both sides or raises on both: `str(x)` equals `numpy.array2string(x)` on
    every array, but not on `None`. Numeric pairs skip them, because duck-typed
-   copies differ from numpy in how they coerce such inputs. A call past
-   `probe.EDGE_TIMEOUT`, an output that does not inform, or a side whose run
-   fails proves nothing. A library callable must pass on every kind tuple it was
-   verified on; when one fails, the next verified callable is tried.
+   copies differ from numpy in how they coerce such inputs. The last 4 are pair
+   probes, the first parameter given one value and the others another, equal
+   only up to a tolerance or a sequence type: `0.1 + 0.2` and `0.3`, the same
+   inside lists and inside dicts, and a list and a tuple of equal elements. A
+   pair is dropped when both sides return a truth value (`bool` or `np.bool_`)
+   on one and the truth values differ, so a tolerant or structural equality is
+   not a library function that falls back to `==` on inputs it does not know.
+   Only truth values count, since copies of numeric functions differ in how they
+   coerce lists and dicts. A call past `probe.EDGE_TIMEOUT`, an output that does
+   not inform, or a side whose run fails proves nothing. A library callable must
+   pass on every kind tuple it was verified on; when one fails, the next
+   verified callable is tried.
 5. With `edge-probes = true`, each verified pair also runs on the edge set: 8
    probes with ints at the wrap points (`±2**15`, `2**16`, `±2**31`, `2**32`,
    `2**63 - 1`) and `-3`, floats and arrays scaled up to `1e12` and by negative
