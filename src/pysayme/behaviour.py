@@ -11,7 +11,7 @@ from typing import NamedTuple
 from . import extract, probe, runtime, sources
 from .match import allow_key
 
-PROBE, VERIFY, EDGE = 0, 1, probe.EDGE
+PROBE, VERIFY, EDGE, SHAPES = 0, 1, probe.EDGE, probe.SHAPES
 
 
 class Candidate(NamedTuple):
@@ -203,10 +203,11 @@ def find(
     edges=False,
 ):
     """Findings of the project Candidates whose fingerprints join library callables
-    of one name (several if `ambiguous`), agreeing again on fresh probes and, with
-    `edges`, disagreeing on no edge probe (edges_agree); callers of a callable they behave like
-    are wrappers. Probes over `memory` bytes give none; `scope`, given a Candidate,
-    names the library paths it may match (None: any)."""
+    of one name (several if `ambiguous`), agreeing again on fresh probes and on
+    the shape probes (shapes_agree) and, with `edges`, disagreeing on no edge
+    probe (edges_agree); callers of a callable they behave like are wrappers.
+    Probes over `memory` bytes give none; `scope`, given a Candidate, names the
+    library paths it may match (None: any)."""
     demand = sorted({t for c in project for t in c.tuples})
     with runtime.Workers(probe.run, jobs, memory) as pool:
         lib = library_fingerprints(idx, demand, pool, cache, progress)
@@ -231,32 +232,62 @@ def find(
         found = []
         for c, is_scale, hits, rivals in pending:
             mine = results[c.target, ((),), _kinds(hits), VERIFY] or {}
-            for path, binding, kinds in hits:
-                theirs = results[_target(path), (binding,), (kinds,), VERIFY] or {}
+            found += [
+                (Finding(c, path, binding, is_scale, rivals), kinds)
+                for path, binding, kinds in hits
                 if _agree(
-                    mine.get(((), kinds)), theirs.get((binding, kinds)), is_scale
-                ):
-                    found.append((Finding(c, path, binding, is_scale, rivals), kinds))
-                    break
-        if not edges:
-            return [f for f, _ in found]
+                    mine.get(((), kinds)),
+                    (results[_target(path), (binding,), (kinds,), VERIFY] or {}).get(
+                        (binding, kinds)
+                    ),
+                    is_scale,
+                )
+            ]
+        sets = (SHAPES, EDGE) if edges else (SHAPES,)
         tasks = {}
         for f, kinds in found:
-            tasks[f.project.target, ((),), (kinds,), EDGE] = None
-            tasks[_target(f.library), (f.binding,), (kinds,), EDGE] = None
-        got = pool.map(tasks, _timeout, "edge probes", progress, "function")
-    edged = dict(zip(tasks, got))
-    return [
-        f
-        for f, kinds in found
-        if edges_agree(
-            (edged[f.project.target, ((),), (kinds,), EDGE] or {}).get(((), kinds)),
-            (edged[_target(f.library), (f.binding,), (kinds,), EDGE] or {}).get(
-                (f.binding, kinds)
-            ),
-            f.scale,
+            for ps in sets:
+                tasks[f.project.target, ((),), (kinds,), ps] = None
+                tasks[_target(f.library), (f.binding,), (kinds,), ps] = None
+        got = pool.map(tasks, _timeout, "shape probes", progress, "function")
+    ran = dict(zip(tasks, got))
+
+    def sides(f, kinds, ps):
+        mine = ran[f.project.target, ((),), (kinds,), ps] or {}
+        theirs = ran[_target(f.library), (f.binding,), (kinds,), ps] or {}
+        return mine.get(((), kinds)), theirs.get((f.binding, kinds)), f.scale
+
+    ok = defaultdict(lambda: True)
+    for f, kinds in found:
+        ok[f] &= shapes_agree(*sides(f, kinds, SHAPES)) and (
+            not edges or edges_agree(*sides(f, kinds, EDGE))
         )
-    ]
+    out = {}
+    for f, good in ok.items():
+        if good:
+            out.setdefault(f.project, f)
+    return list(out.values())
+
+
+def shapes_agree(mine, theirs, is_scale):
+    """Whether both sides agree on the shape probes (probe.shape_digests): on each
+    probe of the parameters' kinds where both give a value, the same value; and,
+    when either side gives a str there, on each foreign input the same value or
+    an exception from both. A side whose run failed proves nothing."""
+    if mine is None or theirs is None:
+        return True
+    kindly = list(zip(mine, theirs))[: probe.KINDLY]
+    textual = any(p and p[2] for pair in kindly for p in pair)
+    pick = 1 if is_scale else 0
+    for i, (a, b) in enumerate(zip(mine, theirs)):
+        if a == () or b == ():
+            continue
+        if i >= probe.KINDLY and textual:
+            if (a is None) != (b is None) or (a and a[pick] != b[pick]):
+                return False
+        elif i < probe.KINDLY and a and b and a[pick] != b[pick]:
+            return False
+    return True
 
 
 def edges_agree(mine, theirs, is_scale):

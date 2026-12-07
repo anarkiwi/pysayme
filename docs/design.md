@@ -388,7 +388,13 @@ lengths, ints and seeds.
 - numeric arrays and scalars by element class (bool, integer, float, complex),
   shape, and values rounded to 1e-9 of the array's largest magnitude, with NaN and
   infinities kept apart;
-- bytes, str, lists and tuples recursively; dicts and sets order-free;
+- bytes, str, lists and tuples recursively, with a list and a tuple kept apart;
+  dicts and sets order-free, and kept apart;
+- a scalar inside a list, tuple, dict or set also by origin: a numpy scalar or 0-d
+  array is not a Python scalar, so `x.tolist()` (Python floats in a list) is not
+  `numpy.unstack(x)` (numpy scalars in a tuple). A scalar output is compared by
+  value alone, so a scalar function computed with Python arithmetic still
+  matches its ufunc;
 - an exception by its type name.
 
 Anything else, or anything over the output cap, is opaque. The scale-normalised
@@ -427,7 +433,25 @@ there are any, else scale hits ("up to scale"). Then:
    reported under its shortest path.
 3. Each surviving pair runs again on the verification set, and is reported only if
    the digests agree again and the project outputs still distinguish it.
-4. With `edge-probes = true`, each verified pair also runs on the edge set: 8
+4. Each verified pair runs on the shape set, built to tell apart functions that
+   agree only on small, regular 1-D inputs. Its first 3 probes are of the
+   parameters' own kinds: a 1200-element array, `True` for an int and
+   `2.5e6 + 0.125` for a float; values a hair apart across parameters (arrays
+   scaled by `1 + 1e-12` per position and holding `6 + 6e-12`, ints of 6, floats
+   `0.1 + 0.2` and `0.3`); and tiny magnitudes (`1.25e-7`, `np.int64(-7)`). A pair
+   is dropped when a probe on which both sides return a value gives different
+   values, so `take(a, i)` is not `a[i][()]` (a bool index), nor is a tolerant
+   equality an exact one. The other 7 probes are foreign inputs: `None`, a str
+   holding `/`, a list, a 2-D array, a dict, a ragged nested list and a numpy
+   scalar, offset by position. They count only when either side returns a str
+   on the first 3, and then a pair is dropped unless each gives the same value
+   on both sides or raises on both: `str(x)` equals `numpy.array2string(x)` on
+   every array, but not on `None`. Numeric pairs skip them, because duck-typed
+   copies differ from numpy in how they coerce such inputs. A call past
+   `probe.EDGE_TIMEOUT`, an output that does not inform, or a side whose run
+   fails proves nothing. A library callable must pass on every kind tuple it was
+   verified on; when one fails, the next verified callable is tried.
+5. With `edge-probes = true`, each verified pair also runs on the edge set: 8
    probes with ints at the wrap points (`±2**15`, `2**16`, `±2**31`, `2**32`,
    `2**63 - 1`) and `-3`, floats and arrays scaled up to `1e12` and by negative
    factors, and array lengths 1, 2, 3, 5, 33, 129, 256 and 1000. A pair is dropped
@@ -480,8 +504,9 @@ one child's results.
 **Caching.** Library fingerprints are cached per distribution, next to its index
 and under the same key, as a dict from (path, binding, kind tuple) to fingerprint.
 Entries a new project's demand adds are computed and merged in. Crashes and timeouts
-are cached as such. Project fingerprints and verification are recomputed on every
-run.
+are cached as such. Project fingerprints, verification and shape probes are
+recomputed on every run. A change to how outputs are digested bumps
+`sources.INDEX_VERSION`, so older cached fingerprints are not joined.
 
 ## Matching tools
 
@@ -490,3 +515,6 @@ lists the keys only one reports, the allowlist entries each leaves stale, and th
 newer tree's narrowing and unchecked-code notices.
 `tools/explain_pair.py` shows why the self-join keeps or drops one pair: sizes,
 Jaccard, calls between the sides, and the shared-callee cut.
+`tools/explain_behaviour.py` shows why behaviour mode keeps or drops one project
+function against one library callable: each probe's inputs, both outputs, and
+whether their digests agree.

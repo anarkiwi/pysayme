@@ -247,7 +247,15 @@ def test_operator_only(fn, want):
 
 
 REAL = {
-    "numpy": ("numpy", "numpy.lib._function_base_impl"),
+    "numpy": (
+        "numpy",
+        "numpy.lib._function_base_impl",
+        "numpy.lib._shape_base_impl",
+        "numpy._core.arrayprint",
+        "numpy._core.fromnumeric",
+        "numpy._core.numeric",
+        "numpy._core.shape_base",
+    ),
     "scipy": (
         "scipy",
         "scipy.signal",
@@ -387,3 +395,221 @@ def testedges_agree():
     assert behaviour.edges_agree(None, (a,), False)
     assert behaviour.edges_agree((a, None), (b, a), True)
     assert not behaviour.edges_agree((a, None), (b, a), False)
+
+
+LOOKALIKES = {
+    "numpy:unstack",
+    "numpy:array2string",
+    "numpy:format_float_positional",
+    "numpy:take",
+    "numpy:array_split",
+    "numpy:binary_repr",
+    "numpy:base_repr",
+}
+LOOKAPP = {
+    "look/__init__.py": "",
+    "look/shapes.py": """
+        import math
+
+        import numpy as np
+
+
+        def json_default(x):
+            if hasattr(x, "tolist"):
+                return x.tolist()
+            return str(x)
+
+
+        def json_default_strict(x):
+            if isinstance(x, np.generic):
+                return x.item()
+            if isinstance(x, np.ndarray):
+                return x.tolist()
+            raise TypeError(type(x).__name__)
+
+
+        def table_floats(entry):
+            if isinstance(entry, str):
+                return [float(v) for v in entry.split(",")]
+            if isinstance(entry, dict):
+                return [float(entry["lo"]), float(entry["hi"])]
+            return [float(v) for v in entry]
+
+
+        def flatten_names(groups):
+            out = []
+            for g in groups:
+                if isinstance(g, (list, tuple, np.ndarray)):
+                    out.extend(flatten_names(g))
+                else:
+                    out.append(g)
+            return out
+
+
+        def as_list(x):
+            if isinstance(x, (np.ndarray, list, tuple)):
+                return list(x)
+            return None
+
+
+        def to_jsonable(x):
+            if isinstance(x, dict):
+                return {k: to_jsonable(v) for k, v in x.items()}
+            if isinstance(x, (list, tuple, np.ndarray)):
+                return [to_jsonable(v) for v in x]
+            if isinstance(x, float) and not math.isfinite(x):
+                return None
+            return x
+
+
+        def drop_outer(points):
+            cut = 2.0 * max(abs(p) for p in points)
+            return [p for p in points if abs(p) < cut]
+
+
+        def listify(x):
+            if isinstance(x, (str, int, float)):
+                return [x]
+            return list(x)
+
+
+        def tail_path(p):
+            return "/".join(str(p).split("/")[-2:])
+
+
+        def format_unit(v):
+            if v is None:
+                return "-"
+            return f"{v}"
+
+
+        def qualified(obj):
+            if callable(obj):
+                return f"{obj.__module__}.{obj.__qualname__}"
+            return str(obj)
+
+
+        def wire_value(v):
+            if isinstance(v, bool):
+                return "1" if v else "0"
+            return str(v)
+
+
+        def format_hz(hz: float) -> str:
+            if abs(hz) >= 1e6:
+                return f"{hz / 1e6}M"
+            if abs(hz) >= 1e3:
+                return f"{hz / 1e3}k"
+            return f"{hz}"
+
+
+        def read_all(store, name):
+            v = store[name][()]
+            if isinstance(v, bytes):
+                return v.decode()
+            return v
+
+
+        def split_rows(x):
+            return tuple(x[i] for i in range(len(x)))
+
+
+        def chunks(x: np.ndarray, n: int) -> list:
+            q, r = divmod(len(x), n)
+            out, start = [], 0
+            for i in range(n):
+                stop = start + q + (i < r)
+                out.append(x[start:stop])
+                start = stop
+            return out
+
+
+        def to_bin(n: int) -> str:
+            return format(n, "b")
+    """,
+}
+LOOK_KEYS = {
+    "look/shapes.py:split_rows -> numpy:unstack",
+    "look/shapes.py:chunks -> numpy:array_split",
+}
+
+
+def test_list_and_str_lookalikes_do_not_match(real, tmp_path):
+    root = write_tree(tmp_path, LOOKAPP)
+    project = behaviour.project_candidates(sources.project_files(["look"], root))
+    idx = [
+        i._replace(callables=[c for c in i.callables if c.path in LOOKALIKES])
+        for i in real
+    ]
+    found = behaviour.find(project, idx, 2, False, progress=False)
+    assert {f.key() for f in found} == LOOK_KEYS
+    found = behaviour.find(project, idx, 2, False, ambiguous=True, progress=False)
+    assert {f.key() for f in found} - LOOK_KEYS == {
+        "look/shapes.py:to_bin -> numpy:binary_repr"
+    }
+
+
+CMPLIB = {
+    "cmplib/__init__.py": """
+        __all__ = ["config_equals"]
+
+
+        def _parts_equal(a, b):
+            return a == b
+
+
+        def config_equals(q1, q2):
+            if q1 is None or q2 is None:
+                return q1 == q2
+            try:
+                same = _parts_equal(q1.activation, q2.activation)
+                return same and _parts_equal(q1.weight, q2.weight)
+            except AttributeError:
+                return q1 == q2
+    """,
+}
+CMPAPP = {
+    "capp/__init__.py": "",
+    "capp/nest.py": """
+        def nested_close(a, b):
+            if isinstance(a, dict):
+                return (
+                    isinstance(b, dict)
+                    and a.keys() == b.keys()
+                    and all(nested_close(a[k], b[k]) for k in a)
+                )
+            if isinstance(a, (list, tuple)):
+                return len(a) == len(b) and all(
+                    nested_close(x, y) for x, y in zip(a, b)
+                )
+            return abs(a - b) < 1e-9
+
+
+        def exactly(a, b):
+            return a == b
+    """,
+}
+
+
+def test_tolerant_equality_is_not_exact_equality(tmp_path, monkeypatch):
+    site = install(tmp_path / "site", "cmplib", CMPLIB)
+    monkeypatch.syspath_prepend(str(site))
+    root = write_tree(tmp_path / "proj", CMPAPP)
+    project = behaviour.project_candidates(sources.project_files(["capp"], root))
+    idx = sources.indexes(["cmplib"], jobs=2, progress=False)
+    found = behaviour.find(project, idx, 2, False, progress=False)
+    assert {f.key() for f in found} == {"capp/nest.py:exactly -> cmplib:config_equals"}
+
+
+def test_shapes_agree():
+    s, t, n = (b"1", b"1", True), (b"2", b"2", True), (b"3", b"3", False)
+    kindly = (s, (), None)
+    assert behaviour.shapes_agree(None, kindly, False)
+    assert behaviour.shapes_agree(kindly + (None, s), kindly + (None, s), False)
+    assert not behaviour.shapes_agree(kindly + (None,), kindly + (s,), False)
+    assert not behaviour.shapes_agree(kindly + (s,), kindly + (t,), True)
+    assert behaviour.shapes_agree(kindly + ((),), kindly + (s,), False)
+    numeric = (n, n, n)
+    assert behaviour.shapes_agree(numeric + (None,), numeric + (n,), False)
+    assert behaviour.shapes_agree((n, None, n, s), (n, n, (), t), False)
+    assert not behaviour.shapes_agree((n,) * 3, (n, s, n), False)
