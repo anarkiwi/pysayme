@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import tomllib
+from collections import defaultdict
 from dataclasses import dataclass, field, fields
+from fnmatch import fnmatch
 from importlib import metadata
 from pathlib import Path
 
@@ -11,6 +13,38 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 from . import extract, match, vectorize
+
+SELF = "pysayme"
+TOOL_DISTS = (
+    "black",
+    "build",
+    "coverage",
+    "hatch*",
+    "maturin",
+    "pip",
+    "pylint",
+    "pytest",
+    "pytest-*",
+    "setuptools",
+    "twine",
+    "wheel",
+)
+TEST_PATHS = (
+    "tests/*",
+    "test/*",
+    "*/tests/*",
+    "*/test/*",
+    "test_*.py",
+    "*/test_*.py",
+    "*_test.py",
+    "conftest.py",
+    "*/conftest.py",
+    "tools/*",
+    "scripts/*",
+    "benchmarks/*",
+    "examples/*",
+    "docs/*",
+)
 
 
 @dataclass
@@ -20,6 +54,11 @@ class Config:
     base: Path = Path(".")
     roots: list = field(default_factory=lambda: ["."])
     dists: list = field(default_factory=list)
+    runtime: list | None = None
+    optional: list = field(default_factory=list)
+    project: dict = field(default_factory=dict)
+    test_paths: list = field(default_factory=lambda: list(TEST_PATHS))
+    tool_dists: list = field(default_factory=lambda: list(TOOL_DISTS))
     allow: dict = field(default_factory=dict)
     exclude: list = field(default_factory=list)
     copy: float = match.COPY
@@ -41,6 +80,23 @@ class Config:
     vectorize_confidence: str = "proved"
     vectorize_exclude: list = field(default_factory=lambda: list(vectorize.EXCLUDE))
     array_libs: list = field(default_factory=lambda: ["numpy", "scipy"])
+
+    def wide(self, rel):
+        """Whether project path `rel` is test or tool code, matched against every
+        distribution rather than only the package's."""
+        return any(fnmatch(rel, pat) for pat in self.test_paths)
+
+    def package_scope(self, imported, tops):
+        """Canonical names of the distributions package code is matched against:
+        the runtime ones, and the optional ones one of whose top-level modules
+        (`tops`, {name: set}) is in `imported`; None when every one is."""
+        if self.runtime is None:
+            return None
+        return {canonicalize_name(n) for n in self.runtime} | {
+            canonicalize_name(n)
+            for n in self.optional
+            if set(tops.get(n, ())) & set(imported)
+        }
 
 
 def _requirement(line):
@@ -67,12 +123,44 @@ def requirement_names(path):
     return out
 
 
-def project_dependencies(project):
-    """Names of a PEP 621 ``[project]`` table's dependencies and extras."""
-    reqs = list(project.get("dependencies", []))
-    for extra in project.get("optional-dependencies", {}).values():
+def project_dependencies(project, runtime=True, extras=True):
+    """Names of a PEP 621 ``[project]`` table's `runtime` dependencies and
+    `extras`."""
+    reqs = list(project.get("dependencies", [])) if runtime else []
+    for extra in project.get("optional-dependencies", {}).values() if extras else ():
         reqs += extra
     return [n for n in map(_requirement, reqs) if n]
+
+
+def dependents(name):
+    """Canonical names of the installed distributions that require `name`, directly
+    or through other installed distributions, outside extras."""
+    if not name:
+        return set()
+    users = defaultdict(set)
+    for dist in metadata.distributions():
+        me = dist.metadata["Name"]
+        for line in (dist.requires or ()) if me else ():
+            try:
+                req = Requirement(line)
+            except InvalidRequirement:
+                continue
+            if req.marker is None or req.marker.evaluate({"extra": ""}):
+                users[canonicalize_name(req.name)].add(canonicalize_name(me))
+    root = canonicalize_name(name)
+    seen, todo = set(), [root]
+    while todo:
+        for d in users.get(todo.pop(), ()):
+            if d not in seen:
+                seen.add(d)
+                todo.append(d)
+    return seen - {root}
+
+
+def tooling(name, patterns):
+    """Whether distribution `name` matches one of the `fnmatch` `patterns`."""
+    c = canonicalize_name(name)
+    return any(fnmatch(c, canonicalize_name(p)) for p in patterns)
 
 
 def installed(name):
@@ -95,8 +183,12 @@ def unique(names, drop=()):
 
 
 def discover_dists(cfg, doc, base):
-    """``dists``, else names in ``requirements`` file(s), else the ``[project]``
-    dependencies and extras that are installed, else ``requirements.txt``."""
+    """(dists, runtime, optional): ``dists``, else ``requirements`` file names, else
+    installed ``[project]`` dependencies (`runtime`, else None) and extras, else
+    ``requirements.txt``; less non-runtime ``tool-dists`` unless named in ``dists``,
+    pysayme and non-runtime dependents of the project; plus ``extra-dists``."""
+    project = doc.get("project", {})
+    runtime = optional = None
     if "dists" in cfg:
         names = list(cfg["dists"])
     elif "requirements" in cfg:
@@ -104,21 +196,42 @@ def discover_dists(cfg, doc, base):
         reqs = [reqs] if isinstance(reqs, str) else reqs
         names = [n for r in reqs for n in requirement_names(base / r)]
     else:
-        project = doc.get("project", {})
-        names = [n for n in project_dependencies(project) if installed(n)]
-        if not names and (base / "requirements.txt").is_file():
-            names = requirement_names(base / "requirements.txt")
-    names += cfg.get("extra-dists", [])
+        runtime = [
+            n for n in project_dependencies(project, extras=False) if installed(n)
+        ]
+        optional = [n for n in project_dependencies(project, False) if installed(n)]
+        names = runtime + optional
+        if not names:
+            runtime = optional = None
+            if (base / "requirements.txt").is_file():
+                names = requirement_names(base / "requirements.txt")
     drop = list(cfg.get("ignore-dists", []))
-    if doc.get("project", {}).get("name"):
-        drop.append(doc["project"]["name"])
-    return unique(names, drop)
+    if project.get("name"):
+        drop.append(project["name"])
+    declared = {
+        canonicalize_name(n) for n in project_dependencies(project, extras=False)
+    }
+    auto = [SELF, *(dependents(project.get("name")) - declared)]
+    if "dists" not in cfg:
+        keep = {canonicalize_name(n) for n in runtime or ()}
+        tools = cfg.get("tool-dists", TOOL_DISTS)
+        auto += [
+            n for n in names if canonicalize_name(n) not in keep and tooling(n, tools)
+        ]
+    names = unique(unique(names, drop + auto) + list(cfg.get("extra-dists", [])), drop)
+    kept = {canonicalize_name(n) for n in names}
+    if runtime is not None:
+        runtime = [n for n in unique(runtime) if canonicalize_name(n) in kept]
+        optional = [
+            n for n in unique(optional, runtime) if canonicalize_name(n) in kept
+        ]
+    return names, runtime, optional or []
 
 
 _KEYS = {
     f.name.replace("_", "-"): f.name
     for f in fields(Config)
-    if f.name not in ("base", "progress")
+    if f.name not in ("base", "progress", "runtime", "optional", "project")
 }
 _KEYS["self"] = _KEYS.pop("self-join")
 
@@ -140,7 +253,15 @@ def load_config(pyproject="pyproject.toml", **overrides):
     unknown = set(cfg) - set(_KEYS) - {"requirements", "extra-dists", "ignore-dists"}
     if unknown:
         raise ValueError(f"unknown [tool.pysayme] keys: {', '.join(sorted(unknown))}")
-    return Config(base=base, dists=discover_dists(cfg, doc, base), **kw)
+    dists, runtime, optional = discover_dists(cfg, doc, base)
+    return Config(
+        base=base,
+        dists=dists,
+        runtime=runtime,
+        optional=optional,
+        project=doc.get("project", {}),
+        **kw,
+    )
 
 
 def has_section(pyproject):

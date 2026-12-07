@@ -3,6 +3,39 @@
 pysayme's own detection is AST-based throughout: `ast`, normalized token hashing, and
 set and cosine similarity. It uses no regular expressions.
 
+## Dependency scope
+
+When `dists` and `requirements` are unset, the distributions indexed are the
+installed `[project]` dependencies (runtime) and extras (optional). From these
+pysayme drops:
+- pysayme itself;
+- installed distributions that require the project, directly or through other
+  installed distributions, outside their extras (`importlib.metadata` requires).
+  Such a downstream package owns its copy, and pysayme reports it when run there.
+  A runtime dependency is kept even when it also requires the project (a cycle);
+- tooling distributions matching a `tool-dists` pattern (default: `pip`,
+  `setuptools`, `wheel`, `build`, `twine`, `coverage`, `pytest`, `pytest-*`,
+  `black`, `pylint`, `maturin`, `hatch*`), unless they are runtime dependencies.
+  Setting `tool-dists` replaces the list.
+
+Names from a `requirements` file lose pysayme, dependents and tooling too. Names
+in `dists` lose only pysayme and dependents, and `extra-dists` are always added.
+`ignore-dists` and the project's own name are always removed.
+
+Each project file is in one of two scopes:
+- **test and tool code**: a path matching a `test-paths` glob (default:
+  `tests/*`, `test/*`, `*/tests/*`, `*/test/*`, `test_*.py`, `*/test_*.py`,
+  `*_test.py`, `conftest.py`, `*/conftest.py`, `tools/*`, `scripts/*`,
+  `benchmarks/*`, `examples/*`, `docs/*`). It is matched against every indexed
+  distribution.
+- **package code**: any other path. It is matched against the runtime
+  dependencies, plus each optional one whose top-level modules package code
+  imports (any absolute `import` in any package file, read from the AST).
+
+Scope applies to function, constant and behaviour matches. With `dists` or
+`requirements` set, or with no `[project]` dependencies, every file is matched
+against every distribution, as before.
+
 ## Index
 
 Indexing covers every `.py` file of each named installed distribution, except test
@@ -19,8 +52,18 @@ The token stream is cut into 4-token shingles, and each shingle is hashed to 64 
 (CRC32 token ids mixed with an FNV multiplier, vectorized in numpy). Each function
 is stored as a sorted unique `uint64` array.
 
+A function whose body only stores parameters or literals on its first argument
+(`self.x = x`), after an optional `super().__init__(...)`, is not indexed: such a
+body has nothing to share.
+
 Module-level `NAME = literal` assignments are indexed as constants. Lists and sets
-are canonicalized as sorted tuples.
+are canonicalized as sorted tuples. Values that carry no information are skipped
+(`extract.trivial`):
+- `None`, bools, and empty containers (`()`, `[]`, `{}`);
+- strings under 4 characters, and strings that spell their own name once case and
+  separators are ignored (`UNKNOWN = "unknown"`, `NOT_FOUND = "not-found"`);
+- ints of magnitude at most 16, multiples of 1/16 of magnitude at most 16
+  (`0.5`, `0.25`, `2.0`), and powers of ten (`1000`, `0.001`, `1e-9`).
 
 A distribution's index is cached in a pickle, together with its runtime exports and
 compiled callables (see below). The cache key covers the index parameters, the Python
@@ -114,6 +157,9 @@ Both prefix products are sparse matrix products (scipy). A length filter removes
 pairs whose sizes cannot qualify, and the surviving candidates are scored exactly
 with chunked sparse row products.
 
+A project function that calls the library function it matches (by the callee's
+last name) is a wrapper, not a copy, and is not reported.
+
 A project function is reported only when its qualifying pairs identify a single
 library shape. The shape count is taken over all indexed code, private included. A
 shape is a shingle set together with the free names its body references: the globals
@@ -137,12 +183,27 @@ project locations, keyed `path:qualname -> path:qualname`:
 
 These pairs are dropped:
 - a function paired with itself;
-- a function paired with a function nested in it.
+- a function paired with a function nested in it;
+- a pair where one side calls the other, by the callee's last name, with
+  `from M import f as g` resolved to `f`;
+- a pair whose shared shingles are mostly a call to one project function.
+
+For the last rule the project index records, for each function, its callees (a
+call's name, or the attribute of `obj.f(...)`) with their call sites, and the
+shingles that occur only in shingles overlapping a call to each. A callee counts
+when both sides call it, it is defined in the project, and one side calls it at a
+single site. Those calls' shingles are cut from both sides. The pair is dropped
+when either side is left with fewer than `min-shingles` shingles, or when the
+cut removes more than half of the shingles the two share and what is left no
+longer reaches `copy` (or `inlined`). Two getters that each forward to one helper
+with different arguments are dropped; two copies of a loop that both end in a
+call to the same helper are kept.
 
 Tests are held to the same rule as other code: copied tests are reported, and the fix
 is a shared helper or `pytest.mark.parametrize`.
 
-The ambiguity rule applies as it does for library matches. A copy pair is reported
+The ambiguity rule applies as it does for library matches, counting the pairs the
+rules above drop. A copy pair is reported
 only when each side matches a single other project shape. Here a shape is the shingle
 set alone: bodies that differ only in the callees they forward to are one repeated
 template, fixed by a shared helper or `parametrize`. Library matching counts callees
@@ -156,7 +217,34 @@ A project constant matches when either of these holds:
 - a public library collection of 3 or more items has the same value under any name.
 
 Collections that are an arithmetic progression of integers (`range` values) never
-match by value alone.
+match by value alone. Trivial values (see Index) never match, and a match counts
+only when the library constant's distribution is in the project file's scope.
+
+## Allowlist
+
+Each `[tool.pysayme.allow]` value is a reason string, or a table:
+
+```toml
+"src/a.py:f -> lib.m:f" = {reason = "...", claim = "optional-extra", until = "lib>=2"}
+```
+
+Keys other than `reason`, `claim` and `until`, and claims other than those below,
+are errors. Every entry needs a non-empty reason. Claims that depend on the match
+are checked while the entry still matches; an entry that no longer matches is
+reported as stale, as with strings.
+
+- `downstream`: the matched distribution (found from the right side's top-level
+  module) is not in `[project].dependencies`, and requires the project.
+- `optional-extra`: the matched distribution is not in `[project].dependencies`.
+- `reference`: one test file (under `roots`, matching `test-paths`) references
+  both sides: it imports a name of the side's qualname from the side's top-level
+  package, or reads it as an attribute of such an import (AST only).
+- `parity`: a label for code kept identical to another implementation; only the
+  reason is required.
+- `until = "<requirement>"`: fails once the highest lower bound (`>=`, `==`, `~=`,
+  `>`) the project declares for that distribution satisfies the requirement, so
+  `until = "numpy>=2"` expires when `[project].dependencies` says `numpy>=2.0`.
+  The distribution must be declared in `[project]` dependencies or extras.
 
 ## Parallelism
 
@@ -318,3 +406,10 @@ and under the same key, as a dict from (path, binding, kind tuple) to fingerprin
 Entries a new project's demand adds are computed and merged in. Crashes and timeouts
 are cached as such. Project fingerprints and verification are recomputed on every
 run.
+
+## Matching tools
+
+`tools/compare_reports.py` runs two pysayme source trees on one consumer project and
+lists the keys only one reports and the allowlist entries each leaves stale.
+`tools/explain_pair.py` shows why the self-join keeps or drops one pair: sizes,
+Jaccard, calls between the sides, and the shared-callee cut.

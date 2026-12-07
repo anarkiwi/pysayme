@@ -27,6 +27,8 @@ roots = ["src", "tests"]
 [tool.pysayme.allow]
 "src/app/util.py:runs -> somelib.masks:runs" = "why this copy is deliberate"
 "tools/a.py:f -> tools/b.py:g" = "why these two stay apart"
+"src/app/fast.py:blend -> src/app/slow.py:blend" = {reason = "reference for tests", claim = "reference"}
+"src/app/compat.py:take -> numpy:take" = {reason = "old numpy lacks it", until = "numpy>=2"}
 ```
 
 A full `pytest` run (no path arguments) then includes one `pyproject.toml::pysayme`
@@ -35,7 +37,7 @@ item. The item fails if any of these hold:
 - project code duplicates a public dependency function or constant;
 - a project function duplicates, or is inlined in, another project function;
 - an allowlist entry no longer matches (so the list only shrinks);
-- an allowlist entry has no reason.
+- an allowlist entry has no reason, or its `claim` or `until` does not hold.
 
 | Flag | Effect |
 |---|---|
@@ -78,8 +80,10 @@ iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 | `dists` | discovered | installed distributions to check against |
 | `requirements` | | requirements file(s) to take `dists` from |
 | `extra-dists`, `ignore-dists` | `[]` | add to / remove from the discovered `dists` |
+| `tool-dists` | pytest, black, pylint, build, ... | `fnmatch` patterns of tooling distributions not indexed unless runtime dependencies |
+| `test-paths` | `tests/*`, `test_*.py`, `tools/*`, ... | `fnmatch` globs of test and tool code, matched against every distribution |
 | `exclude` | `[]` | `fnmatch` globs of project paths to skip |
-| `allow` | `{}` | `"path:qualname -> module:qualname"` (or `-> path:qualname`) keys mapped to reasons |
+| `allow` | `{}` | `"path:qualname -> module:qualname"` (or `-> path:qualname`) keys mapped to a reason, or to `{reason, claim, until}` |
 | `copy` | `0.45` | shingle Jaccard for a copy |
 | `inlined` | `0.70` | share of a library function found inside a project one |
 | `min-shingles`, `min-inlined` | `12`, `30` | smallest function compared, and smallest one inlined |
@@ -93,7 +97,11 @@ iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 | `introspect` | `true` | import dependencies' public modules in a child process to find their public names (`--no-introspect`) |
 
 When `dists` and `requirements` are both unset, pysayme uses the installed
-`[project]` dependencies and extras, falling back to `requirements.txt`.
+`[project]` dependencies and extras, falling back to `requirements.txt`. Package
+code is then matched only against runtime dependencies and the extras it imports;
+code under `test-paths` against all of them. pysayme itself, and installed
+distributions that require the project, are never indexed. See
+[docs/design.md](docs/design.md#dependency-scope) for scope and allowlist claims.
 
 ## Docs
 

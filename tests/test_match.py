@@ -1,9 +1,12 @@
 """The prefix-filtered join against brute force; match selection; constants."""
 
+import ast
+from textwrap import dedent
+
 import numpy as np
 import pytest
 
-from pysayme import match
+from pysayme import extract, match
 from pysayme.extract import Const, Func
 
 
@@ -264,3 +267,239 @@ def test_balanced_chunks_cover_rows_evenly():
     totals = [sizes[a:b].sum() for a, b in zip(bounds[:-1], bounds[1:])]
     assert len(totals) == 3 and max(totals) <= 103
     assert list(balanced(np.array([5]), 4)) == [0, 1]
+
+
+def parsed(files, min_shingles=12):
+    """Detailed Funcs of {path: source}, as the gate indexes the project."""
+    out = []
+    for path, src in files.items():
+        tree = ast.parse(dedent(src))
+        out += extract.functions(tree, path, min_shingles=min_shingles, detail=True)
+    return out
+
+
+def keys(found):
+    return {m.key() for m in found}
+
+
+CHECKPOINT = {
+    "iq/checkpoint.py": '''
+        import os
+        import subprocess
+
+
+        def _git(path, *args):
+            """One git command's stdout in the tree at `path`, or None."""
+            try:
+                found = subprocess.run(
+                    ["git", "-C", str(path or "."), *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+            except OSError:
+                return None
+            return found.stdout.strip() if found.returncode == 0 else None
+
+
+        def git_rev(path=None):
+            """The revision of the tree at `path`."""
+            named = os.environ.get(REVISION_ENV, "").strip()
+            return named or _git(path, "rev-parse", "--short", "HEAD") or ""
+
+
+        def git_tag(path=None):
+            """The tag naming the tree at `path` exactly."""
+            named = os.environ.get(TAG_ENV, "").strip()
+            return named or _git(path, "describe", "--tags", "--exact-match") or ""
+        ''',
+}
+
+CLOCK = {
+    "ts/functional.py": """
+        import numpy as np
+
+
+        def _clock_impaired(data, jitter_ppm, drift_ppm, rng):
+            n = np.arange(len(data))
+            drift = np.cumsum(rng.normal(0, drift_ppm * 1e-6, len(data)))
+            jitter = rng.normal(0, jitter_ppm * 1e-6, len(data))
+            return np.interp(n + n * drift + jitter, n, data)
+
+
+        def clock_drift(data, drift_ppm=10, rng=None):
+            rng = rng or np.random.default_rng()
+            return _clock_impaired(data, 0, drift_ppm, rng)
+
+
+        def clock_jitter(data, jitter_ppm=10, rng=None):
+            rng = rng or np.random.default_rng()
+            return _clock_impaired(data, jitter_ppm, 0, rng)
+        """,
+}
+
+
+@pytest.mark.parametrize(
+    "files, pair",
+    [
+        (CHECKPOINT, "iq/checkpoint.py:git_rev -> iq/checkpoint.py:git_tag"),
+        (CLOCK, "ts/functional.py:clock_drift -> ts/functional.py:clock_jitter"),
+    ],
+)
+def test_self_pairs_sharing_one_call_are_not_copies(files, pair):
+    fs = parsed(files)
+    assert pair in keys(match.find_self(fs, defined=()))
+    assert pair not in keys(match.find_self(fs))
+
+
+MODULATE = """
+    import numpy as np
+
+
+    def ofdm_modulate(grid, fft_size, prefix, carriers):
+        symbols = np.zeros((len(grid), fft_size), complex)
+        symbols[:, carriers] = grid
+        time = np.fft.ifft(symbols, axis=1) * np.sqrt(fft_size)
+        out = [np.concatenate([t[-p:], t]) for t, p in zip(time, prefix)]
+        return np.concatenate(out) / np.sqrt(np.mean(np.abs(grid) ** 2))
+"""
+
+NR = """
+    import numpy as np
+    from ts.lte import ofdm_modulate as lte_modulate
+
+
+    def ofdm_modulate(grid, fft_size, spacing_hz):
+        symbols = np.zeros((len(grid), fft_size), complex)
+        symbols[:, centred(fft_size)] = grid
+        time = np.fft.ifft(symbols, axis=1) * np.sqrt(fft_size)
+        prefix = lengths(fft_size, spacing_hz)
+        out = [np.concatenate([t[-p:], t]) for t, p in zip(time, prefix)]
+        return CALLEE(grid, fft_size, prefix, centred(fft_size)) + np.concatenate(out)
+"""
+
+
+@pytest.mark.parametrize("callee, reported", [("lte_modulate", False), ("other", True)])
+def test_self_pair_where_one_calls_the_other(callee, reported):
+    fs = parsed({"ts/lte.py": MODULATE, "ts/nr.py": NR.replace("CALLEE", callee)})
+    pair = "ts/lte.py:ofdm_modulate -> ts/nr.py:ofdm_modulate"
+    assert (pair in keys(match.find_self(fs))) is reported
+
+
+COPIES = """
+    def summarize(rows, key):
+        totals = {}
+        for row in rows:
+            name = row[key].strip().lower()
+            if not name or name.startswith("#"):
+                continue
+            totals[name] = totals.get(name, 0) + row["count"] * row["weight"]
+        ranked = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))
+        return _render(ranked, key)
+"""
+
+
+def test_real_copy_calling_one_project_function_is_still_reported():
+    other = COPIES.replace("summarize", "tally").replace(
+        "_render(ranked, key)", "_render(ranked, 'x')"
+    )
+    helper = """
+        def _render(ranked, key):
+            lines = [f"{key}: {name} {total:.3f}" for name, total in ranked if total]
+            width = max((len(line) for line in lines), default=0)
+            return "\\n".join(line.rjust(width) for line in lines)
+    """
+    fs = parsed({"a.py": COPIES, "b.py": other, "c.py": helper})
+    (m,) = match.find_self(fs)
+    assert m.key() == "a.py:summarize -> b.py:tally" and m.kind == "copy"
+
+
+FUZZ = {
+    "tests/test_status_fuzz.py": """
+        def test_random_status_programs_are_exact(seed):
+            assert differential(
+                program(seed, size=40, kind="status", flags=0xFF, origin=0xC000),
+                lift_entry(seed, 0xC000, depth=3, fuse=True, inline=False),
+                cycles=4096,
+                decimal=False,
+                trace=None,
+                budget=64,
+                strict=True,
+            )
+            assert {op.mode for op in OPS} <= MODES
+    """,
+    "tests/test_carry_fuzz.py": """
+        def test_random_carry_programs_are_exact(seed):
+            assert differential(
+                program(seed, size=40, kind="carry", flags=0xFF, origin=0xC000),
+                lift_entry(seed, 0xC000, depth=3, fuse=True, inline=False),
+                cycles=4096,
+                decimal=False,
+                trace=None,
+                budget=64,
+                strict=True,
+            )
+            while QUEUE:
+                QUEUE.pop().close()
+    """,
+}
+
+
+def test_pair_sharing_mostly_calls_is_dropped():
+    fs = parsed(FUZZ, min_shingles=0)
+    pair = "tests/test_carry_fuzz.py:test_random_carry_programs_are_exact -> "
+    pair += "tests/test_status_fuzz.py:test_random_status_programs_are_exact"
+    kw = {"min_shingles": 4}
+    assert pair in keys(match.find_self(fs, defined=(), **kw))
+    helpers = {"program", "lift_entry", "differential"}
+    assert pair not in keys(match.find_self(fs, defined=helpers, **kw))
+    assert pair in keys(match.find_self(fs, **kw))
+    assert pair in keys(match.find_self(fs, defined={"program"}, **kw))
+
+
+def test_library_wrapper_is_not_a_copy():
+    lib = parsed({"lib/core.py": COPIES.replace("_render", "render")})
+    lib[0].qualname = "lib.core:summarize"
+    wrapper = COPIES.replace("_render(ranked, key)", "summarize(rows, key)")
+    proj = parsed({"p.py": wrapper})
+    assert match.find(proj, lib) == []
+    proj = parsed({"p.py": wrapper.replace("return summarize(", "return other(")})
+    assert [m.key() for m in match.find(proj, lib)] == [
+        "p.py:summarize -> lib.core:summarize"
+    ]
+
+
+def test_find_scope():
+    a = np.arange(0, 40)
+    lib = funcs([a], "lib")
+    proj = funcs([a.copy(), a.copy()], "proj")
+    proj[1].path = "tests/test_p.py"
+    out = match.find(proj, lib, scope=([False, True], [False]))
+    assert [m.project.path for m in out] == ["tests/test_p.py"]
+    assert len(match.find(proj, lib, scope=([False, False], [True]))) == 2
+
+
+def test_find_constants_trivial_and_scope():
+    lib = [
+        const("sig:REGISTRY", {}),
+        const("sig:HALF", 0.5),
+        const("sig:UNKNOWN", "unknown"),
+        const("sig:TIMEOUT", 300),
+        const("sig:COLORS", ("r", "g", "b")),
+    ]
+    proj = [
+        const("REGISTRY", {}),
+        const("HALF", 0.5),
+        const("UNKNOWN", "unknown"),
+        const("RESOLVED", "resolved"),
+        const("TIMEOUT", 300),
+        const("PALETTE", ("r", "g", "b")),
+    ]
+    got = {(p.qualname, lb.qualname) for p, lb in match.find_constants(proj, lib)}
+    assert got == {("TIMEOUT", "sig:TIMEOUT"), ("PALETTE", "sig:COLORS")}
+    wide = [False] * 4 + [True, False]
+    scoped = match.find_constants(proj, lib, scope=(wide, [False] * 5))
+    assert [(p.qualname, lb.qualname) for p, lb in scoped] == [
+        ("TIMEOUT", "sig:TIMEOUT")
+    ]

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import ast
 import builtins
+import math
 import zlib
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -44,6 +46,11 @@ REGISTRATIONS = frozenset(
 )
 
 
+def short_name(qualname):
+    """The last component of a ``module:qualname``: what a call site names."""
+    return qualname.rsplit(":", 1)[-1].rsplit(".", 1)[-1]
+
+
 @dataclass
 class Func:
     """One function, method or nested function, with its sorted unique shingles."""
@@ -54,9 +61,14 @@ class Func:
     shingles: np.ndarray = field(repr=False, compare=False)
     public: bool = True
     free: int = 0
+    calls: dict | None = field(default=None, repr=False, compare=False)
 
     def where(self):
         return f"{self.path}:{self.line}"
+
+    @property
+    def name(self):
+        return short_name(self.qualname)
 
 
 @dataclass
@@ -77,8 +89,10 @@ class _Tokens(ast.NodeVisitor):
     """Normalized preorder token stream: every non-builtin name is one token, so
     renames vanish; attribute names, builtins, operators and literals are kept."""
 
-    def __init__(self):
+    def __init__(self, aliases=None):
         self.out = []
+        self.calls = []
+        self.aliases = aliases or {}
 
     @staticmethod
     def name(ident):
@@ -87,6 +101,13 @@ class _Tokens(ast.NodeVisitor):
     def generic_visit(self, node):
         self.out.append(type(node).__name__)
         super().generic_visit(node)
+
+    def visit_Call(self, node):  # pylint: disable=invalid-name
+        start = len(self.out)
+        self.generic_visit(node)
+        name = callee(node)
+        if name and name not in BUILTINS:
+            self.calls.append((self.aliases.get(name, name), start, len(self.out)))
 
     def visit_Name(self, node):  # pylint: disable=invalid-name
         self.out.append(self.name(node.id))
@@ -122,8 +143,16 @@ def _token_id(tok):
     return tid
 
 
-def shingle_hashes(tokens, k=K):
-    """Sorted unique 64-bit hashes of every run of `k` consecutive tokens."""
+def callee(call):
+    """The name a call names: ``f`` of ``f(...)`` and of ``obj.f(...)``."""
+    f = call.func
+    if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name):
+        return f.attr
+    return getattr(f, "id", None)
+
+
+def _shingle_run(tokens, k=K):
+    """64-bit hash of the run of `k` tokens starting at each position."""
     if len(tokens) < k:
         return np.empty(0, np.uint64)
     ids = np.fromiter(map(_token_id, tokens), np.uint64, len(tokens))
@@ -132,7 +161,28 @@ def shingle_hashes(tokens, k=K):
     for i in range(1, k):
         h *= _MIX
         h ^= ids[i : i + n]
-    return np.unique(h)
+    return h
+
+
+def shingle_hashes(tokens, k=K):
+    """Sorted unique 64-bit hashes of every run of `k` consecutive tokens."""
+    return np.unique(_shingle_run(tokens, k))
+
+
+def _call_shingles(run, calls, k=K):
+    """{callee: (call sites, hashes only shingles overlapping a call to it hold)}."""
+    spans = defaultdict(list)
+    for name, start, end in calls:
+        spans[name].append((start, end))
+    out = {}
+    for name, where in spans.items():
+        mark = np.zeros(len(run) + 1, np.int64)
+        for start, end in where:
+            mark[max(0, start - k + 1)] += 1
+            mark[min(len(run), end)] -= 1
+        inside = np.cumsum(mark[:-1]) > 0
+        out[name] = (len(where), np.setdiff1d(run[inside], run[~inside]))
+    return out
 
 
 def body(fn):
@@ -144,11 +194,65 @@ def body(fn):
     return stmts
 
 
-def shingles(fn, k=K):
-    t = _Tokens()
+def _tokens(fn, aliases=None):
+    t = _Tokens(aliases)
     for stmt in body(fn):
         t.visit(stmt)
-    return shingle_hashes(t.out, k)
+    return t
+
+
+def shingles(fn, k=K):
+    return shingle_hashes(_tokens(fn).out, k)
+
+
+def _plain(value, params):
+    if isinstance(value, ast.Name):
+        return value.id in params
+    if isinstance(value, ast.Tuple):
+        return all(_plain(e, params) for e in value.elts)
+    try:
+        ast.literal_eval(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _super_init(stmt):
+    call = stmt.value if isinstance(stmt, ast.Expr) else None
+    f = getattr(call, "func", None)
+    return (
+        isinstance(call, ast.Call)
+        and isinstance(f, ast.Attribute)
+        and f.attr == "__init__"
+        and isinstance(f.value, ast.Call)
+        and getattr(f.value.func, "id", None) == "super"
+    )
+
+
+def boilerplate(fn):
+    """Whether `fn`'s body only stores parameters or literals on its first argument
+    (``self.x = x``), after an optional ``super().__init__(...)``: nothing to share."""
+    params = {a.arg for a in ast.walk(fn.args) if isinstance(a, ast.arg)}
+    first = fn.args.posonlyargs + fn.args.args
+    if not first:
+        return False
+    own = first[0].arg
+    for stmt in body(fn):
+        if _super_init(stmt) or isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets, value = [stmt.target], stmt.value
+        elif isinstance(stmt, ast.Assign):
+            targets, value = stmt.targets, stmt.value
+        else:
+            return False
+        elts = [e for t in targets for e in getattr(t, "elts", [t])]
+        if not all(
+            isinstance(e, ast.Attribute) and getattr(e.value, "id", None) == own
+            for e in elts
+        ) or not _plain(value, params - {own}):
+            return False
+    return True
 
 
 def registered(node):
@@ -203,23 +307,77 @@ def free_names(fn):
     return zlib.crc32("\0".join(sorted(loads - bound)).encode())
 
 
-def functions(tree, display, module="", min_shingles=12, k=K):
+def import_aliases(tree):
+    """{local name: imported name} of `tree`'s renaming ``from M import a as b``."""
+    return {
+        a.asname: a.name
+        for node in _module_level(tree.body)
+        if isinstance(node, ast.ImportFrom)
+        for a in node.names
+        if a.asname
+    }
+
+
+def functions(tree, display, module="", min_shingles=12, k=K, detail=False):
+    """Funcs of `tree`'s defs with `min_shingles` or more shingles, except
+    boilerplate ones; with `detail`, each records the shingles its calls hold."""
     out = []
+    aliases = import_aliases(tree) if detail else None
     for name, node, pub in walk_defs(tree):
-        if isinstance(node, _FUNCS):
-            sh = shingles(node, k)
+        if isinstance(node, _FUNCS) and not boilerplate(node):
+            t = _tokens(node, aliases)
+            run = _shingle_run(t.out, k)
+            sh = np.unique(run)
             if len(sh) >= min_shingles:
                 q = f"{module}:{name}" if module else name
-                out.append(Func(q, display, node.lineno, sh, pub, free_names(node)))
+                f = Func(q, display, node.lineno, sh, pub, free_names(node))
+                if detail:
+                    f.calls = _call_shingles(run, t.calls, k)
+                out.append(f)
     return out
 
 
-def trivial(v):
+def facts(tree):
+    """(top-level modules `tree` imports absolutely, names it defines)."""
+    tops, defs = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            tops.update(a.name.split(".", 1)[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            tops.add(node.module.split(".", 1)[0])
+        elif isinstance(node, _DEFS):
+            defs.add(node.name)
+    return tops, defs
+
+
+def _fold(text):
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def _simple_number(v):
+    """Small ints, binary fractions of sixteenths up to 16, and powers of ten."""
+    if isinstance(v, int) and abs(v) <= 16:
+        return True
+    if isinstance(v, float) and not math.isfinite(v):
+        return False
+    if abs(v) <= 16 and float(v * 16).is_integer():
+        return True
+    if v == 0:
+        return False
+    exp = round(math.log10(abs(v)))
+    return abs(v) == 10**exp if exp >= 0 else abs(v) == float(f"1e{exp}")
+
+
+def trivial(v, name=None):
+    """Whether a constant's value carries no information: None, a bool, an empty
+    container, a short string or one spelling its own `name`, or a simple number."""
     if isinstance(v, bool) or v is None:
         return True
     if isinstance(v, str):
-        return len(v) < 4
-    return isinstance(v, (int, float, tuple)) and v in (0, 1, -1, ())
+        return len(v) < 4 or (name is not None and _fold(v) == _fold(name))
+    if isinstance(v, (tuple, dict)):
+        return not v
+    return isinstance(v, (int, float)) and _simple_number(v)
 
 
 def _assignments(tree):
@@ -273,7 +431,7 @@ def constants(tree, display, module=""):
             lit = literal(value)
         except ValueError:
             continue
-        if not trivial(lit):
+        if not trivial(lit, name):
             q = f"{module}:{name}" if module else name
             out.append(Const(q, display, line, lit))
     return out

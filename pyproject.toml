@@ -71,13 +71,10 @@ parallel = true
 source-roots = ["src"]
 
 [tool.pylint.design]
-max-attributes = 24
+max-attributes = 32
 
 [tool.pylint."messages control"]
 disable = ["missing-function-docstring", "too-many-arguments", "too-many-positional-arguments", "too-many-locals"]
 
 [tool.pysayme]
 roots = ["src"]
-
-[tool.pysayme.allow]
-"src/pysayme/extract.py:constants -> src/pysayme/extract.py:functions" = "parallel extractors of different node kinds sharing only the qualname scaffold"

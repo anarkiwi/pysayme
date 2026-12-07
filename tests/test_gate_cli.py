@@ -3,7 +3,7 @@
 import pytest
 
 from conftest import KEYS, UNRELATED
-from pysayme import Config, check, load_config, report, runtime
+from pysayme import Config, behaviour, check, load_config, report, runtime
 from pysayme.cli import main
 
 
@@ -114,3 +114,49 @@ def test_cli_no_introspect(project, capsys, monkeypatch):
     assert main(["--config", cfg, "--no-introspect"]) == 1
     assert len(capsys.readouterr().out.splitlines()) == len(KEYS)
     assert main(["rank", "--config", cfg, "--no-introspect"]) == 0
+
+
+SCOPED = """
+[project]
+name = "proj"
+dependencies = []
+optional-dependencies = {dev = ["fakelib"]}
+
+[tool.pysayme]
+roots = ["proj", "tests"]
+"""
+
+
+def test_package_code_matched_only_against_its_scope(project):
+    (project / "pyproject.toml").write_text(SCOPED)
+    mod = project / "proj" / "mod.py"
+    copy = mod.read_text().split("def mysum", 1)[1].split("\n\n\n", 1)[0]
+    (project / "tests").mkdir()
+    (project / "tests" / "test_dup.py").write_text(f"def mysum{copy}\n")
+    cfg = load_config(project / "pyproject.toml", progress=False)
+    assert (cfg.runtime, cfg.optional) == ([], ["fakelib"])
+    found = set(report(cfg))
+    assert "tests/test_dup.py:mysum -> fakelib:accumulate" in found
+    assert not {k for k in found if k.startswith("proj/mod.py") and "fakelib" in k}
+    mod.write_text("import fakelib\n" + mod.read_text())
+    assert KEYS <= set(report(cfg))
+
+
+def test_scope_for_behaviour(project, monkeypatch):
+    (project / "pyproject.toml").write_text(SCOPED)
+    seen = []
+
+    def fake(project_, idx, *args):
+        scope = args[-1]
+        seen.extend((c.path, scope(c)) for c in project_)
+        assert idx
+        return []
+
+    monkeypatch.setattr(behaviour, "find", fake)
+    (project / "tests").mkdir()
+    (project / "tests" / "test_b.py").write_text("def f(x: float):\n    return x\n")
+    (project / "proj" / "ok.py").write_text("def g(x: float):\n    return x\n")
+    cfg = load_config(project / "pyproject.toml", progress=False, behaviour=True)
+    report(cfg)
+    got = dict(seen)
+    assert got["tests/test_b.py"] is None and got["proj/ok.py"] == frozenset()

@@ -132,6 +132,18 @@ def test_constants():
             Z: int
             a.b = 5
             P, Q = R = 7, 8
+            HALF = 0.5
+            QUARTER: float = 0.25
+            TEN = 10
+            TOL = 1e-9
+            BIG = 1000000
+            ODD = 0.3
+            REGISTRY: dict[str, Feature] = {}
+            NOTHING = []
+            UNKNOWN = "unknown"
+            RESOLVED = "resolved"
+            NOT_FOUND = "not-found"
+            LABEL = "unknown"
             """))
     got = {c.qualname: c.value for c in extract.constants(tree, "m.py", "m")}
     assert got == {
@@ -142,9 +154,9 @@ def test_constants():
         "m:E": {"b": 2, "a": 1},
         "m:F": (1, 2, 3),
         "m:G": ("y", "z"),
-        "m:P": 7,
-        "m:Q": 8,
         "m:R": (7, 8),
+        "m:ODD": 0.3,
+        "m:LABEL": "unknown",
     }
 
 
@@ -320,3 +332,138 @@ def test_free_names_ignore_locals_and_keep_callees():
     nested = free("def k(a):\n    def inner():\n        return a\n    return inner()\n")
     assert base == renamed != other
     assert nested == free("def m(z):\n    return z\n")
+
+
+@pytest.mark.parametrize(
+    "value, name, want",
+    [
+        (None, "X", True),
+        (False, "X", True),
+        (16, "X", True),
+        (-16, "X", True),
+        (17, "X", False),
+        (0.5, "HALF", True),
+        (0.25, "X", True),
+        (2.0, "X", True),
+        (10, "X", True),
+        (1000, "X", True),
+        (1e-9, "TOL", True),
+        (0.001, "X", True),
+        (300, "TIMEOUT", False),
+        (4096, "X", False),
+        (0.3, "X", False),
+        (3.14159, "X", False),
+        (float("inf"), "X", False),
+        ((), "X", True),
+        ({}, "REGISTRY", True),
+        (("a", "b"), "X", False),
+        ({"a": 1}, "X", False),
+        ("ab", "X", True),
+        ("unknown", "UNKNOWN", True),
+        ("resolved", "RESOLVED", True),
+        ("not-found", "NOT_FOUND", True),
+        ("unknown", "LABEL", False),
+        ("unknown", None, False),
+        (b"\x00\x01", "X", False),
+    ],
+)
+def test_trivial(value, name, want):
+    assert extract.trivial(value, name) is want
+
+
+INIT = """
+class Base:
+    def __init__(self, a, b=3, *, c=None):
+        super().__init__(a)
+        self.a = a
+        self.b, self.c = b, c
+        self.items: list = []
+        self.flag = True
+        self.mode = "fast"
+        self.limits = (0, 255)
+        pass
+
+class Worker:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = len(b)
+        self.c = a
+        self.d = b
+        self.e = a
+
+class Free:
+    def __init__(self, a):
+        self.a = a
+        self.b = GLOBAL
+        self.c = a
+        self.d = a
+        self.e = a
+
+def plain(a, b, c):
+    a.x = b
+    a.y = c
+    a.z = b
+    a.w = c
+    a.v = b
+
+def nothing():
+    x.y = 1
+    x.z = 2
+    x.w = 3
+    x.v = 4
+"""
+
+
+def test_boilerplate_bodies_are_not_indexed():
+    tree = ast.parse(dedent(INIT))
+    got = {f.qualname for f in extract.functions(tree, "p.py", min_shingles=0)}
+    assert got == {"Worker.__init__", "Free.__init__", "nothing"}
+
+
+CALLS = """
+import os
+from .vcs import run_git as _git
+
+def git_rev(path=None):
+    named = os.environ.get(REVISION_ENV, "").strip()
+    return named or _git(path, "rev-parse", "--short", "HEAD") or ""
+
+def nested(x):
+    return helper(other(x, 1), 2) + obj.method(3) + len(x) + a.b.deep(4)
+"""
+
+
+def test_detail_records_calls():
+    tree = ast.parse(dedent(CALLS))
+    found = extract.functions(tree, "p.py", min_shingles=0, detail=True)
+    rev, nested = found[0], found[1]
+    assert set(rev.calls) == {"run_git"}
+    assert rev.name == "git_rev"
+    sites, held = rev.calls["run_git"]
+    assert sites == 1
+    assert len(held) and np.isin(held, rev.shingles).all()
+    rest = np.setdiff1d(rev.shingles, held)
+    assert len(rest) and not np.isin(rest, held).any()
+    assert set(nested.calls) == {"helper", "other", "method"}
+    assert len(nested.calls["helper"][1]) >= len(nested.calls["other"][1])
+    plain = extract.functions(tree, "p.py", min_shingles=0, detail=False)
+    assert [f.calls for f in plain] == [None, None]
+
+
+def test_facts():
+    tree = ast.parse(dedent("""
+        import numpy.linalg as la, os
+        from scipy import signal
+        from . import sibling
+        from .pkg import thing
+
+        def f():
+            import yaml
+
+            class Inner:
+                def g(self):
+                    pass
+    """))
+    tops, defs = extract.facts(tree)
+    assert tops == {"numpy", "os", "scipy", "yaml"}
+    assert defs == {"f", "Inner", "g"}
