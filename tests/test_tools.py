@@ -100,14 +100,18 @@ def test_compare_reports(project, capsys):
     got = compare_reports.report(src, project)
     assert "proj/mod.py:unrelated -> proj/other.py:o" in got["found"]
     assert got["dists"] == ["fakelib"] and got["allow"] == []
+    assert got["narrowings"] == [] and got["unchecked"] == []
     old = {"found": {"a": "", "b": ""}, "allow": ["a", "x"], "dists": ["d", "e"]}
     new = {"found": {"b": "", "c": ""}, "allow": ["a", "x"], "dists": ["e"]}
+    new["unchecked"] = ["scripts/ (2 files)"]
     assert compare_reports.compare(old, new) == {
         "dropped": ["a"],
         "added": ["c"],
         "stale before": ["x"],
         "stale now": ["a", "x"],
         "dists dropped": ["d"],
+        "narrowings without a reason": [],
+        "unchecked": ["scripts/ (2 files)"],
     }
     assert compare_reports.main([str(src), str(src), str(project)]) == 0
     assert "dropped (0):" in capsys.readouterr().out

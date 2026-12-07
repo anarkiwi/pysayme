@@ -20,10 +20,14 @@ def unrelated(path, mode):
 
 LIB = {
     "fakelib/__init__.py": """
+        from . import dyn, lazy, stars
         from ._core import COLORS, accumulate, transform
         from .util import helper
 
-        __all__ = ["COLORS", "STEPS", "TIMEOUT", "accumulate", "helper", "transform"]
+        __all__ = [
+            "COLORS", "STEPS", "TIMEOUT", "accumulate", "dyn", "helper", "lazy",
+            "stars", "transform",
+        ]
         TIMEOUT = 300
         STEPS = (1, 2, 3, 4)
     """,

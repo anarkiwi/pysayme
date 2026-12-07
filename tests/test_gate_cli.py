@@ -147,7 +147,7 @@ def test_scope_for_behaviour(project, monkeypatch):
     seen = []
 
     def fake(project_, idx, *args):
-        scope = args[-1]
+        scope = args[-2]
         seen.extend((c.path, scope(c)) for c in project_)
         assert idx
         return []
@@ -160,3 +160,47 @@ def test_scope_for_behaviour(project, monkeypatch):
     report(cfg)
     got = dict(seen)
     assert got["tests/test_b.py"] is None and got["proj/ok.py"] == frozenset()
+
+
+def test_notices_of_narrowings_and_unchecked_code(project, capsys):
+    for rel in ("scripts/a.py", "scripts/b.py", "tools/x/y.py", "setup.py", "gen/z.py"):
+        (project / rel).parent.mkdir(parents=True, exist_ok=True)
+        (project / rel).write_text("X = 1\n")
+    path = project / "pyproject.toml"
+    allow = "".join(f'"{k}" = "deliberate"\n' for k in KEYS)
+    text = path.read_text().replace(
+        'roots = ["proj"]', 'roots = ["proj"]\nexclude = ["gen/*"]'
+    )
+    path.write_text(text + "[tool.pysayme.allow]\n" + allow)
+    res = check(load_config(path, progress=False))
+    assert res.narrowing == ['exclude "gen/*"']
+    assert res.unchecked == [
+        "scripts/ (2 files)",
+        "setup.py (1 file)",
+        "tools/ (1 file)",
+    ]
+    assert res.ok and not res.new
+    assert "(fails with strict-reasons = true)" in res.notices()
+    assert "unchecked: no root covers these" in str(res)
+    assert main(["--config", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "  scripts/ (2 files)" in out and '  exclude "gen/*"' in out
+    for key in ("strict-reasons", "strict-roots"):
+        path.write_text(
+            text.replace("[tool.pysayme]", f"[tool.pysayme]\n{key} = true")
+            + "[tool.pysayme.allow]\n"
+            + allow
+        )
+        assert not check(load_config(path, progress=False)).ok
+        assert main(["--config", str(path)]) == 1
+    reasoned = text.replace('exclude = ["gen/*"]', 'exclude = {"gen/*" = "generated"}')
+    path.write_text(reasoned + "[tool.pysayme.allow]\n" + allow)
+    assert not check(load_config(path, progress=False)).narrowing
+
+
+def test_problems_keep_notices():
+    res = check(
+        Config(allow={"gone": "old"}, ignore_dists=["py65"], exclude={"a/*": "why"}), {}
+    )
+    assert res.narrowing == ['ignore-dists "py65"']
+    assert 'ignore-dists "py65"' in str(res.problems())

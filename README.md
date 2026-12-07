@@ -37,7 +37,13 @@ item. The item fails if any of these hold:
 - project code duplicates a public dependency function or constant;
 - a project function duplicates, or is inlined in, another project function;
 - an allowlist entry no longer matches (so the list only shrinks);
-- an allowlist entry has no reason, or its `claim` or `until` does not hold.
+- an allowlist entry has no reason, or its `claim` or `until` does not hold;
+- with `strict-reasons`, an `exclude` or `ignore-dists` entry has no reason;
+- with `strict-roots`, a tracked `.py` file is in no root and no `exclude`.
+
+Without the strict keys, those two are printed as notices (and a pytest warning).
+Under pytest-xdist the item runs once, sized to one worker's share of CPUs and
+memory, and writes progress to stderr (`-s` or `-rA` shows it).
 
 | Flag | Effect |
 |---|---|
@@ -79,21 +85,26 @@ iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 | `roots` | `["."]` | project paths to check; git-tracked and unignored `.py` files |
 | `dists` | discovered | installed distributions to check against |
 | `requirements` | | requirements file(s) to take `dists` from |
-| `extra-dists`, `ignore-dists` | `[]` | add to / remove from the discovered `dists` |
+| `extra-dists` | `[]` | add to the discovered `dists` |
+| `ignore-dists` | `{}` | remove from the discovered `dists`: `{"dist" = "reason"}` (a list is accepted, with a notice per entry) |
 | `tool-dists` | pytest, black, pylint, build, ... | `fnmatch` patterns of tooling distributions not indexed unless runtime dependencies |
 | `test-paths` | `tests/*`, `test_*.py`, `tools/*`, ... | `fnmatch` globs of test and tool code, matched against every distribution |
-| `exclude` | `[]` | `fnmatch` globs of project paths to skip |
+| `exclude` | `{}` | project paths to skip: `{"glob" = "reason"}` (a list is accepted, with a notice per entry) |
+| `strict-reasons` | `false` | fail on `exclude` and `ignore-dists` entries without a reason |
+| `strict-roots` | `false` | fail on tracked `.py` files no root covers and no `exclude` names |
 | `allow` | `{}` | `"path:qualname -> module:qualname"` (or `-> path:qualname`) keys mapped to a reason, or to `{reason, claim, until}` |
 | `copy` | `0.45` | shingle Jaccard for a copy |
 | `inlined` | `0.70` | share of a library function found inside a project one |
 | `min-shingles`, `min-inlined` | `12`, `30` | smallest function compared, and smallest one inlined |
+| `tests` | copy `0.6`, inlined `0.8`, min-shingles `16`, min-inlined `40` | `[tool.pysayme.tests]`: the four thresholds above for code under `test-paths` |
 | `private` | `false` | also match private library code |
 | `ambiguous` | `false` | also report matches that fit several functions |
 | `self` | `true` | also match project functions against each other |
-| `jobs` | all CPUs | worker processes and join threads |
-| `child-memory` | an even share of memory | peak resident bytes a behaviour task may reach, on a fresh child, before it is ended and its call skipped |
+| `jobs` | all CPUs (under xdist, CPUs / workers) | worker processes and join threads |
+| `child-memory` | an even share of memory (under xdist, of one worker's share) | peak resident bytes a behaviour task may reach, on a fresh child, before it is ended and its call skipped |
 | `cache` | `true` | cache dependency indexes (`$PYSAYME_CACHE`, else `~/.cache/pysayme`) |
 | `behaviour` | `false` | also run project functions and dependency callables (compiled ones included) on seeded probes, and report project functions that behave like one (`--behaviour`); executes dependency code, so meant as a release gate |
+| `edge-probes` | `false` | with `behaviour`, also require a match to hold on integer wrap points, large magnitudes and odd lengths; slower |
 | `introspect` | `true` | import dependencies' public modules in a child process to find their public names (`--no-introspect`) |
 
 When `dists` and `requirements` are both unset, pysayme uses the installed

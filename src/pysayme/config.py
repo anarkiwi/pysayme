@@ -45,6 +45,7 @@ TEST_PATHS = (
     "examples/*",
     "docs/*",
 )
+TESTS = {"copy": 0.6, "inlined": 0.8, "min-shingles": 16, "min-inlined": 40}
 
 
 @dataclass
@@ -60,7 +61,11 @@ class Config:
     test_paths: list = field(default_factory=lambda: list(TEST_PATHS))
     tool_dists: list = field(default_factory=lambda: list(TOOL_DISTS))
     allow: dict = field(default_factory=dict)
-    exclude: list = field(default_factory=list)
+    exclude: dict = field(default_factory=dict)
+    ignore_dists: dict = field(default_factory=dict)
+    strict_reasons: bool = False
+    strict_roots: bool = False
+    tests: dict = field(default_factory=dict)
     copy: float = match.COPY
     inlined: float = match.INLINED
     min_shingles: int = 12
@@ -70,6 +75,7 @@ class Config:
     ambiguous: bool = False
     self_join: bool = True
     behaviour: bool = False
+    edge_probes: bool = False
     jobs: int = 0
     child_memory: int = 0
     cache: bool = True
@@ -80,6 +86,12 @@ class Config:
     vectorize_confidence: str = "proved"
     vectorize_exclude: list = field(default_factory=lambda: list(vectorize.EXCLUDE))
     array_libs: list = field(default_factory=lambda: ["numpy", "scipy"])
+
+    def test_thresholds(self):
+        """(copy, inlined, min-shingles, min-inlined) for test code: TESTS
+        overridden by ``[tool.pysayme.tests]``."""
+        t = {**TESTS, **self.tests}
+        return t["copy"], t["inlined"], t["min-shingles"], t["min-inlined"]
 
     def wide(self, rel):
         """Whether project path `rel` is test or tool code, matched against every
@@ -234,6 +246,27 @@ _KEYS = {
     if f.name not in ("base", "progress", "runtime", "optional", "project")
 }
 _KEYS["self"] = _KEYS.pop("self-join")
+_REASONED = ("exclude", "ignore-dists")
+
+
+def reasoned(key, value):
+    """{entry: reason} of a narrowing key's list (no reasons) or table form."""
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, (list, tuple)):
+        return dict.fromkeys(value, "")
+    raise ValueError(f"[tool.pysayme] {key} must be a list or a table of reasons")
+
+
+def _tests(value):
+    if not isinstance(value, dict):
+        raise ValueError("[tool.pysayme.tests] must be a table")
+    unknown = set(value) - set(TESTS)
+    if unknown:
+        raise ValueError(
+            f"unknown [tool.pysayme.tests] keys: {', '.join(sorted(unknown))}"
+        )
+    return dict(value)
 
 
 def load_config(pyproject="pyproject.toml", **overrides):
@@ -245,12 +278,17 @@ def load_config(pyproject="pyproject.toml", **overrides):
         with open(path, "rb") as f:
             doc = tomllib.load(f)
     cfg = dict(doc.get("tool", {}).get("pysayme", {}))
+    for key in _REASONED:
+        if key in cfg:
+            cfg[key] = reasoned(key, cfg[key])
+    if "tests" in cfg:
+        cfg["tests"] = _tests(cfg["tests"])
     base = path.resolve().parent
     if overrides.get("dists") is not None:
         cfg["dists"] = overrides.pop("dists")
     kw = {_KEYS[k]: v for k, v in cfg.items() if k in _KEYS and k != "dists"}
     kw.update({k: v for k, v in overrides.items() if v is not None})
-    unknown = set(cfg) - set(_KEYS) - {"requirements", "extra-dists", "ignore-dists"}
+    unknown = set(cfg) - set(_KEYS) - {"requirements", "extra-dists"}
     if unknown:
         raise ValueError(f"unknown [tool.pysayme] keys: {', '.join(sorted(unknown))}")
     dists, runtime, optional = discover_dists(cfg, doc, base)

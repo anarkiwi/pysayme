@@ -450,7 +450,9 @@ def _module_level(stmts):
 
 
 class Module(NamedTuple):
-    """What one module (or its ``.pyi`` stub) binds and exports, statically."""
+    """What one module (or its ``.pyi`` stub) binds and exports, statically:
+    `declared` when it assigns ``__all__`` at all, `explicit` the names it
+    re-exports with the ``import x as x`` idiom."""
 
     name: str
     imports: tuple
@@ -458,6 +460,8 @@ class Module(NamedTuple):
     bound: frozenset
     all_names: frozenset | None
     all_from: tuple
+    declared: bool = False
+    explicit: frozenset = frozenset()
 
 
 _SEQUENCE_CALLS = frozenset(("list", "tuple", "sorted", "set", "frozenset"))
@@ -569,9 +573,10 @@ def module_info(tree, module, package):
     if not package:
         parts = parts[:-1]
     imports, stars, bound, aliases = [], [], set(), {}
-    names, mods, known = set(), [], None
+    names, mods, known, explicit = set(), [], None, set()
     for node in _module_level(tree.body):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            explicit.update(a.asname for a in node.names if a.asname == a.name)
             got, star = _imported(node, parts)
             stars += star
             for local, target, imp in got:
@@ -596,4 +601,6 @@ def module_info(tree, module, package):
         frozenset(b for b in bound if not b.startswith("_")),
         frozenset(names) if known else None,
         tuple(mods) if known else (),
+        known is not None,
+        frozenset(explicit),
     )

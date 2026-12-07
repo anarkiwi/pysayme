@@ -71,10 +71,10 @@ parallel = true
 source-roots = ["src"]
 
 [tool.pylint.design]
-max-attributes = 32
+max-attributes = 40
 
 [tool.pylint."messages control"]
 disable = ["missing-function-docstring", "too-many-arguments", "too-many-positional-arguments", "too-many-locals"]
 
 [tool.pysayme]
-roots = ["src"]
+roots = ["src", "tests", "tools"]

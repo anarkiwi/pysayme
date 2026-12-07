@@ -25,12 +25,21 @@ FALLBACK = frozenset(("f8[]", "int"))
 UNKNOWN = frozenset()
 MAX_REQUIRED = 3
 CALL_TIMEOUT = 2.0
+EDGE_TIMEOUT = 0.25
 OUTPUT_CAP = 1 << 20
 PROBES = (
     {"bytes": (0, 1, 5, 17), "array": (7, 64, 7, 64), "int": (3, 8, 5, 12)},
     {"bytes": (2, 9, 31, 64), "array": (11, 33, 11, 33), "int": (4, 6, 9, 7)},
+    {
+        "bytes": (3, 255, 256, 257, 1, 1000, 4, 0),
+        "array": (1, 2, 129, 1000, 5, 3, 256, 33),
+        "int": (1 << 15, -(1 << 15), 1 << 16, 1 << 31, -(1 << 31), 1 << 32)
+        + ((1 << 63) - 1, -3),
+        "scale": (1e3, -1.0, 2.0**15, 2.0**31, 1e9, -(2.0**16), 1e12, 1e-6),
+    },
 )
 N_PROBES = 4
+EDGE = 2
 _ARRAYS = (
     "ndarray",
     "NDArray",
@@ -253,16 +262,79 @@ def _stub_kinds(obj, modules):
     return {}
 
 
+_OPERATORS = (ast.BinOp, ast.UnaryOp, ast.Compare, ast.BoolOp)
+_OPERATOR_PARTS = _OPERATORS + (
+    ast.Name,
+    ast.Constant,
+    ast.operator,
+    ast.unaryop,
+    ast.cmpop,
+    ast.boolop,
+    ast.expr_context,
+)
+
+
+def _returned(obj):
+    """The expression `obj`'s body returns when the body is that one return (or
+    `obj` is that lambda), with its parameter names; else (None, ())."""
+    try:
+        tree = ast.parse(inspect.cleandoc("\n" + inspect.getsource(obj)))
+    except (OSError, TypeError, SyntaxError, ValueError):
+        return None, ()
+    node = next(
+        (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.Lambda))),
+        None,
+    )
+    if node is None:
+        return None, ()
+    params = {a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg)}
+    if isinstance(node, ast.Lambda):
+        return node.body, params
+    stmts = node.body
+    if stmts and isinstance(stmts[0], ast.Expr):
+        if isinstance(stmts[0].value, ast.Constant):
+            stmts = stmts[1:]
+    if len(stmts) == 1 and isinstance(stmts[0], ast.Return):
+        return stmts[0].value, params
+    return None, ()
+
+
+def operator_only(obj):
+    """Whether library callable `obj` is an operator by another name: an alias of
+    an ``operator`` function, or a function whose body only returns one operator
+    expression of its parameters and literals (``return b - a``), or one call on
+    its parameters alone (``return op(a, b)``). Matching one says nothing."""
+    if getattr(obj, "__module__", None) in ("operator", "_operator"):
+        return True
+    if not inspect.isfunction(obj):
+        return False
+    expr, params = _returned(obj)
+    if isinstance(expr, ast.Call):
+        return (
+            bool(expr.args)
+            and not expr.keywords
+            and all(isinstance(a, ast.Name) and a.id in params for a in expr.args)
+        )
+    if not isinstance(expr, _OPERATORS):
+        return False
+    names = [n.id for n in ast.walk(expr) if isinstance(n, ast.Name)]
+    return all(isinstance(n, _OPERATOR_PARTS) for n in ast.walk(expr)) and all(
+        n in params for n in names
+    )
+
+
 def spec(obj, module=None):
     """Spec of a library callable, or None when it is not probed: a class, a
-    generator or coroutine, no signature, or no 1 to MAX_REQUIRED required
-    positional parameters (or any required keyword-only one)."""
+    generator or coroutine, an operator by another name (operator_only), no
+    signature, or no 1 to MAX_REQUIRED required positional parameters (or any
+    required keyword-only one)."""
     obj = inspect.unwrap(obj)
     if (
         inspect.isclass(obj)
         or inspect.isgeneratorfunction(obj)
         or inspect.iscoroutinefunction(obj)
         or inspect.isasyncgenfunction(obj)
+        or operator_only(obj)
     ):
         return None
     docs = doc_types(getattr(obj, "__doc__", None))
@@ -353,14 +425,15 @@ def make(kind, probe_set, param, index):
     """Probe input `index` of `kind` for parameter position `param`; numeric
     arrays hold one zero."""
     table = PROBES[probe_set]
-    shifted = (index + param) % N_PROBES
+    shifted = (index + param) % n_probes(probe_set)
     rng = _rng(probe_set, kind, param, index)
+    scale = table.get("scale", (1.0,) * len(table["int"]))[shifted]
     if kind == "bytes":
         return rng.bytes(table["bytes"][shifted])
     if kind == "int":
         return table["int"][shifted]
     if kind == "float":
-        return float(np.round(rng.uniform(-1.0, 3.0), 3))
+        return float(np.round(rng.uniform(-1.0, 3.0), 3)) * scale
     n = table["array"][index]
     if kind == "bool[]":
         return rng.random(n) < 0.5
@@ -368,7 +441,12 @@ def make(kind, probe_set, param, index):
     if kind == "c16[]":
         x = x + 1j * rng.standard_normal(n)
     x[rng.integers(n)] = 0
-    return x
+    return x * scale
+
+
+def n_probes(probe_set):
+    """The number of probes in probe set `probe_set`."""
+    return len(PROBES[probe_set]["int"])
 
 
 class Raised(NamedTuple):
@@ -469,9 +547,11 @@ ROUNDINGS = (np.trunc, np.floor, np.ceil, np.rint)
 
 
 def near_identities(x):
-    """What `x` is when passed through cut to whole numbers: each of `ROUNDINGS`
-    of a float array of 2 or more elements, as floats and as int64; none for
-    anything else."""
+    """What `x` is when passed through cast or cut to whole numbers: a scalar as a
+    0-d int64 or float64 array; each of `ROUNDINGS` of a float array of 2 or more
+    elements, as floats and as int64; none for anything else."""
+    if isinstance(x, (int, float)) and not isinstance(x, bool):
+        return [np.asarray(x, np.int64), np.asarray(x, np.float64)]
     if not isinstance(x, np.ndarray) or x.dtype.kind != "f" or x.size < 2:
         return []
     whole = [r(x) for r in ROUNDINGS]
@@ -515,16 +595,20 @@ def _alarm(*_):
     raise _Late
 
 
-def _call(fn, args, kw):
-    """`fn(*args, **kw)`, or its Raised; SIGALRM interrupts it after CALL_TIMEOUT,
-    and faulthandler's C watchdog ends the process if C code holds on past that."""
+def _call(fn, args, kw, late=False):
+    """`fn(*args, **kw)`, or its Raised; SIGALRM interrupts it after CALL_TIMEOUT
+    (raised on), or with `late` after EDGE_TIMEOUT (a Raised), and faulthandler's
+    C watchdog ends the process if C code holds on past CALL_TIMEOUT."""
     signal.signal(signal.SIGALRM, _alarm)
-    signal.setitimer(signal.ITIMER_REAL, CALL_TIMEOUT, CALL_TIMEOUT)
+    limit = EDGE_TIMEOUT if late else CALL_TIMEOUT
+    signal.setitimer(signal.ITIMER_REAL, limit, limit)
     faulthandler.dump_traceback_later(2 * CALL_TIMEOUT + 1, exit=True)
     try:
         with np.errstate(all="ignore"):
             return fn(*args, **kw)
     except _Late:
+        if late:
+            return Raised("_Late")
         raise
     except BaseException as e:  # pylint: disable=broad-exception-caught
         return Raised(type(e).__name__)
@@ -554,22 +638,35 @@ def resolve(target):
     return obj
 
 
+def edge_digests(outputs):
+    """Per probe, (exact, scale-normalised) digests of an output that informs, or
+    None for an exception, opaque object or anything else that does not."""
+    out = []
+    for o in outputs:
+        exact, ok = digest(o)
+        out.append((exact, digest(o, True)[0]) if ok else None)
+    return tuple(out)
+
+
 def run(task):
     """{(binding, kinds): Fingerprint} of a (target, bindings, kind tuples, probe
-    set) task, or None when the target cannot be resolved or a call times out."""
+    set) task, or None when the target cannot be resolved or a call times out. On
+    the EDGE set a call that times out counts as raising, and each value is
+    edge_digests."""
     target, bindings, tuples, probe_set = task
+    edge = probe_set == EDGE
     cwd = os.getcwd()
     try:
         fn = resolve(target)
         out = {}
         for binding, kinds in itertools.product(bindings, tuples):
             outs, ins = [], []
-            for i in range(N_PROBES):
+            for i in range(n_probes(probe_set)):
                 args = [make(k, probe_set, j, i) for j, k in enumerate(kinds)]
                 ins.append([make(k, probe_set, j, i) for j, k in enumerate(kinds)])
-                outs.append(_call(fn, args, dict(binding)))
+                outs.append(_call(fn, args, dict(binding), edge))
                 os.chdir(cwd)
-            out[binding, kinds] = fingerprint(outs, ins)
+            out[binding, kinds] = edge_digests(outs) if edge else fingerprint(outs, ins)
         return out
     except BaseException:  # pylint: disable=broad-exception-caught
         return None

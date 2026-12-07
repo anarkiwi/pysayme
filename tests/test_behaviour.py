@@ -11,12 +11,12 @@ from pysayme.cli import main
 LIB = {
     "behavelib/__init__.py": """
         from ._impl import (
-            checksum, fill, int_cumsum, mean_a, mean_b, pick, ramp, square, unit
+            checksum, fill, int_cumsum, mean_a, mean_b, pick, ramp, square, tri, unit
         )
 
         __all__ = [
             "checksum", "fill", "int_cumsum", "mean_a", "mean_b", "pick", "ramp",
-            "square", "unit",
+            "square", "tri", "unit",
         ]
     """,
     "behavelib/_impl.py": '''
@@ -50,6 +50,13 @@ LIB = {
 
         def square(n: int) -> int:
             return n * n
+
+
+        def tri(n: int) -> int:
+            total = 0
+            for k in range(n + 1):
+                total += k
+            return total
 
 
         def unit(x: np.ndarray):
@@ -157,6 +164,10 @@ PROJECT = {
             @staticmethod
             def sq(n: int) -> int:
                 return n**2
+
+            @staticmethod
+            def tri(n: int) -> int:
+                return sum(range(n + 1))
     """,
 }
 
@@ -166,7 +177,7 @@ KEYS = {
     "app/calc.py:scaled_ramp -> behavelib:ramp",
     "app/calc.py:last -> behavelib:pick",
     "app/calc.py:normalise -> behavelib:unit",
-    "app/calc.py:Holder.sq -> behavelib:square",
+    "app/calc.py:Holder.tri -> behavelib:tri",
     "app/calc.py:running -> behavelib:int_cumsum",
 }
 

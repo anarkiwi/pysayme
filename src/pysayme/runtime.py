@@ -75,8 +75,11 @@ def _class_code(cls):
 
 def describe(obj):
     """A picklable record of an exported object: ``("def", file, qualname)``,
-    ``("class", module, qualname, file, qualname)``, ``("compiled", module, name,
-    kind, signature, doc)``, or None for anything else."""
+    ``("class", module, qualname, file, qualname)``, ``("module", name)``,
+    ``("compiled", module, name, kind, signature, doc)``, or None for anything
+    else."""
+    if inspect.ismodule(obj):
+        return "module", obj.__name__
     obj = inspect.unwrap(obj)
     if inspect.ismethod(obj):
         obj = obj.__func__
@@ -115,9 +118,11 @@ def _spec(rec, obj, module):
 
 def exports(mod):
     """[(name, record, probe Spec or None)] of `mod`'s ``__all__``, else its public
-    names."""
+    names. Submodules count only when ``__all__`` names them: any other binding
+    of one may be left by whatever imported it before."""
     names = getattr(mod, "__all__", None)
-    if not isinstance(names, (list, tuple)):
+    listed = isinstance(names, (list, tuple))
+    if not listed:
         names = [n for n in vars(mod) if not n.startswith("_")]
     out = []
     for n in names:
@@ -125,6 +130,8 @@ def exports(mod):
             obj = getattr(mod, n)
             rec = describe(obj)
         except Exception:  # pylint: disable=broad-exception-caught
+            continue
+        if rec is not None and rec[0] == "module" and not listed:
             continue
         if rec is not None and isinstance(n, str):
             out.append((n, rec, _spec(rec, obj, mod.__name__)))
@@ -345,8 +352,11 @@ def collect(modules, timeout=IMPORT_TIMEOUT, desc="import", progress=True, jobs=
     return {m: g for m, g in zip(modules, got) if g is not None}
 
 
-def _rank(path):
-    return path.count("."), path
+def _rank(path, api=None):
+    """Sort key of a public path: API modules (all, without `api`) first, then
+    shorter."""
+    outside = api is not None and path.partition(":")[0] not in api
+    return int(outside), path.count("."), path
 
 
 def public_modules(entries):
@@ -364,8 +374,21 @@ def introspect(entries, timeout=IMPORT_TIMEOUT, desc="import", progress=True, jo
     return resolve(entries, collected)
 
 
-def resolve(entries, collected):
-    """introspect()'s result from `collected` {module: [(name, record, spec)]}."""
+def links(collected):
+    """{(module, submodule)} of the modules `collected` {module: [(name, record,
+    spec)]} export by name."""
+    return {
+        (mod, rec[1])
+        for mod, items in collected.items()
+        for _, rec, _ in items
+        if rec[0] == "module"
+    }
+
+
+def resolve(entries, collected, api=None):
+    """introspect()'s result from `collected` {module: [(name, record, spec)]}.
+    With `api` (sources.api_modules), callables are named by an API module where
+    one exports them, and probeable ones that none exports are left out."""
     files = {os.path.realpath(p): m for p, _, m in entries if str(p).endswith(".py")}
     known = {m for _, _, m in entries}
     tops = {m.split(".", 1)[0] for m in known}
@@ -374,27 +397,31 @@ def resolve(entries, collected):
     for mod, items in collected.items():
         for name, rec, spec in items:
             path = f"{mod}:{name}"
+            if rec[0] == "module":
+                continue
             if rec[0] == "compiled":
                 owner = rec[1]
                 if owner is None or owner.split(".", 1)[0] in tops:
-                    _keep(compiled, rec[1:4], Compiled(path, *rec[3:]))
-                    _keep(probed, rec[1:4], spec and Callable(path, spec))
+                    _keep(compiled, rec[1:4], Compiled(path, *rec[3:]), api)
+                    _keep(probed, rec[1:4], spec and Callable(path, spec), api)
                 continue
             if rec[0] == "def":
                 src, qual = files.get(rec[1]), rec[2]
                 if src is not None:
-                    _keep(probed, rec[1:], spec and Callable(path, spec))
+                    _keep(probed, rec[1:], spec and Callable(path, spec), api)
             elif rec[3] in files:
                 src, qual = files[rec[3]], rec[4]
             else:
                 src, qual = (rec[1], rec[2]) if rec[1] in known else (None, None)
             if src is not None and qual == name and src != mod:
                 found[src, name].add(mod)
-    return dict(found), sorted(compiled.values()), sorted(probed.values())
+    probed = [c for c in probed.values() if _rank(c.path, api)[0] == 0]
+    return dict(found), sorted(compiled.values()), sorted(probed)
 
 
-def _keep(table, ident, item):
-    """Record `item` under `ident` unless one with a shorter path is there."""
+def _keep(table, ident, item, api=None):
+    """Record `item` under `ident` unless one with a better path (_rank) is
+    there."""
     old = table.get(ident)
-    if item and (old is None or _rank(item.path) < _rank(old.path)):
+    if item and (old is None or _rank(item.path, api) < _rank(old.path, api)):
         table[ident] = item
