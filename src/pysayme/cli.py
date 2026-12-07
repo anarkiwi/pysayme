@@ -124,8 +124,9 @@ def _vectorize(a):
         print(line)
     if result.new:
         print("\n" + gate.VECTORIZE_HOW)
-    if result.stale or result.unreasoned or result.invalid:
-        print(str(result.problems()))
+    problems = str(result.problems())
+    if problems:
+        print(problems)
     return 0 if result.ok else 1
 
 
@@ -163,8 +164,9 @@ def main(argv=None):
     shown = result.found if a.all else result.new
     for line in sorted(shown.values()):
         print(line)
-    if result.stale or result.unreasoned or result.invalid:
-        print(str(result.problems()))
+    problems = str(result.problems())
+    if problems:
+        print(problems)
     return 0 if result.ok else 1
 
 

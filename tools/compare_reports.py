@@ -2,7 +2,8 @@
 
     python tools/compare_reports.py OLD_SRC NEW_SRC PROJECT [--python PY] [--behaviour]
 
-Prints the keys only one tree reports and the allowlist entries each leaves stale.
+Prints the keys only one tree reports, the allowlist entries each leaves stale, and
+the narrowing and unchecked-code notices of a tree that has them.
 """
 
 from __future__ import annotations
@@ -18,8 +19,10 @@ import json, sys
 sys.path.insert(0, sys.argv[1])
 from pysayme import config, gate
 cfg = config.load_config(sys.argv[2], behaviour=sys.argv[3] == "1" or None)
+notes = {k: getattr(gate, k)(cfg) for k in ("narrowings", "unchecked")
+         if hasattr(gate, k)}
 json.dump({"found": gate.report(cfg), "allow": sorted(cfg.allow),
-           "dists": cfg.dists}, sys.stdout)
+           "dists": cfg.dists, **notes}, sys.stdout)
 """
 
 
@@ -43,6 +46,8 @@ def compare(old, new):
         "stale before": sorted(allow - was),
         "stale now": sorted(allow - now),
         "dists dropped": sorted(set(old["dists"]) - set(new["dists"])),
+        "narrowings without a reason": new.get("narrowings", []),
+        "unchecked": new.get("unchecked", []),
     }
 
 

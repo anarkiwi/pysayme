@@ -503,3 +503,45 @@ def test_find_constants_trivial_and_scope():
     assert [(p.qualname, lb.qualname) for p, lb in scoped] == [
         ("TIMEOUT", "sig:TIMEOUT")
     ]
+
+
+def test_test_thresholds_apply_to_pairs_of_tests():
+    r = np.arange
+    half = (r(0, 60), r(20, 80))
+    sets = {
+        "tests/test_a.py:test_x": half[0],
+        "tests/test_a.py:test_y": half[1],
+        "pkg/a.py:f": half[0] + 1000,
+        "pkg/b.py:g": half[1] + 1000,
+        "tests/test_b.py:test_z": half[0] + 2000,
+        "pkg/c.py:h": half[1] + 2000,
+    }
+    fs = [Func(q.partition(":")[2], q.partition(":")[0], 1, s) for q, s in sets.items()]
+    every = {m.key(): m for m in match.find_self(fs)}
+    assert set(every) == {
+        "tests/test_a.py:test_x -> tests/test_a.py:test_y",
+        "pkg/a.py:f -> pkg/b.py:g",
+        "pkg/c.py:h -> tests/test_b.py:test_z",
+    }
+    pair = str(every["tests/test_a.py:test_x -> tests/test_a.py:test_y"])
+    assert pair.endswith("; make them one test with pytest.mark.parametrize")
+    assert "parametrize" not in str(every["pkg/c.py:h -> tests/test_b.py:test_z"])
+    marks = [p.startswith("tests/") for p in (f.path for f in fs)]
+    strict = match.find_self(fs, tests=(marks, (0.6, 0.8, 40, 12)))
+    assert keys(strict) == set(every) - {
+        "tests/test_a.py:test_x -> tests/test_a.py:test_y"
+    }
+    loose = match.find_self(fs, copy=0.6, tests=(marks, (0.45, 0.7, 30, 12)))
+    assert keys(loose) == {"tests/test_a.py:test_x -> tests/test_a.py:test_y"}
+
+
+def test_test_thresholds_for_library_matches():
+    r = np.arange
+    lib = funcs([r(0, 60)], "lib")
+    proj = [
+        Func("test_q", "tests/test_q.py", 1, r(20, 80)),
+        Func("q", "pkg/q.py", 1, r(20, 80)),
+    ]
+    assert len(match.find(proj, lib)) == 2
+    found = match.find(proj, lib, tests=([True, False], (0.6, 0.8, 40)))
+    assert [m.project.path for m in found] == ["pkg/q.py"]

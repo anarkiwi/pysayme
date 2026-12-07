@@ -51,7 +51,8 @@ def test_describe_python_objects():
     assert runtime.describe(Lying().method) == ("def", here, "Lying.method")
     assert runtime.describe(Lying) == ("class", "elsewhere", "Lying", here, "Lying")
     assert runtime.describe(Empty)[3:] == (None, None)
-    for obj in (Calls(), functools.partial(plain, 1), math, 3, "s"):
+    assert runtime.describe(math) == ("module", "math")
+    for obj in (Calls(), functools.partial(plain, 1), 3, "s"):
         assert runtime.describe(obj) is None
 
 

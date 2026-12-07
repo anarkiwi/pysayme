@@ -268,3 +268,19 @@ def test_project_files_git(tmp_path, monkeypatch):
     (base / "src/a.py").unlink()
     got = sources.project_files(["src"], base, ["*skip*"])
     assert rels(got) == ["src/.hidden/d.py", "src/__pycache__/e.py", "src/pkg/c.py"]
+
+
+def test_unchecked_groups_by_highest_unchecked_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    files = {
+        "src/pkg/a.py": "",
+        "src/other/b.py": "",
+        "src/other/c/d.py": "",
+        "src/pkg/sub/e.py": "",
+        "top.py": "",
+        "gen/f.py": "",
+    }
+    base = write_tree(tmp_path / "u", files)
+    got = sources.unchecked(["src/pkg"], base, ["gen/*"])
+    assert got == [("src/other/", 2), ("top.py", 1)]
+    assert not sources.unchecked(["."], base)

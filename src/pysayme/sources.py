@@ -23,7 +23,7 @@ from tqdm import tqdm
 
 from . import extract, runtime
 
-INDEX_VERSION = 10
+INDEX_VERSION = 11
 SOURCE_SUFFIXES = (".py", ".pyi")
 PARALLEL_MIN_FILES = 64
 _SKIP_DIRS = frozenset(("tests", "test", "testing", "__pycache__"))
@@ -86,7 +86,8 @@ def dist_files(name):
 class Index(NamedTuple):
     """One distribution's functions, constants, Module records, runtime exports
     {(module, name): exporting modules}, compiled public callables, public
-    callables that can be probed, and its cache key."""
+    callables that can be probed, API modules (api_modules), and its cache
+    key."""
 
     funcs: list
     consts: list
@@ -94,6 +95,7 @@ class Index(NamedTuple):
     exports: dict
     compiled: list
     callables: list
+    api: frozenset
     key: str | None
 
 
@@ -234,12 +236,11 @@ def build(
     for i in todo:
         entries = found[i][1]
         own = {m for _, _, m in entries}
-        rt = (
-            runtime.resolve(entries, {m: v for m, v in collected.items() if m in own})
-            if introspect
-            else ({}, [], [])
-        )
-        out[i] = Index(*_concat(parsed[i]), *rt, keys[i])
+        mine = {m: v for m, v in collected.items() if m in own}
+        funcs, consts, mods = _concat(parsed[i])
+        api = api_modules(mods, runtime.links(mine))
+        rt = runtime.resolve(entries, mine, api) if introspect else ({}, [], [])
+        out[i] = Index(funcs, consts, mods, *rt, api, keys[i])
         if paths[i] is not None:
             save(paths[i], out[i])
     return out
@@ -251,11 +252,8 @@ def dist_index(name, **kw):
     return None if entries is None else build([(name, entries)], **kw)[0]
 
 
-def reexports(modules):
-    """(exporter, source, name, alias) of each re-export of `modules` (a ``.pyi``
-    record merged with its module's), ``*`` imports expanded, filtered by the
-    exporter's ``__all__`` or, without one, its public names (a fixed point, so
-    cycles of ``*`` imports resolve)."""
+def _merged(modules):
+    """{name: Module} of `modules`, a ``.pyi`` record merged with its module's."""
     mods = {}
     for m in modules:
         old = mods.get(m.name)
@@ -268,21 +266,45 @@ def reexports(modules):
                 old.bound | m.bound,
                 frozenset().union(*(r.all_names for r in known)) if known else None,
                 tuple(x for r in known for x in r.all_from),
+                old.declared or m.declared,
+                old.explicit | m.explicit,
             )
         mods[m.name] = m
+    return mods
+
+
+def _exported(mods):
+    """{name: names it exports} of {name: Module} `mods`: its ``__all__`` and
+    ``import x as x`` re-exports or, without a known ``__all__``, its public bound
+    names, ``*`` imports and ``X.__all__`` references followed to a fixed point."""
     exported = dict.fromkeys(mods, frozenset())
     changed = True
     while changed:
         changed = False
         for name, m in mods.items():
             base, via = (
-                (m.bound, m.stars) if m.all_names is None else (m.all_names, m.all_from)
+                (m.bound, m.stars)
+                if m.all_names is None
+                else (m.all_names | m.explicit, m.all_from)
             )
             new = base.union(*(exported.get(s, ()) for s in via))
             if new != exported[name]:
                 exported[name] = new
                 changed = True
+    return exported
 
+
+def exported_names(modules):
+    """{module: names it exports} of the Module records `modules`."""
+    return _exported(_merged(modules))
+
+
+def reexports(modules):
+    """(exporter, source, name, alias) of each re-export of `modules` (a ``.pyi``
+    record merged with its module's), ``*`` imports expanded, filtered by the
+    exporter's exported names (_exported)."""
+    mods = _merged(modules)
+    exported = _exported(mods)
     out = []
     for name, m in mods.items():
         allowed = exported[name]
@@ -296,11 +318,38 @@ def reexports(modules):
     return out
 
 
-def public_paths(reexp, exports=None, owner=None):
+def api_modules(modules, links=()):
+    """The modules of one distribution's Module records `modules` its users reach:
+    its public top-level modules, and each public module another reached one
+    exports by name (statically, or by the runtime `links` (parent, child)). A
+    distribution that assigns ``__all__`` nowhere declares no API, so all its
+    public modules count."""
+    mods = _merged(modules)
+    public = {n for n in mods if not extract.private_module(n)}
+    if not any(m.declared for m in mods.values()):
+        return frozenset(public)
+    edges = defaultdict(set)
+    for parent, names in _exported(mods).items():
+        edges[parent].update(f"{parent}.{n}" for n in names)
+    for parent, child in links:
+        edges[parent].add(child)
+    seen = {n for n in public if "." not in n}
+    todo = list(seen)
+    while todo:
+        for child in edges.get(todo.pop(), ()):
+            if child in public and child not in seen:
+                seen.add(child)
+                todo.append(child)
+    return frozenset(seen)
+
+
+def public_paths(reexp, exports=None, owner=None, api=None, exported=None):
     """{(module, name): module}: the shortest public module (own, then lexicographic
     on ties) of each definition's own and exporters, via static chains or runtime
     `exports`. With `owner` {module: distribution}, exporters count only in the
-    definition's distribution and top-level package, unless that is private."""
+    definition's distribution and top-level package, unless that is private. With
+    `api` (api_modules) and `exported` (exported_names), modules that are API and
+    export the name come first."""
     owner = owner or {}
 
     def counts(exporter, src):
@@ -325,20 +374,36 @@ def public_paths(reexp, exports=None, owner=None):
                     todo.append(e)
         public = [m for m in seen | {src} if not extract.private_module(m)]
         if public:
-            top = min((m.count("."), m != src, m) for m in public)[2]
+            top = min(
+                (not is_api(m, src, name, api, exported), m.count("."), m != src, m)
+                for m in public
+            )[3]
             if top != src:
                 best[src, name] = top
     return best
 
 
-def _publish(items, best):
+def is_api(module, src, name, api, exported):
+    """Whether `name`, defined in `src`, is API at `module`: always without `api`;
+    else `module` is in `api` and, when it is `src`, exports `name`."""
+    if api is None:
+        return True
+    return module in api and (module != src or name in exported.get(src, ()))
+
+
+def _publish(items, best, api=None, exported=None):
     """`items` renamed to their public import path; those only reachable through a
-    private module are marked not public."""
+    private module, or with `api`, through no API module, are marked not public."""
     for it in items:
         mod, _, qual = it.qualname.partition(":")
-        mod = best.get((mod, qual.split(".", 1)[0]), mod)
-        it.qualname = f"{mod}:{qual}"
-        it.public = it.public and not extract.private_module(mod)
+        name = qual.split(".", 1)[0]
+        top = best.get((mod, name), mod)
+        it.qualname = f"{top}:{qual}"
+        it.public = (
+            it.public
+            and not extract.private_module(top)
+            and is_api(top, mod, name, api, exported)
+        )
     return items
 
 
@@ -363,12 +428,21 @@ def indexes_by_name(dists, **kw):
 
 def naming(idx):
     """public_paths of the Index list `idx`, static and runtime exports merged."""
+    return _naming(idx)[0]
+
+
+def _naming(idx):
+    """(public_paths, API modules, exported names) of the Index list `idx`."""
     exports = defaultdict(set)
     for i in idx:
         for key, mods in i.exports.items():
             exports[key] |= mods
     owner = {m.name: n for n, i in enumerate(idx) for m in i.modules}
-    return public_paths(reexports(m for i in idx for m in i.modules), exports, owner)
+    modules = [m for i in idx for m in i.modules]
+    api = frozenset().union(*(i.api for i in idx))
+    exported = exported_names(modules)
+    best = public_paths(reexports(modules), exports, owner, api, exported)
+    return best, api, exported
 
 
 def library_index(dists, **kw):
@@ -380,10 +454,10 @@ def library_index(dists, **kw):
 def publish(idx):
     """Concatenated (functions, constants) of the Index list `idx`, named by their
     public import path."""
-    best = naming(idx)
+    best, api, exported = _naming(idx)
     funcs = [f for i in idx for f in i.funcs]
     consts = [c for i in idx for c in i.consts]
-    return _publish(funcs, best), _publish(consts, best)
+    return _publish(funcs, best, api, exported), _publish(consts, best, api, exported)
 
 
 def compiled_callables(dists, **kw):
@@ -441,3 +515,23 @@ def project_files(roots, base=".", exclude=()):
         if path.is_file():
             out.append((path, rel, ""))
     return sorted(out, key=lambda e: e[1])
+
+
+def unchecked(roots, base=".", exclude=()):
+    """[(group, files)] of the project's .py files under `base` that no root
+    covers and no `exclude` glob names: each grouped under its highest directory
+    holding no checked file (or by itself), in path order."""
+    covered = {rel for _, rel, _ in project_files(roots, base, exclude)}
+    dirs = {str(d) for rel in covered for d in PurePosixPath(rel).parents}
+    groups = defaultdict(int)
+    for _, rel, _ in project_files(["."], base, exclude):
+        if rel in covered:
+            continue
+        parts = PurePosixPath(rel).parts
+        group = rel
+        for i in range(1, len(parts)):
+            if "/".join(parts[:i]) not in dirs:
+                group = "/".join(parts[:i]) + "/"
+                break
+        groups[group] += 1
+    return sorted(groups.items())

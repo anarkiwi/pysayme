@@ -245,8 +245,23 @@ def test_fingerprint_masks_whole_number_cuts_of_an_input():
         lambda x: x.astype(np.int64) + 1,
     ):
         assert probe.fingerprint([fn(a[0]) for a in arrays], arrays).exact_ok
-    assert not probe.near_identities(np.arange(4)) and not probe.near_identities(1.5)
-    assert not probe.near_identities(np.ones(1))
+    assert not probe.near_identities(np.arange(4)) and not probe.near_identities(b"x")
+    assert not probe.near_identities(np.ones(1)) and not probe.near_identities(True)
+
+
+@pytest.mark.parametrize(
+    "fn, informs",
+    [
+        (np.asarray, False),
+        (lambda n: np.roll(n, 2), False),
+        (np.float64, False),
+        (lambda n: np.asarray(n + 1), True),
+        (np.arange, True),
+    ],
+)
+def test_fingerprint_masks_an_int_returned_as_an_array(fn, informs):
+    ints = [[probe.make(I, 0, 0, i)] for i in range(probe.N_PROBES)]
+    assert probe.fingerprint([fn(a[0]) for a in ints], ints).exact_ok is informs
 
 
 def slow(n):

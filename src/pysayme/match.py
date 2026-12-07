@@ -45,13 +45,29 @@ class Match:
     def key(self):
         return allow_key(self.project, self._target())
 
+    def tests_alike(self):
+        """Whether this is a copy pair of two pytest tests in one module."""
+        p, lib = self.project, self.library
+        return (
+            self.local
+            and self.kind == "copy"
+            and p.path == lib.path
+            and p.name.startswith("test")
+            and lib.name.startswith("test")
+        )
+
     def __str__(self):
         if self.local:
             verb = "duplicates" if self.kind == "copy" else "is inlined in"
+            hint = (
+                "; make them one test with pytest.mark.parametrize"
+                if self.tests_alike()
+                else ""
+            )
             return (
                 f"{self.project.where()} {self.project.qualname} {verb} "
                 f"{self.library.where()} {self.library.qualname} "
-                f"score={self.score:.2f}"
+                f"score={self.score:.2f}{hint}"
             )
         verb = "duplicates" if self.kind == "copy" else "inlines"
         return (
@@ -99,12 +115,23 @@ def _balanced(sizes, n):
     return np.unique(np.concatenate(([0], cuts, [len(sizes)])))
 
 
-def _join(project, library, copy, inlined, min_inlined, jobs=1):
+def _join(project, library, copy, inlined, min_inlined, jobs=1, tests=None):
     """(project index, library index, inlined?, score) of every qualifying pair.
 
     Candidates share a token in both prefixes (Jaccard) or in the library prefix
     (containment), the AllPairs bounds; a length filter precedes exact scoring.
-    Project rows are joined in size-balanced chunks on `jobs` threads."""
+    Project rows are joined in size-balanced chunks on `jobs` threads. `tests`
+    (bool per project row, bool per library row, (copy, inlined, min_inlined))
+    gives a pair whose sides are both marked its own thresholds."""
+    if tests is None:
+        tests = (np.zeros(len(project), bool), np.zeros(len(library), bool), ())
+    tp, tl, own = np.asarray(tests[0], bool), np.asarray(tests[1], bool), tests[2]
+    if own and (tp.any() and tl.any()):
+        tc, ti, tm = own
+        lo = (min(copy, tc), min(inlined, ti), min(min_inlined, tm))
+    else:
+        tc, ti, tm = copy, inlined, min_inlined
+        lo = (copy, inlined, min_inlined)
     psets = [f.shingles for f in project]
     lsets = [f.shingles for f in library]
     vocab = np.unique(np.concatenate(psets + lsets))
@@ -114,24 +141,30 @@ def _join(project, library, copy, inlined, min_inlined, jobs=1):
     df += np.bincount(lib.indices, minlength=len(vocab))
     rank = np.empty(len(vocab), np.int64)
     rank[np.lexsort((np.arange(len(vocab)), df))] = np.arange(len(vocab))
-    big = sparse.diags((lsize >= min_inlined).astype(np.float32))
-    p_copy = _prefix(p, psize, rank, copy)
-    l_copy = _prefix(lib, lsize, rank, copy).T.tocsc()
-    l_inl = (big @ _prefix(lib, lsize, rank, inlined)).T.tocsc()
+    lo_copy, lo_inl, lo_min = lo
+    big = sparse.diags((lsize >= lo_min).astype(np.float32))
+    p_copy = _prefix(p, psize, rank, lo_copy)
+    l_copy = _prefix(lib, lsize, rank, lo_copy).T.tocsc()
+    l_inl = (big @ _prefix(lib, lsize, rank, lo_inl)).T.tocsc()
 
-    def rows(lo, hi):
-        cand = (p_copy[lo:hi] @ l_copy + p[lo:hi] @ l_inl).tocoo()
-        pi, li = cand.row + lo, cand.col
+    def rows(start, stop):
+        cand = (p_copy[start:stop] @ l_copy + p[start:stop] @ l_inl).tocoo()
+        pi, li = cand.row + start, cand.col
         ps, ls = psize[pi], lsize[li]
-        fits = ((ls >= copy * ps) & (copy * ls <= ps)) | (
-            (ls >= min_inlined) & (inlined * ls <= ps)
+        fits = ((ls >= lo_copy * ps) & (lo_copy * ls <= ps)) | (
+            (ls >= lo_min) & (lo_inl * ls <= ps)
         )
         pi, li = pi[fits], li[fits]
         shared = _overlap(p, lib, pi, li)
         jac = shared / (psize[pi] + lsize[li] - shared)
         inl = shared / lsize[li]
-        is_copy = jac >= copy
-        is_inl = ~is_copy & (inl >= inlined) & (lsize[li] >= min_inlined)
+        mine = tp[pi] & tl[li]
+        is_copy = jac >= np.where(mine, tc, copy)
+        is_inl = (
+            ~is_copy
+            & (inl >= np.where(mine, ti, inlined))
+            & (lsize[li] >= np.where(mine, tm, min_inlined))
+        )
         ok = is_copy | is_inl
         return pi[ok], li[ok], is_inl[ok], np.where(is_inl, inl, jac)[ok]
 
@@ -181,16 +214,24 @@ def find(
     ambiguous=False,
     jobs=1,
     scope=None,
+    tests=None,
 ):
     """Best library match of each project Func that has one, best score first.
 
     *copy*: shingle-set Jaccard >= `copy`. *inlined*: a share >= `inlined` of a
     library function's shingles (it having >= `min_inlined`) is in the project one.
     Only public, unambiguous (unless `private`, `ambiguous`) pairs in `scope`
-    (_in_scope) whose project side does not call the library side."""
+    (_in_scope) whose project side does not call the library side. `tests`
+    (bool per project Func, (copy, inlined, min_inlined)) gives marked project
+    Funcs their own thresholds."""
     if not project or not library:
         return []
-    pi, li, is_inl, score = _join(project, library, copy, inlined, min_inlined, jobs)
+    marked = None
+    if tests is not None:
+        marked = (tests[0], np.ones(len(library), bool), tests[1])
+    pi, li, is_inl, score = _join(
+        project, library, copy, inlined, min_inlined, jobs, marked
+    )
     keep = _in_scope(pi, li, scope)
     pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
     rivals = _rivals(pi, li, library, len(project))
@@ -257,16 +298,18 @@ def _shared_call(a, b, inl, defined, thresholds):
     return both < copy * (len(ra) + len(rb) - both)
 
 
-def _related(funcs, pi, li, is_inl, defined, thresholds):
+def _related(funcs, pi, li, is_inl, defined, thresholds, tests=None):
     """Mask of the pairs that stay copies: neither side calls the other, and what
-    they share is not a call to one project function (_shared_call)."""
+    they share is not a call to one project function (_shared_call). `tests`
+    (bool per Func, thresholds) gives pairs of two marked Funcs their own."""
     keep = np.ones(len(pi), bool)
     for n, (i, j) in enumerate(zip(pi, li)):
         a, b = funcs[i], funcs[j]
+        thr = tests[1] if tests is not None and tests[0][i] and tests[0][j] else None
         keep[n] = not (
             _calls(a, b)
             or _calls(b, a)
-            or _shared_call(a, b, is_inl[n], defined, thresholds)
+            or _shared_call(a, b, is_inl[n], defined, thr or thresholds)
         )
     return keep
 
@@ -280,20 +323,31 @@ def find_self(
     jobs=1,
     defined=None,
     min_shingles=12,
+    tests=None,
 ):
     """Project Funcs duplicating other project Funcs, by path then qualname.
 
     One self-join: each copy pair once, each inlined pair as (helper, inliner), whose
     copying sides each match one shape unless `ambiguous`, and that pass _related
-    (`defined` names project functions; by default the Funcs' own names)."""
+    (`defined` names project functions; by default the Funcs' own names). `tests`
+    (bool per Func, (copy, inlined, min_inlined, min_shingles)) gives pairs of two
+    marked Funcs their own thresholds."""
     if not funcs:
         return []
-    pi, li, is_inl, score = _join(funcs, funcs, copy, inlined, min_inlined, jobs)
+    marked = related = None
+    if tests is not None:
+        mark = np.asarray(tests[0], bool)
+        tc, ti, tm, ts = tests[1]
+        marked, related = (mark, mark, (tc, ti, tm)), (mark, (tc, ti, ts))
+    pi, li, is_inl, score = _join(
+        funcs, funcs, copy, inlined, min_inlined, jobs, marked
+    )
     keep = ~_nested(funcs, pi, li)
     pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
     rivals = _rivals(pi, li, funcs, len(funcs), callees=False)
     defined = {f.name for f in funcs} if defined is None else set(defined)
-    keep = _related(funcs, pi, li, is_inl, defined, (copy, inlined, min_shingles))
+    thresholds = (copy, inlined, min_shingles)
+    keep = _related(funcs, pi, li, is_inl, defined, thresholds, related)
     pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
     rank = np.empty(len(funcs), np.int64)
     rank[np.lexsort(([f.qualname for f in funcs], [f.path for f in funcs]))] = (

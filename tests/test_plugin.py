@@ -1,9 +1,12 @@
 """The pytest plugin's gate item, run in a nested pytest session."""
 
+import os
+from types import SimpleNamespace
+
 import pytest
 
 from conftest import KEYS, PROJECT, write_tree
-from pysayme import gate
+from pysayme import Config, gate, plugin, runtime
 
 pytestmark = pytest.mark.usefixtures("site")
 
@@ -76,10 +79,76 @@ def test_no_section_no_gate(pytester):
 
 
 def test_gate_runs_once_under_xdist(proj):
-    res = proj.runpytest_subprocess("-n", "2", "-rf")
+    res = proj.runpytest_subprocess("-n", "2", "-rA")
     res.assert_outcomes(passed=1, failed=1)
-    res.stdout.fnmatch_lines(["*2 workers*"])
+    jobs = max(1, (os.cpu_count() or 1) // 2)
+    res.stdout.fnmatch_lines(
+        [
+            "*2 workers*",
+            f"pysayme: checking proj against 1 distribution (jobs={jobs}, "
+            "child-memory=* MiB, one of 2 xdist workers)",
+            "pysayme: 4 new, 4 found in *s",
+        ]
+    )
     assert sum("FAILED pyproject.toml::pysayme" in ln for ln in res.outlines) == 1
+    assert sum(ln.startswith("pysayme: checking") for ln in res.outlines) == 1
+
+
+def test_gate_progress_without_xdist(proj):
+    allow(proj, {k: "deliberate" for k in KEYS})
+    res = proj.runpytest("-s")
+    res.assert_outcomes(passed=2)
+    res.stderr.fnmatch_lines(
+        ["pysayme: checking proj against 1 distribution (jobs=*, child-memory=default)"]
+    )
+
+
+def test_passing_gate_warns_of_notices(proj):
+    path = proj.path / "pyproject.toml"
+    path.write_text(
+        path.read_text().replace(
+            'roots = ["proj"]', 'roots = ["proj"]\nexclude = ["gen/*"]'
+        )
+    )
+    allow(proj, {k: "deliberate" for k in KEYS})
+    res = proj.runpytest()
+    res.assert_outcomes(passed=2)
+    res.stdout.fnmatch_lines(
+        ["*PysaymeWarning*", '*exclude "gen/*"*', "*test_ok.py (1 file)*"]
+    )
+
+
+@pytest.mark.parametrize(
+    "workerinput, env, want",
+    [
+        (None, None, 0),
+        ({"workercount": 3}, None, 3),
+        ({}, "4", 4),
+        ({}, None, 1),
+    ],
+)
+def test_xdist_workers(monkeypatch, workerinput, env, want):
+    monkeypatch.delenv("PYTEST_XDIST_WORKER_COUNT", raising=False)
+    if env:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER_COUNT", env)
+    config = (
+        SimpleNamespace()
+        if workerinput is None
+        else SimpleNamespace(workerinput=workerinput)
+    )
+    assert plugin.xdist_workers(config) == want
+
+
+def test_share(monkeypatch):
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(runtime, "memory_total", lambda: 1 << 33)
+    cfg = plugin.share(Config(), 2)
+    assert (cfg.jobs, cfg.child_memory) == (4, (1 << 33) // 10)
+    assert plugin.share(Config(), 16).jobs == 1
+    mine = plugin.share(Config(jobs=3, child_memory=5), 2)
+    assert (mine.jobs, mine.child_memory) == (3, 5)
+    alone = plugin.share(Config(), 1)
+    assert (alone.jobs, alone.child_memory) == (0, 0)
 
 
 @pytest.mark.parametrize("args, want", [([], False), (["--pysayme-behaviour"], True)])

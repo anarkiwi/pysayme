@@ -253,3 +253,40 @@ def test_runtime_dependency_in_a_cycle_is_kept(tmp_path):
     text += 'optional-dependencies = {dev = ["further"]}\n[tool.pysayme]\n'
     cfg = load_config(pyproject(tmp_path, text))
     assert (cfg.dists, cfg.runtime, cfg.optional) == (["down"], ["down"], [])
+
+
+def test_narrowings_take_reasons(tmp_path):
+    path = pyproject(
+        tmp_path,
+        """
+        [tool.pysayme]
+        dists = ["a", "b"]
+        exclude = ["gen/*"]
+        strict-reasons = true
+        strict-roots = true
+        [tool.pysayme.ignore-dists]
+        b = "the test oracle, never a dependency"
+        """,
+    )
+    cfg = load_config(path)
+    assert cfg.exclude == {"gen/*": ""}
+    assert cfg.ignore_dists == {"b": "the test oracle, never a dependency"}
+    assert cfg.dists == ["a"]
+    assert cfg.strict_reasons and cfg.strict_roots
+    assert not load_config(pyproject(tmp_path, "[tool.pysayme]\n")).strict_roots
+    pyproject(tmp_path, '[tool.pysayme]\nexclude = "gen/*"\n')
+    with pytest.raises(ValueError, match="exclude must be a list or a table"):
+        load_config(path)
+
+
+def test_test_thresholds(tmp_path):
+    cfg = load_config(pyproject(tmp_path, "[tool.pysayme]\n"))
+    assert cfg.test_thresholds() == (0.6, 0.8, 16, 40)
+    path = pyproject(tmp_path, "[tool.pysayme.tests]\ncopy = 0.7\nmin-shingles = 20\n")
+    assert load_config(path).test_thresholds() == (0.7, 0.8, 20, 40)
+    pyproject(tmp_path, "[tool.pysayme.tests]\nbogus = 1\n")
+    with pytest.raises(ValueError, match="bogus"):
+        load_config(path)
+    pyproject(tmp_path, "[tool.pysayme]\ntests = 1\n")
+    with pytest.raises(ValueError, match="must be a table"):
+        load_config(path)

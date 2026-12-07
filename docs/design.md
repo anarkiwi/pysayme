@@ -34,7 +34,24 @@ Each project file is in one of two scopes:
 
 Scope applies to function, constant and behaviour matches. With `dists` or
 `requirements` set, or with no `[project]` dependencies, every file is matched
-against every distribution, as before.
+against every distribution.
+
+## Narrowings and unchecked code
+
+Every way of checking less needs a reason, as an allowlist entry does. `exclude`
+and `ignore-dists` take a table, `{"tests/fixtures/*" = "generated"}` or
+`{"py65" = "the test oracle, never a dependency"}`. The list form still works, so
+that consumers can migrate: each entry in a list, or with an empty reason, is a
+notice in `check` output, in the plugin's failure text, and as a `PysaymeWarning`
+when the gate passes. `strict-reasons = true` makes these notices failures.
+The list form is deprecated, and `strict-reasons` is meant to become the default.
+
+pysayme also lists the `.py` files git tracks (or does not ignore) under the
+project that no root covers and no `exclude` names, grouped by the highest
+directory holding no checked file (`scripts/ (12 files)`), or by the file itself
+when its directory holds checked files (`setup.py (1 file)`). This is a notice too,
+unless `strict-roots = true`. The fix is a root, or an `exclude` entry with a
+reason.
 
 ## Index
 
@@ -118,11 +135,36 @@ to the lexicographically first. For example, `jennings.coverage._core:call` is
 reported as `jennings.coverage:call`, and `scipy.signal._peak_finding:find_peaks` as
 `scipy.signal:find_peaks`.
 
+**API modules.** A module path with no private component is not enough: pandas
+exports `rsub` from `pandas.core.ops`, which users never import. A distribution's
+API modules are its public top-level modules, and every public module that an API
+module exports by name, followed to a fixed point. A module exports a submodule by
+name when:
+- its `__all__` (static, or at runtime) lists it, so `scipy.__all__` reaches
+  `scipy.signal`, and `scipy.signal.__all__` reaches `scipy.signal.windows`;
+- it re-exports it with the `from P import sub as sub` idiom (PEP 484), as torch
+  does for `torch.nn` and `torch.fx`, even when `__all__` omits it;
+- it has no `__all__` and binds it (`from . import sub`).
+
+At runtime only `__all__` names count: other module attributes depend on what was
+imported before. So `pandas.core` (not in `pandas.__all__`),
+`torch.fx.experimental` (not in `torch.fx.__all__`), `sympy.polys.euclidtools`
+(not in `sympy.polys.__all__`) and `torchgen.gen` (torchgen binds nothing) are not
+API modules. A distribution that assigns `__all__` nowhere declares no API, and all
+its public modules count, so a small package of plain modules (`py65.devices.mpu6502`)
+keeps its matches. A top-level package with `__all__` in submodules but an empty
+`__init__.py` loses them.
+
+`--no-introspect` uses the static rules alone, so a package whose `__all__` is
+computed (`scipy`'s) reaches fewer modules.
+
 A definition is public when:
 - its qualified name has no `_private` component;
 - it is not nested in a function;
 - it is not registered (see below);
-- its module path, after renaming, has no private component.
+- an API module exports it: its own module, when that is an API module and its
+  `__all__` (else its public names) includes the name, or an exporter that is an
+  API module. The definition is named by the shortest such module.
 
 **Registration is not API.** A def or class decorated with a registry decorator,
 bare (`@intrinsic`) or called (`@overload(np.sum)`, `@registry.lower_cast(...)`), is
@@ -199,8 +241,15 @@ longer reaches `copy` (or `inlined`). Two getters that each forward to one helpe
 with different arguments are dropped; two copies of a loop that both end in a
 call to the same helper are kept.
 
-Tests are held to the same rule as other code: copied tests are reported, and the fix
-is a shared helper or `pytest.mark.parametrize`.
+Tests are held to the same rules as other code, with their own thresholds
+(`[tool.pysayme.tests]`: `copy` 0.6, `inlined` 0.8, `min-shingles` 16 and
+`min-inlined` 40 by default). Tests repeat their setup, and two tests of
+different claims often share most of their shingles. The test thresholds apply to
+a library match whose project side is under `test-paths`, and to a self pair whose
+two sides are; a test that copies package code is held to the package thresholds.
+The join runs at the lower of each pair of thresholds and each pair is then held
+to its own. A copy pair of two `test*` functions in one module is reported with
+the advice to make them one test under `pytest.mark.parametrize`.
 
 The ambiguity rule applies as it does for library matches, counting the pairs the
 rules above drop. A copy pair is reported
@@ -248,6 +297,17 @@ reported as stale, as with strings.
 
 ## Parallelism
 
+Under pytest-xdist the gate item is collected on every worker but, as one test id,
+runs on one. That worker's other tests keep running beside it, so the item takes a
+worker's share: `jobs` defaults to the CPUs divided by the worker count
+(`config.workerinput["workercount"]`, else `PYTEST_XDIST_WORKER_COUNT`), at least
+1, and `child-memory` to the memory divided by the worker count and then between
+that worker's children and parent. Values set in `[tool.pysayme]` are kept. The
+item writes a line to stderr when it starts (roots, distributions, `jobs`,
+`child-memory`, worker count) and when it ends, with tqdm progress between, so
+`-s` shows it live and `-rA` after the run. Consumers that turned the plugin off
+under xdist (`--no-pysayme`, `-p no:pysayme`) can turn it back on.
+
 `jobs` (default: all CPUs) bounds every parallel stage:
 - **Parsing:** one process pool parses the uncached files of all distributions, and
   the project's files, so small distributions do not run serially.
@@ -287,9 +347,14 @@ compares outputs. It executes dependency and project code, so it is opt-in: a
 release gate rather than an every-commit check. It needs the runtime pass, and turns
 it on.
 
-**Candidates.** On the library side, the runtime pass records each public callable,
-Python or compiled, under its shortest public path (one record per object). Classes,
-generators and coroutines are skipped, as is anything whose signature cannot be
+**Candidates.** On the library side, the runtime pass records each callable an API
+module exports (see Public names), Python or compiled, under its shortest path from
+an API module (one record per object). Classes, generators and coroutines are
+skipped, as are operators by another name: an alias of an `operator` function, or
+a Python function whose body (docstring aside) only returns one operator
+expression of its parameters and literals (`return right - left`), or one call on
+its parameters alone (`return op(a, b)`). Any arithmetic in a project function
+matches these. Also skipped is anything whose signature cannot be
 determined, that has a required keyword-only parameter, or that does not have 1 to
 3 required positional parameters. A ufunc has `nin` of them. On the project side,
 module-level functions and static methods of module-level classes qualify on the
@@ -335,9 +400,10 @@ A fingerprint is the tuple of digests over the probes. It distinguishes a functi
 only when at least two of its outputs are distinct, informative (a value, not an
 exception or an opaque object) and not equal to one of the call's inputs, nor to
 a float array input of 2 or more elements cut to whole numbers (`np.trunc`,
-`np.floor`, `np.ceil` or `np.rint`, as floats or as int64). This rule drops
-constant functions, exception-only ones, identities, and casts of an input to
-integers, which any two functions that pass an array through `int64` share. It
+`np.floor`, `np.ceil` or `np.rint`, as floats or as int64), nor to a scalar input
+as a 0-d int64 or float64 array. This rule drops constant functions,
+exception-only ones, identities, and casts of an input, which any two functions
+that pass an array through `int64`, or an int through `np.asarray`, share. It
 compares outputs to those exact values, so an output that is the cut array
 changed in any way (summed, scaled, shifted) still informs. It does not drop a
 transform that maps empty input to empty output.
@@ -361,6 +427,16 @@ there are any, else scale hits ("up to scale"). Then:
    reported under its shortest path.
 3. Each surviving pair runs again on the verification set, and is reported only if
    the digests agree again and the project outputs still distinguish it.
+4. With `edge-probes = true`, each verified pair also runs on the edge set: 8
+   probes with ints at the wrap points (`±2**15`, `2**16`, `±2**31`, `2**32`,
+   `2**63 - 1`) and `-3`, floats and arrays scaled up to `1e12` and by negative
+   factors, and array lengths 1, 2, 3, 5, 33, 129, 256 and 1000. A pair is dropped
+   when a probe on which both sides return a value gives different values; a
+   probe on which either side raises, or runs past `probe.EDGE_TIMEOUT`, proves
+   nothing, nor does a side whose run fails. This drops a 16-bit wrapping product
+   that agrees with a plain product on small ints. It is opt-in because a size
+   parameter given `2**31` allocates until the memory budget or the watchdog ends
+   the child, which costs seconds per pair.
 
 **Execution.** Calls run in a pool of spawned children (`runtime.Workers`, sized by
 `jobs`, also used by the runtime pass), with stdio on `/dev/null`, a scratch working
@@ -410,6 +486,7 @@ run.
 ## Matching tools
 
 `tools/compare_reports.py` runs two pysayme source trees on one consumer project and
-lists the keys only one reports and the allowlist entries each leaves stale.
+lists the keys only one reports, the allowlist entries each leaves stale, and the
+newer tree's narrowing and unchecked-code notices.
 `tools/explain_pair.py` shows why the self-join keeps or drops one pair: sizes,
 Jaccard, calls between the sides, and the shared-callee cut.

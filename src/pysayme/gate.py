@@ -17,8 +17,10 @@ Each line above is project code that duplicates code in an installed dependency.
 Delete the copy and import/call the dependency's version. If the dependency's version
 is not quite right, change the call site, or the dependency, rather than keep a copy.
 A line naming two project locations is a copy within the project: call one from the
-other, or move it to a module both import. Only if the duplication is deliberate, add
-its key to [tool.pysayme.allow] in pyproject.toml with the reason as the value."""
+other, or move it to a module both import; two tests in one module that differ only
+in their data are one test under pytest.mark.parametrize. Only if the duplication is
+deliberate, add its key to [tool.pysayme.allow] in pyproject.toml with the reason as
+the value."""
 
 
 VECTORIZE_HOW = """\
@@ -72,10 +74,23 @@ def _narrow(cfg, by_name, allowed):
     return narrow
 
 
+def _sized(cfg, funcs):
+    """(project Funcs at least their scope's min-shingles, test mark of each)."""
+    floor = cfg.test_thresholds()[2]
+    marks = [cfg.wide(f.path) for f in funcs]
+    keep = [
+        (f, t)
+        for f, t in zip(funcs, marks)
+        if len(f.shingles) >= (floor if t else cfg.min_shingles)
+    ]
+    return [f for f, _ in keep], [t for _, t in keep]
+
+
 def scan(cfg):
     """(report, owners): report(cfg), and {top-level module: canonical
     distribution} of the distributions indexed."""
     jobs = cfg.jobs or os.cpu_count() or 1
+    tc, ti, ts, tm = cfg.test_thresholds()
     kw = {
         "jobs": jobs,
         "min_shingles": cfg.min_shingles,
@@ -92,8 +107,12 @@ def scan(cfg):
     lib_funcs, lib_consts = sources.publish(idx)
     files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
     proj_funcs, proj_consts, _ = sources.index_files(
-        files, "project", detail=True, **kw
+        files,
+        "project",
+        detail=True,
+        **{**kw, "min_shingles": min(ts, kw["min_shingles"])},
     )
+    proj_funcs, marks = _sized(cfg, proj_funcs)
     imported, defined = _facts(cfg, files)
     allowed = cfg.package_scope(imported, tops)
     matches = find(
@@ -106,6 +125,7 @@ def scan(cfg):
         cfg.ambiguous,
         jobs,
         _scope(cfg, proj_funcs, lib_funcs, allowed),
+        (marks, (tc, ti, tm)),
     )
     if cfg.self_join:
         matches += find_self(
@@ -117,6 +137,7 @@ def scan(cfg):
             jobs,
             defined,
             cfg.min_shingles,
+            (marks, (tc, ti, tm, ts)),
         )
     out = {m.key(): str(m) for m in matches}
     consts = find_constants(
@@ -142,6 +163,7 @@ def scan(cfg):
             cfg.progress,
             cfg.child_memory or None,
             narrow,
+            cfg.edge_probes,
         )
         for f in found:
             out.setdefault(f.key(), str(f))
@@ -161,17 +183,30 @@ def report(cfg):
 
 @dataclass
 class Result:
-    """Outcome of checking a report against an allowlist."""
+    """Outcome of checking a report against an allowlist, and the configuration's
+    narrowings that give no reason and project code no root checks: notices,
+    failures under `strict_reasons` and `strict_roots`."""
 
     found: dict
     new: dict
     stale: list
     unreasoned: list
     invalid: list = field(default_factory=list)
+    narrowing: list = field(default_factory=list)
+    unchecked: list = field(default_factory=list)
+    strict_reasons: bool = False
+    strict_roots: bool = False
 
     @property
     def ok(self):
-        return not (self.new or self.stale or self.unreasoned or self.invalid)
+        return not (
+            self.new
+            or self.stale
+            or self.unreasoned
+            or self.invalid
+            or (self.strict_reasons and self.narrowing)
+            or (self.strict_roots and self.unchecked)
+        )
 
     def __str__(self):
         parts = []
@@ -186,11 +221,65 @@ class Result:
         if self.invalid:
             parts += ["", "[tool.pysayme.allow] entries that are malformed or false:"]
             parts += [f"  {k}" for k in self.invalid]
+        parts += self._notices()
         return "\n".join(parts).strip("\n")
 
+    def _notices(self):
+        parts = []
+        if self.narrowing:
+            how = "" if self.strict_reasons else " (fails with strict-reasons = true)"
+            parts += [
+                "",
+                "[tool.pysayme] narrowings need a reason: write the key as a table "
+                f'{{"entry" = "reason"}}{how}:',
+            ]
+            parts += [f"  {k}" for k in self.narrowing]
+        if self.unchecked:
+            how = "" if self.strict_roots else " (fails with strict-roots = true)"
+            parts += [
+                "",
+                "unchecked: no root covers these and no exclude names them; add a "
+                f"root, or an exclude with a reason{how}:",
+            ]
+            parts += [f"  {k}" for k in self.unchecked]
+        return parts
+
+    def notices(self):
+        """The narrowing and unchecked notices alone, as text."""
+        return "\n".join(self._notices()).strip("\n")
+
     def problems(self):
-        """This Result without its findings: only the allowlist's problems."""
-        return Result({}, {}, self.stale, self.unreasoned, self.invalid)
+        """This Result without its findings: only the allowlist's problems and
+        the notices."""
+        return Result(
+            {},
+            {},
+            self.stale,
+            self.unreasoned,
+            self.invalid,
+            self.narrowing,
+            self.unchecked,
+            self.strict_reasons,
+            self.strict_roots,
+        )
+
+
+def narrowings(cfg):
+    """``key "entry"`` of each `exclude` and `ignore-dists` entry without a
+    reason."""
+    out = []
+    for key, table in (("exclude", cfg.exclude), ("ignore-dists", cfg.ignore_dists)):
+        if isinstance(table, dict):
+            out += [f'{key} "{k}"' for k, r in table.items() if not claims.reason(r)]
+        else:
+            out += [f'{key} "{k}"' for k in table]
+    return out
+
+
+def unchecked(cfg):
+    """``group (n files)`` of the project code no root covers (sources.unchecked)."""
+    groups = sources.unchecked(cfg.roots, cfg.base, cfg.exclude)
+    return [f"{g} ({n} file{'s' if n != 1 else ''})" for g, n in groups]
 
 
 def check(cfg, found=None, owners=None):
@@ -211,4 +300,8 @@ def check(cfg, found=None, owners=None):
         stale=sorted(set(allow) - set(found)),
         unreasoned=sorted(k for k, r in allow.items() if not claims.reason(r)),
         invalid=invalid,
+        narrowing=narrowings(cfg),
+        unchecked=unchecked(cfg),
+        strict_reasons=cfg.strict_reasons,
+        strict_roots=cfg.strict_roots,
     )

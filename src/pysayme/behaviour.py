@@ -11,7 +11,7 @@ from typing import NamedTuple
 from . import extract, probe, runtime, sources
 from .match import allow_key
 
-PROBE, VERIFY = 0, 1
+PROBE, VERIFY, EDGE = 0, 1, probe.EDGE
 
 
 class Candidate(NamedTuple):
@@ -99,7 +99,7 @@ def _target(path):
 
 
 def _timeout(task):
-    calls = len(task[1]) * len(task[2]) * probe.N_PROBES
+    calls = len(task[1]) * len(task[2]) * probe.n_probes(task[3])
     return runtime.IMPORT_TIMEOUT + calls * probe.CALL_TIMEOUT
 
 
@@ -200,11 +200,13 @@ def find(
     progress=True,
     memory=None,
     scope=None,
+    edges=False,
 ):
     """Findings of the project Candidates whose fingerprints join library callables
-    of one name (several if `ambiguous`), agreeing again on fresh probes; callers of
-    a callable they behave like are wrappers. Probes over `memory` bytes give none;
-    `scope`, given a Candidate, names the library paths it may match (None: any)."""
+    of one name (several if `ambiguous`), agreeing again on fresh probes and, with
+    `edges`, disagreeing on no edge probe (edges_agree); callers of a callable they behave like
+    are wrappers. Probes over `memory` bytes give none; `scope`, given a Candidate,
+    names the library paths it may match (None: any)."""
     demand = sorted({t for c in project for t in c.tuples})
     with runtime.Workers(probe.run, jobs, memory) as pool:
         lib = library_fingerprints(idx, demand, pool, cache, progress)
@@ -225,16 +227,47 @@ def find(
             checks[c.target, ((),), _kinds(hits), VERIFY] = None
             checks.update(((_target(p), (b,), (t,), VERIFY), None) for p, b, t in hits)
         done = pool.map(checks, _timeout, "verify", progress, "function")
-    results = dict(zip(checks, done))
-    out = []
-    for c, is_scale, hits, rivals in pending:
-        mine = results[c.target, ((),), _kinds(hits), VERIFY] or {}
-        for path, binding, kinds in hits:
-            theirs = results[_target(path), (binding,), (kinds,), VERIFY] or {}
-            if _agree(mine.get(((), kinds)), theirs.get((binding, kinds)), is_scale):
-                out.append(Finding(c, path, binding, is_scale, rivals))
-                break
-    return out
+        results = dict(zip(checks, done))
+        found = []
+        for c, is_scale, hits, rivals in pending:
+            mine = results[c.target, ((),), _kinds(hits), VERIFY] or {}
+            for path, binding, kinds in hits:
+                theirs = results[_target(path), (binding,), (kinds,), VERIFY] or {}
+                if _agree(
+                    mine.get(((), kinds)), theirs.get((binding, kinds)), is_scale
+                ):
+                    found.append((Finding(c, path, binding, is_scale, rivals), kinds))
+                    break
+        if not edges:
+            return [f for f, _ in found]
+        tasks = {}
+        for f, kinds in found:
+            tasks[f.project.target, ((),), (kinds,), EDGE] = None
+            tasks[_target(f.library), (f.binding,), (kinds,), EDGE] = None
+        got = pool.map(tasks, _timeout, "edge probes", progress, "function")
+    edged = dict(zip(tasks, got))
+    return [
+        f
+        for f, kinds in found
+        if edges_agree(
+            (edged[f.project.target, ((),), (kinds,), EDGE] or {}).get(((), kinds)),
+            (edged[_target(f.library), (f.binding,), (kinds,), EDGE] or {}).get(
+                (f.binding, kinds)
+            ),
+            f.scale,
+        )
+    ]
+
+
+def edges_agree(mine, theirs, is_scale):
+    """Whether no edge probe on which both sides give a value (probe.edge_digests)
+    gives different ones; a side whose run failed proves nothing."""
+    if mine is None or theirs is None:
+        return True
+    pick = 1 if is_scale else 0
+    return all(
+        a is None or b is None or a[pick] == b[pick] for a, b in zip(mine, theirs)
+    )
 
 
 def _kinds(hits):
