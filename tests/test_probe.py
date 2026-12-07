@@ -192,7 +192,7 @@ def test_digest():
     assert d(np.array([1.0, np.nan, np.inf])) != d(np.array([1.0, np.inf, np.nan]))
     assert d(np.zeros(0))[1] and d(x + 1j * x)[1]
     assert d({1: "a", 2: b"b"}) == d({2: b"b", 1: "a"}) and d({1, 2}) == d({2, 1})
-    assert d([1, (2,)]) == d((1, [2])) and d("ab") != d(b"ab")
+    assert d([1, (2,)]) == d([1, (2,)]) and d("ab") != d(b"ab")
     assert (
         d(None)[1]
         and not d(object())[1]
@@ -202,6 +202,44 @@ def test_digest():
     assert not d(np.array(["s"]))[1] and not d(probe.Raised("E"))[1]
     assert not d(b"x" * (probe.OUTPUT_CAP + 1))[1]
     assert not d(np.zeros(probe.OUTPUT_CAP + 1))[1]
+
+
+def test_digest_tells_containers_and_scalar_origins_apart():
+    d = probe.digest
+    x = np.array([1.5, -2.0, 0.25])
+    assert d(x.tolist()) != d(tuple(x)) and d(x.tolist()) != d(x)
+    assert d(list(x)) != d(x.tolist()) and d(tuple(x)) == d(tuple(x.copy()))
+    assert d([np.float64(1.5)]) == d([np.asarray(1.5)]) != d([1.5])
+    assert d([True]) != d([np.True_]) and d({"k": 1}) != d({"k": np.int64(1)})
+    assert d({1: 2}) != d({(1, 2)}) and d(1.5) == d(np.float64(1.5))
+    assert d(np.True_) == d(True) and d([[1.0]]) != d([(1.0,)])
+
+
+def test_shape_probes():
+    n = probe.n_probes(probe.SHAPES)
+    assert n == probe.KINDLY + probe.N_FOREIGN
+    ints = [probe.make(I, probe.SHAPES, 0, i) for i in range(probe.KINDLY)]
+    assert ints[0] is True and ints[2] == -7
+    assert len(probe.make(F, probe.SHAPES, 0, 0)) == 1200
+    a, b = (probe.make(F, probe.SHAPES, j, 1) for j in (0, 1))
+    assert not np.array_equal(a, b) and np.allclose(a, b, rtol=1e-11, atol=0)
+    assert probe.make(B, probe.SHAPES, 1, 1).dtype == bool
+    assert probe.make("float", probe.SHAPES, 0, 1) != probe.make(
+        "float", probe.SHAPES, 1, 1
+    )
+    assert len(probe.make(Y, probe.SHAPES, 0, 2)) == 5
+    foreign = [probe.make(F, probe.SHAPES, 0, i) for i in range(probe.KINDLY, n)]
+    assert foreign[0] is None and "a/b/c" in foreign
+    assert probe.make(I, probe.SHAPES, 1, probe.KINDLY) == "a/b/c"
+    assert probe.make(C, probe.SHAPES, 0, 2).dtype == np.complex128
+
+
+def test_shape_digests():
+    late, err = probe.Raised("_Late"), probe.Raised("TypeError")
+    got = probe.shape_digests(["a", [1.0], late, err, object()])
+    assert got[0][2] and not got[1][2] and got[2:] == ((), None, ())
+    assert got[1][0] == probe.digest([1.0])[0]
+    assert got[1][1] == probe.digest([1.0], True)[0]
 
 
 def test_fingerprint_gates():
@@ -279,6 +317,8 @@ def test_run(tmp_path, monkeypatch):
     assert fps[(), (Y,)].exact_ok and not fps[(), (I,)].exact_ok
     assert probe.run((loose, ((),), ((Y,),), 1)) == {((), (Y,)): fps[(), (Y,)]}
     assert probe.run(((None, __name__, "missing"), ((),), ((I,),), 0)) is None
+    shaped = probe.run((here, ((),), ((I,),), probe.SHAPES))[(), (I,)]
+    assert shaped[0][0] == probe.digest(2)[0] and shaped[probe.KINDLY] is None
     monkeypatch.setattr(probe, "CALL_TIMEOUT", 0.01)
     assert probe.run((here, ((),), ((I,),), 0)) is None
 

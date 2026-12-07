@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 # pylint: disable=wrong-import-position,wrong-import-order,import-error
 import compare_reports
 import compare_traces
+import explain_behaviour
 import explain_pair
 import replay_child
 import trace_figure
@@ -132,3 +133,24 @@ def test_explain_pair(tmp_path, capsys):
     assert out[4].startswith("shared callee _fmt (project: True) sites 1 1")
     assert explain_pair.main(["a.py:f -> b.py:g", "--base", str(tmp_path)]) == 0
     assert "f calls g: False" in capsys.readouterr().out
+
+
+def test_explain_behaviour(tmp_path, capsys):
+    write_tree(
+        tmp_path,
+        {"fmt.py": "def text(x):\n    return str(x)\n\n\ndef n(k: int):\n    pass\n"},
+    )
+    mine, theirs, tuples = explain_behaviour.targets(
+        tmp_path, "fmt.py:text -> numpy:array2string"
+    )
+    assert mine(3) == "3" and theirs.__name__ == "array2string"
+    assert tuples == [("f8[]",), ("int",)]
+    out = explain_behaviour.explain(mine, theirs, ("f8[]",), [0, probe.SHAPES])
+    assert len(out) == probe.N_PROBES + probe.n_probes(probe.SHAPES)
+    assert out[0].startswith("probe 0 = in [array(")
+    assert out[probe.N_PROBES + probe.KINDLY].startswith("shape 3 X in [None]")
+    key = "fmt.py:text -> numpy:array2string"
+    assert explain_behaviour.main([key, "--base", str(tmp_path), "--set", "1"]) == 0
+    got = capsys.readouterr().out
+    assert "kinds ('int',)" in got and "verify 3 X" in got
+    assert explain_behaviour.main([key, "--base", str(tmp_path), "--kinds", "int"]) == 0

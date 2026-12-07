@@ -40,6 +40,9 @@ PROBES = (
 )
 N_PROBES = 4
 EDGE = 2
+SHAPES = 3
+KINDLY = 3
+N_FOREIGN = 7
 _ARRAYS = (
     "ndarray",
     "NDArray",
@@ -421,9 +424,56 @@ def _rng(probe_set, kind, param, index):
     return np.random.default_rng([probe_set, KINDS.index(kind), param, index])
 
 
+def _array(kind, rng, n, scale=1.0):
+    if kind == "bool[]":
+        return rng.random(n) < 0.5
+    x = rng.standard_normal(n)
+    if kind == "c16[]":
+        x = x + 1j * rng.standard_normal(n)
+    x[rng.integers(n)] = 0
+    return x * scale
+
+
+def _foreign(i):
+    """Foreign input `i`: one of no kind the parameter was read as."""
+    values = (
+        None,
+        "a/b/c",
+        [1.5, -2.25, 0.0],
+        np.arange(6.0).reshape(2, 3) - 2.5,
+        {"k": 1.5, "j": [2, 3]},
+        [[1.0], [2.0, 3.0]],
+        np.float64(2.5),
+    )
+    return values[i % N_FOREIGN]
+
+
+def _shaped(kind, param, index):
+    """Shape probe `index` for parameter position `param`: KINDLY probes of
+    `kind` (a long array, a bool for an int, a large float; values a hair apart
+    across parameters, ints included; tiny magnitudes), then foreign inputs."""
+    if index >= KINDLY:
+        return _foreign(index - KINDLY + param)
+    rng = _rng(SHAPES, kind, 0, index)
+    if kind == "int":
+        return (True, 6, np.int64(-7))[index]
+    if kind == "float":
+        return (2.5e6 + 0.125, (0.1 + 0.2) if param % 2 == 0 else 0.3, 1.25e-7)[index]
+    n = (1200, 9, 5)[index]
+    if kind == "bytes":
+        return rng.bytes(n)
+    x = _array(kind, rng, n, 1e-7 if index == 2 else 1.0)
+    if index != 1 or kind == "bool[]":
+        return x
+    x[1] = 6.0 + 6e-12
+    return x * (1 + param * 1e-12)
+
+
 def make(kind, probe_set, param, index):
     """Probe input `index` of `kind` for parameter position `param`; numeric
     arrays hold one zero."""
+    if probe_set == SHAPES:
+        return _shaped(kind, param, index)
     table = PROBES[probe_set]
     shifted = (index + param) % n_probes(probe_set)
     rng = _rng(probe_set, kind, param, index)
@@ -434,18 +484,13 @@ def make(kind, probe_set, param, index):
         return table["int"][shifted]
     if kind == "float":
         return float(np.round(rng.uniform(-1.0, 3.0), 3)) * scale
-    n = table["array"][index]
-    if kind == "bool[]":
-        return rng.random(n) < 0.5
-    x = rng.standard_normal(n)
-    if kind == "c16[]":
-        x = x + 1j * rng.standard_normal(n)
-    x[rng.integers(n)] = 0
-    return x * scale
+    return _array(kind, rng, table["array"][index], scale)
 
 
 def n_probes(probe_set):
     """The number of probes in probe set `probe_set`."""
+    if probe_set == SHAPES:
+        return KINDLY + N_FOREIGN
     return len(PROBES[probe_set]["int"])
 
 
@@ -480,15 +525,22 @@ def _numeric(h, x, scale):
         h.update(np.rint(v / top * 1e9).astype(np.int64).tobytes())
 
 
-def _feed(h, x, scale, budget, mask):  # pylint: disable=too-many-return-statements
+def _feed(h, x, scale, budget, mask, inner=False):
     """Hash `x`'s canonical form into `h`, a part whose digest is in `mask` as a
-    marker; whether any part of it is informative."""
+    marker; whether any part of it is informative. A scalar `inner` to a list,
+    tuple or dict is tagged numpy (a numpy scalar or 0-d array) or Python."""
+    # pylint: disable=too-many-return-statements
     if mask and digest(x, scale)[0] in mask:
         h.update(b"=")
         return False
     if isinstance(x, Raised):
         h.update(b"!" + x.name.encode())
         return False
+    if inner and (
+        isinstance(x, (bool, int, float, complex, np.generic))
+        or (isinstance(x, np.ndarray) and not x.ndim)
+    ):
+        h.update(b"n" if isinstance(x, (np.generic, np.ndarray)) else b"p")
     if x is None or isinstance(x, (bool, np.bool_)):
         h.update(repr(None if x is None else bool(x)).encode())
         return True
@@ -511,14 +563,15 @@ def _feed(h, x, scale, budget, mask):  # pylint: disable=too-many-return-stateme
         h.update(b"%d:" % len(data) + data)
         return budget[0] >= 0
     if isinstance(x, (list, tuple)):
-        h.update(b"(%d" % len(x))
-        oks = [_feed(h, e, scale, budget, mask) for e in x]
+        h.update(b"[%d" % len(x) if isinstance(x, list) else b"(%d" % len(x))
+        oks = [_feed(h, e, scale, budget, mask, True) for e in x]
         return any(oks)
     if isinstance(x, (dict, set, frozenset)):
         items = x.values() if isinstance(x, dict) else x
         keys = x.keys() if isinstance(x, dict) else [None] * len(x)
         parts = sorted(digest((k, v), scale, mask) for k, v in zip(keys, items))
-        h.update(b"{%d" % len(parts) + b"".join(d for d, _ in parts))
+        h.update(b"{" if isinstance(x, dict) else b"<")
+        h.update(b"%d" % len(parts) + b"".join(d for d, _ in parts))
         return any(ok for _, ok in parts)
     h.update(b"?")
     return False
@@ -648,13 +701,26 @@ def edge_digests(outputs):
     return tuple(out)
 
 
+def shape_digests(outputs):
+    """Per shape probe, edge_digests' (exact, scale-normalised) digests of an
+    output and whether it is a str; None for an exception; () for a call past
+    EDGE_TIMEOUT or an output that does not inform."""
+    out = []
+    for o, e in zip(outputs, edge_digests(outputs)):
+        if isinstance(o, Raised):
+            out.append(() if o.name == "_Late" else None)
+        else:
+            out.append((*e, isinstance(o, str)) if e else ())
+    return tuple(out)
+
+
 def run(task):
     """{(binding, kinds): Fingerprint} of a (target, bindings, kind tuples, probe
     set) task, or None when the target cannot be resolved or a call times out. On
-    the EDGE set a call that times out counts as raising, and each value is
-    edge_digests."""
+    the EDGE and SHAPES sets a call that times out counts as raising, and each
+    value is edge_digests or shape_digests."""
     target, bindings, tuples, probe_set = task
-    edge = probe_set == EDGE
+    late = probe_set in (EDGE, SHAPES)
     cwd = os.getcwd()
     try:
         fn = resolve(target)
@@ -664,9 +730,14 @@ def run(task):
             for i in range(n_probes(probe_set)):
                 args = [make(k, probe_set, j, i) for j, k in enumerate(kinds)]
                 ins.append([make(k, probe_set, j, i) for j, k in enumerate(kinds)])
-                outs.append(_call(fn, args, dict(binding), edge))
+                outs.append(_call(fn, args, dict(binding), late))
                 os.chdir(cwd)
-            out[binding, kinds] = edge_digests(outs) if edge else fingerprint(outs, ins)
+            if probe_set == SHAPES:
+                out[binding, kinds] = shape_digests(outs)
+            elif probe_set == EDGE:
+                out[binding, kinds] = edge_digests(outs)
+            else:
+                out[binding, kinds] = fingerprint(outs, ins)
         return out
     except BaseException:  # pylint: disable=broad-exception-caught
         return None
