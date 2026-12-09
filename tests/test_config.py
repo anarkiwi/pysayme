@@ -290,3 +290,40 @@ def test_test_thresholds(tmp_path):
     pyproject(tmp_path, "[tool.pysayme]\ntests = 1\n")
     with pytest.raises(ValueError, match="must be a table"):
         load_config(path)
+
+
+def test_trace_keys(tmp_path):
+    path = pyproject(
+        tmp_path,
+        """
+        [tool.pysayme]
+        trace = true
+        trace-pure = ["pkg.mod:taps"]
+        trace-primitives = ["pkg.mod:slow"]
+        trace-forwarders = ["backend.py"]
+        trace-ignore = ["verbose"]
+        trace-children = false
+        trace-output = "out/t.jsonl"
+        trace-min-bytes = 64
+        trace-pytest-args = ["-x", "tests"]
+        """,
+    )
+    cfg = load_config(path, discover=False)
+    assert cfg.trace and not cfg.trace_children and not cfg.dists
+    assert (cfg.trace_pure, cfg.trace_primitives) == (
+        ["pkg.mod:taps"],
+        ["pkg.mod:slow"],
+    )
+    assert (cfg.trace_forwarders, cfg.trace_ignore) == (["backend.py"], ["verbose"])
+    assert (cfg.trace_output, cfg.trace_min_bytes) == ("out/t.jsonl", 64)
+    assert cfg.trace_pytest_args == ["-x", "tests"]
+    default = load_config(pyproject(tmp_path, "[tool.pysayme]\n"), discover=False)
+    assert not default.trace and default.trace_children
+    assert (default.trace_output, default.trace_min_bytes) == (
+        ".pysayme/trace.jsonl",
+        4096,
+    )
+    assert not default.trace_pytest_args
+    pyproject(tmp_path, "[tool.pysayme]\ntrace-outptu = 'x'\n")
+    with pytest.raises(ValueError, match="trace-outptu"):
+        load_config(path, discover=False)

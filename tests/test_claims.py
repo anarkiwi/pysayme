@@ -21,7 +21,7 @@ LIB_KEY = "src/deity/io.py:{} -> {}:{}"
 
 def verify(entry, key="src/a.py:f -> numpy:f", found=True, project=None, **kw):
     cfg = Config(project=PROJECT if project is None else project, **kw)
-    bad = claims.malformed(entry)
+    bad = claims.malformed(entry, key)
     return [bad] if bad else claims.Verifier(cfg, OWNERS).problems(key, entry, found)
 
 
@@ -198,3 +198,31 @@ def test_check_reports_claims():
     assert "malformed or false:\n  a -> numpy:f: until numpy>=1.20 holds" in text
     assert "vagrant-moses is a runtime dependency" in text
     assert str(res.problems()) == text
+
+
+REPEAT = "repeat:src/deity/io.py:read -> numpy:convolve"
+
+
+@pytest.mark.parametrize(
+    "entry, why",
+    [
+        ("why", []),
+        ({"reason": "r", "until": "numpy>=1.20"}, ["until numpy>=1.20 holds"]),
+        ({"reason": "r", "claim": "reference"}, ["cannot apply to a repeat: key"]),
+        ({"reason": "r", "claim": "downstream"}, ["cannot apply to a repeat: key"]),
+    ],
+)
+def test_a_repeat_key_takes_a_reason_and_until_but_no_claim(entry, why):
+    got = verify(entry, REPEAT)
+    assert len(got) == len(why) and all(w in g for w, g in zip(why, got))
+
+
+def test_a_repeat_key_is_never_parsed_as_a_claim_or_a_side():
+    cfg = Config(project=PROJECT)
+    entry = {"reason": "r", "claim": "downstream"}
+    assert claims.Verifier(cfg, OWNERS).problems(REPEAT, entry, True) == []
+    assert claims._sides(REPEAT) == (  # pylint: disable=protected-access
+        "src/deity/io.py:read",
+        "numpy:convolve",
+    )
+    assert claims.repeat(REPEAT) and not claims.repeat("src/a.py:f -> numpy:f")

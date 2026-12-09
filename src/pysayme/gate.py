@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from dataclasses import dataclass, field
 from packaging.utils import canonicalize_name
 from tqdm import tqdm
 
-from . import behaviour, claims, extract, sources, vectorize
+from . import behaviour, claims, extract, sources, trace, vectorize
 from .match import allow_key, find, find_constants, find_self
 
 HOW = """\
@@ -28,6 +29,13 @@ Each line above is a Python loop over a numpy array that numpy does in one call.
 it with the call shown. If the loop is deliberate (a naive reference implementation a
 fast path is tested against, say), add its key to [tool.pysayme.allow] in
 pyproject.toml with the reason as the value."""
+
+
+TRACE_HOW = """\
+Each line above is computation a test did again on input bytes identical to an earlier
+call's in the same test (the time shown is information only). Call it once and reuse the
+result, or cache it. Only if the repeat is deliberate, add its key (in brackets) to
+[tool.pysayme.allow] in pyproject.toml with the reason as the value."""
 
 
 def _facts(cfg, files):
@@ -196,6 +204,8 @@ class Result:
     unchecked: list = field(default_factory=list)
     strict_reasons: bool = False
     strict_roots: bool = False
+    how: str = HOW
+    info: str = ""
 
     @property
     def ok(self):
@@ -211,7 +221,7 @@ class Result:
     def __str__(self):
         parts = []
         if self.new:
-            parts += [*sorted(self.new.values()), "", HOW]
+            parts += [*sorted(self.new.values()), "", self.how]
         if self.stale:
             parts += ["", "remove from [tool.pysayme.allow], they no longer match:"]
             parts += [f"  {k}" for k in self.stale]
@@ -242,26 +252,18 @@ class Result:
                 f"root, or an exclude with a reason{how}:",
             ]
             parts += [f"  {k}" for k in self.unchecked]
+        if self.info:
+            parts += ["", self.info]
         return parts
 
     def notices(self):
-        """The narrowing and unchecked notices alone, as text."""
+        """The narrowing, unchecked and informational notices alone, as text."""
         return "\n".join(self._notices()).strip("\n")
 
     def problems(self):
         """This Result without its findings: only the allowlist's problems and
         the notices."""
-        return Result(
-            {},
-            {},
-            self.stale,
-            self.unreasoned,
-            self.invalid,
-            self.narrowing,
-            self.unchecked,
-            self.strict_reasons,
-            self.strict_roots,
-        )
+        return dataclasses.replace(self, found={}, new={})
 
 
 def narrowings(cfg):
@@ -282,26 +284,57 @@ def unchecked(cfg):
     return [f"{g} ({n} file{'s' if n != 1 else ''})" for g, n in groups]
 
 
-def check(cfg, found=None, owners=None):
-    """Result of `cfg`: new duplicates, and allowlist entries that are stale (so the
-    list only shrinks), lack a reason, are malformed, or claim what is false."""
-    if found is None:
-        found, owners = scan(cfg)
-    allow = cfg.allow
-    verify = claims.Verifier(cfg, owners)
+def _verdict(cfg, allow, found, present, verify, **more):
+    """Result of `found` against the `allow` entries: an entry whose key is not in
+    `present` is stale."""
     invalid = []
     for k, entry in sorted(allow.items()):
-        bad = claims.malformed(entry)
-        why = [bad] if bad else verify.problems(k, entry, k in found)
+        bad = claims.malformed(entry, k)
+        why = [bad] if bad else verify.problems(k, entry, k in present)
         invalid += [f"{k}: {w}" for w in why]
     return Result(
         found=found,
         new={k: v for k, v in found.items() if k not in allow},
-        stale=sorted(set(allow) - set(found)),
+        stale=sorted(set(allow) - set(present)),
         unreasoned=sorted(k for k, r in allow.items() if not claims.reason(r)),
         invalid=invalid,
-        narrowing=narrowings(cfg),
-        unchecked=unchecked(cfg),
         strict_reasons=cfg.strict_reasons,
         strict_roots=cfg.strict_roots,
+        **more,
+    )
+
+
+def check(cfg, found=None, owners=None):
+    """Result of `cfg`: new duplicates, and allowlist entries that are stale (so the
+    list only shrinks), lack a reason, are malformed, or claim what is false. The
+    ``repeat:`` entries are a traced run's (`check_trace`) and are not judged here."""
+    if found is None:
+        found, owners = scan(cfg)
+    allow = {k: v for k, v in cfg.allow.items() if not claims.repeat(k)}
+    return _verdict(
+        cfg,
+        allow,
+        found,
+        found,
+        claims.Verifier(cfg, owners),
+        narrowing=narrowings(cfg),
+        unchecked=unchecked(cfg),
+    )
+
+
+def check_trace(cfg, calls):
+    """Result of a traced run's `calls`: repeats on at least ``trace-min-bytes`` of
+    input (`trace.findings`) against the ``repeat:`` allowlist entries. An entry is
+    stale when its key repeated nowhere in the run, at any size. The shared and
+    siblings sections are notices."""
+    found, occurred = trace.findings(calls, cfg.trace_min_bytes)
+    allow = {k: v for k, v in cfg.allow.items() if claims.repeat(k)}
+    return _verdict(
+        cfg,
+        allow,
+        found,
+        occurred,
+        claims.Verifier(cfg),
+        how=TRACE_HOW,
+        info=trace.notices(calls),
     )

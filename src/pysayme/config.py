@@ -13,6 +13,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 from . import extract, match, vectorize
+from .trace import MIN_BYTES, OUTPUT
 
 SELF = "pysayme"
 TOOL_DISTS = (
@@ -86,6 +87,15 @@ class Config:
     vectorize_confidence: str = "proved"
     vectorize_exclude: list = field(default_factory=lambda: list(vectorize.EXCLUDE))
     array_libs: list = field(default_factory=lambda: ["numpy", "scipy"])
+    trace: bool = False
+    trace_pure: list = field(default_factory=list)
+    trace_primitives: list = field(default_factory=list)
+    trace_forwarders: list = field(default_factory=list)
+    trace_ignore: list = field(default_factory=list)
+    trace_children: bool = True
+    trace_output: str = OUTPUT
+    trace_min_bytes: int = MIN_BYTES
+    trace_pytest_args: list = field(default_factory=list)
 
     def test_thresholds(self):
         """(copy, inlined, min-shingles, min-inlined) for test code: TESTS
@@ -269,9 +279,11 @@ def _tests(value):
     return dict(value)
 
 
-def load_config(pyproject="pyproject.toml", **overrides):
+def load_config(pyproject="pyproject.toml", discover=True, **overrides):
     """Config from `pyproject`'s ``[tool.pysayme]``; `overrides` that are not None
-    win. Paths are relative to the file's directory."""
+    win. Paths are relative to the file's directory. Without `discover` the
+    distributions are not looked up, and `dists` is empty: the table alone, read
+    and checked."""
     path = Path(pyproject)
     doc = {}
     if path.is_file():
@@ -291,7 +303,9 @@ def load_config(pyproject="pyproject.toml", **overrides):
     unknown = set(cfg) - set(_KEYS) - {"requirements", "extra-dists"}
     if unknown:
         raise ValueError(f"unknown [tool.pysayme] keys: {', '.join(sorted(unknown))}")
-    dists, runtime, optional = discover_dists(cfg, doc, base)
+    dists, runtime, optional = (
+        discover_dists(cfg, doc, base) if discover else ([], None, [])
+    )
     return Config(
         base=base,
         dists=dists,
