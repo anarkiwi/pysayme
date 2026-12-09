@@ -39,7 +39,10 @@ item. The item fails if any of these hold:
 - an allowlist entry no longer matches (so the list only shrinks);
 - an allowlist entry has no reason, or its `claim` or `until` does not hold;
 - with `strict-reasons`, an `exclude` or `ignore-dists` entry has no reason;
-- with `strict-roots`, a tracked `.py` file is in no root and no `exclude`.
+- with `strict-roots`, a tracked `.py` file is in no root and no `exclude`;
+- with `trace = true` or `--pysayme-trace`, a test repeats a costly numpy or scipy call
+  on identical input bytes (`repeat:path:qualname -> op` keys; see
+  [docs/trace.md](docs/trace.md)).
 
 Without the strict keys, those two are printed as notices (and a pytest warning).
 Under pytest-xdist the item runs once, sized to one worker's share of CPUs and
@@ -49,6 +52,7 @@ memory, and writes progress to stderr (`-s` or `-rA` shows it).
 |---|---|
 | `--pysayme` | run the gate even when paths or tests are selected |
 | `--pysayme-behaviour` | also gate on behavioural matches (see `behaviour`) |
+| `--pysayme-trace` | also trace the run and gate on repeated computation (see `trace`) |
 | `--no-pysayme` | never run it |
 | `-m "not pysayme"` | deselect it |
 
@@ -60,10 +64,12 @@ pysayme --dist numpy scipy -- src tests   # explicit dependencies and roots
 pysayme check --all                       # include allowlisted matches
 pysayme check --no-self                   # skip duplicates within the project
 pysayme check --behaviour                 # also run functions to match by behaviour
+pysayme check --trace                     # also run the tests traced for repeated work
 pysayme rank --top 3                      # rank shape-independent look-alikes
 ```
 
-`check` exits 1 when there are new duplicates or allowlist problems.
+`check` exits 1 when there are new duplicates or allowlist problems, or, with `--trace`,
+new repeats or failing traced tests.
 
 ```
 pysayme vectorize                         # fail on loops over ndarrays numpy would replace
@@ -106,6 +112,14 @@ iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 | `behaviour` | `false` | also run project functions and dependency callables (compiled ones included) on seeded probes, and report project functions that behave like one (`--behaviour`); executes dependency code, so meant as a release gate |
 | `edge-probes` | `false` | with `behaviour`, also require a match to hold on integer wrap points, large magnitudes and odd lengths; slower |
 | `introspect` | `true` | import dependencies' public modules in a child process to find their public names (`--no-introspect`) |
+| `trace` | `false` | trace the test run and fail on a call repeated on identical input bytes (`--pysayme-trace`, `check --trace`) |
+| `trace-min-bytes` | `4096` | smallest input a repeat must have to fail |
+| `trace-pure`, `trace-primitives` | `[]` | more `module:function` to record, beside the built-in numpy and scipy primitives |
+| `trace-forwarders` | `[]` | file names of modules that only forward to a primitive; keys name their caller |
+| `trace-ignore` | `[]` | more argument names left out of a call's key |
+| `trace-children` | `true` | trace the interpreters a traced run spawns |
+| `trace-output` | `.pysayme/trace.jsonl` | trace files, relative to `pyproject.toml` |
+| `trace-pytest-args` | `[]` | pytest arguments for `check --trace` |
 
 When `dists` and `requirements` are both unset, pysayme uses the installed
 `[project]` dependencies and extras, falling back to `requirements.txt`. Package
@@ -118,7 +132,7 @@ distributions that require the project, are never indexed. See
 
 - [docs/design.md](docs/design.md): how matching works
 - [docs/validation.md](docs/validation.md): results on real projects
-- [docs/trace.md](docs/trace.md): tracing a run for repeated computation
+- [docs/trace.md](docs/trace.md): the trace gate: repeated computation in a test run
 - [docs/releasing.md](docs/releasing.md): CI and PyPI publishing
 
 ## License
