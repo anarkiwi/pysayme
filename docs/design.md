@@ -520,6 +520,9 @@ recomputed on every run. A change to how outputs are digested bumps
 
 ## Matching tools
 
+`tools/trace_redundancy.py` is the dynamic counterpart: it traces a run for the same
+work done twice on the same bytes. See [trace.md](trace.md).
+
 `tools/compare_reports.py` runs two pysayme source trees on one consumer project and
 lists the keys only one reports, the allowlist entries each leaves stale, and the
 newer tree's narrowing and unchecked-code notices.

@@ -1,37 +1,55 @@
-"""Find redundant computation by tracing a run: the same operation on the same bytes, twice.
+"""Find redundant computation by tracing a run: the same operation on the same bytes.
 
-A prototype of a dynamic pass beside pysayme's static ones. Use it as a pytest plugin
-(``-p trace_redundancy``) or as a context manager. It wraps
+The static passes find code that duplicates other code. This finds computation that is
+repeated: a function called twice on identical input does the work twice, whether or not
+any source line is copied. Use it as a pytest plugin or as a context manager.
 
-- numpy / scipy primitives that cost something (``PRIMITIVES``), and
-- project functions named in ``REDUNDANCY_PURE`` (``module:function``, comma separated)
-  that are pure in their arguments,
-
-and records for each call ``(op, scalar parameters, digest of every array argument)``, the
-nearest project frames that made it, the process and the wall time. A run is the unit (one
-test, or one ``with Trace()`` block): a key seen twice in a run is a duplicate, and the time
-of every call after the first is the saving.
-
-- ``duplicates``: identical op, parameters and input bytes. Merge by calling once, or cache.
-- ``siblings``: identical op and input bytes, different parameters (one signal transformed
-  at two sizes). Not mergeable as they stand; a shared lower-level product may feed both.
-- ``shared``: a duplicate made under more than one ``Trace.tag`` (a consumer: a sensor, a
-  pass).
-
-``REDUNDANCY_NO_JIT=1`` (or ``no_jit()`` before the project is imported) runs numba kernels
-as Python and records each as one op. Arrays are digested in full, so a trace is a
-measurement run, never a default.
-
-    PYTHONPATH=tools python -m pytest -p trace_redundancy -n0 --no-cov -p no:pysayme
+    PYTHONPATH=tools python -m pytest -p trace_redundancy -n0 --no-cov
     python tools/trace_redundancy.py report redundancy-trace.jsonl [--top 25]
 
-Environment: ``REDUNDANCY_TRACE`` (output file), ``REDUNDANCY_PURE`` (ops to record) and
-``REDUNDANCY_FORWARDERS`` (file names of project modules that only forward to a primitive,
-skipped when naming a call site).
+    with trace_redundancy.Trace() as trace:
+        work()
+    trace.dump("trace.jsonl")
+
+It wraps numpy and scipy primitives that cost something (``PRIMITIVES``) and any project
+functions named in the settings, and records for each call its op, its scalar parameters,
+a digest of every array argument, the nearest project frames that made it, the process and
+the wall time. A run is the unit (one test, or one ``with Trace()`` block). The report has
+three sections:
+
+- duplicates: the same op, parameters and input bytes more than once in a run, ranked by
+  the time of every call after the first. Merge them by calling once, or cache.
+- shared: duplicates made under more than one ``Trace.tag`` (a consumer such as a sensor
+  or a pass), so work that several consumers repeat shows as one finding.
+- siblings: the same op on the same input bytes under different parameters (a signal
+  transformed at two sizes). They cannot merge as they stand, but one lower-level product
+  may feed both.
+
+A constant array (zeros, a DC level) repeats by coincidence and is left out. A traced call
+made inside a traced call is the outer call's work.
+
+Settings: ``[tool.trace_redundancy]`` in ``pyproject.toml``, each overridden by an
+environment variable.
+
+| key | variable | meaning |
+|---|---|---|
+| ``pure`` | ``REDUNDANCY_PURE`` | ``module:function`` of project functions that are pure in |
+| | | their arguments, recorded as ops (comma separated in the variable) |
+| ``forwarders`` | ``REDUNDANCY_FORWARDERS`` | file names of project modules that only |
+| | | forward to a primitive, skipped when naming a call site |
+| ``output`` | ``REDUNDANCY_TRACE`` | the trace file the plugin appends to |
+
+``REDUNDANCY_NO_JIT=1``, or ``no_jit()`` before the project is imported, runs numba kernels
+as Python and records each as one op. Kernels then run at interpreter speed, so counts are
+meaningful in that mode and times are not.
+
+Arrays are digested in full, so a trace is a measurement run and never a default. Run the
+plugin with ``-n0``: workers would append to one file.
 """
 
-# The recorder owns the trace's busy counter and the pytest hooks take the arguments pytest passes.
-# pylint: disable=protected-access,global-statement,unused-argument
+# The recorder owns the trace's busy counter, and the pytest hooks take the arguments
+# pytest passes whether or not they are used.
+# pylint: disable=protected-access,unused-argument
 
 from __future__ import annotations
 
@@ -45,12 +63,13 @@ import os
 import sys
 import sysconfig
 import time
+import tomllib
 from dataclasses import dataclass, field
 
 import numpy as np
 
-#: `module:attribute` of each costly primitive. Patched where the module is already imported or
-#: when it is.
+#: `module:attribute` of each costly primitive. Patched where its module is already
+#: imported, and in every module that imported it by name.
 PRIMITIVES = (
     "numpy:convolve",
     "numpy:correlate",
@@ -73,14 +92,46 @@ PRIMITIVES = (
     "scipy.signal:spectrogram",
     "scipy.signal:stft",
 )
+#: The trace file the plugin appends to, unless the settings name another.
+OUTPUT = "redundancy-trace.jsonl"
+#: Frames a call site names, innermost first.
+DEPTH = 3
+#: The longest scalar argument worth keying on, as its repr.
+SCALAR = 200
 
-#: Project functions that are pure in their arguments and not memoised, `module:function`; none
-#: by default.
-PURE = tuple(one for one in os.environ.get("REDUNDANCY_PURE", "").split(",") if one)
-#: Project modules that only forward to a primitive: the call site is whoever called them.
-FORWARDERS = tuple(
-    one for one in os.environ.get("REDUNDANCY_FORWARDERS", "").split(",") if one
+#: The trace recording kernels and wrapped functions; set while a `Trace` is entered.
+ACTIVE: Trace | None = None
+
+_LIBRARY = tuple(
+    os.path.normpath(sysconfig.get_paths()[key])
+    for key in ("stdlib", "platstdlib", "purelib", "platlib")
 )
+_SELF = os.path.abspath(__file__)
+
+
+@functools.cache
+def settings() -> dict:
+    """`pure`, `forwarders` and `output`: ``[tool.trace_redundancy]``, then the environment."""
+    table: dict = {}
+    if os.path.isfile("pyproject.toml"):
+        with open("pyproject.toml", "rb") as handle:
+            table = tomllib.load(handle).get("tool", {}).get("trace_redundancy", {})
+    unknown = set(table) - {"pure", "forwarders", "output"}
+    if unknown:
+        raise ValueError(
+            f"unknown [tool.trace_redundancy] keys: {', '.join(sorted(unknown))}"
+        )
+
+    def listed(variable: str, key: str) -> tuple:
+        text = os.environ.get(variable)
+        found = text.split(",") if text is not None else table.get(key, [])
+        return tuple(one for one in found if one)
+
+    return {
+        "pure": listed("REDUNDANCY_PURE", "pure"),
+        "forwarders": listed("REDUNDANCY_FORWARDERS", "forwarders"),
+        "output": os.environ.get("REDUNDANCY_TRACE", table.get("output", OUTPUT)),
+    }
 
 
 @dataclass
@@ -98,91 +149,74 @@ class Call:
     tag: str = ""
 
 
-_LIBRARY = tuple(
-    os.path.normpath(sysconfig.get_paths()[key])
-    for key in ("stdlib", "platstdlib", "purelib", "platlib")
-)
-
-
 def _project(name: str) -> bool:
     """Whether a frame's file is project code: not this file, the standard library or an
     installed package."""
-    return (
-        os.path.isabs(name)
-        and name != os.path.abspath(__file__)
-        and not os.path.normpath(name).startswith(_LIBRARY)
-    )
+    path = os.path.normpath(name)
+    return os.path.isabs(name) and path != _SELF and not path.startswith(_LIBRARY)
+
+
+def _digest(value) -> str | None:
+    """A content digest of an array (dtype, shape and bytes), None for anything else.
+
+    A constant array's digest starts ``C:``: such arrays repeat by coincidence.
+    """
+    if not isinstance(value, np.ndarray):
+        return None
+    held = np.ascontiguousarray(value)
+    key = f"{held.dtype.str}{held.shape}".encode()
+    flat = held.view(np.uint8) if held.size else b""
+    constant = held.size > 1 and bool((held == held.flat[0]).all())
+    return ("C:" if constant else "") + hashlib.blake2b(
+        flat, key=key[:64], digest_size=12
+    ).hexdigest()
+
+
+def _site() -> str:
+    """The nearest project frames, innermost first: ``a.py:9<b.py:4``."""
+    forwarders = settings()["forwarders"]
+    frame, path = sys._getframe(2), []
+    while frame is not None and len(path) < DEPTH:
+        name = frame.f_code.co_filename
+        if _project(name) and not name.endswith(forwarders):
+            path.append(f"{os.path.relpath(name)}:{frame.f_lineno}")
+        frame = frame.f_back
+    return "<".join(path) or "?"
+
+
+def _scalar(value) -> bool:
+    plain = (int, float, complex, str, bool, tuple, type(None), np.generic)
+    return isinstance(value, plain) and len(repr(value)) < SCALAR
 
 
 @dataclass
 class Trace:
-    """The calls of one process, by scope; `with Trace() as t` patches and restores."""
+    """The calls made while it is entered, by scope and tag."""
 
     calls: list = field(default_factory=list)
     scope: str = "-"
-    # Who is running (a sensor, a pass): what a cross-consumer repeat is counted over.
+    #: Who is running (a sensor, a pass): what a repeat is counted across.
     tag: str = ""
-    out: str = field(
-        default_factory=lambda: os.environ.get(
-            "REDUNDANCY_TRACE", "redundancy-trace.jsonl"
-        )
-    )
     _undo: list = field(default_factory=list)
     _busy: int = 0
 
-    # -- keying -------------------------------------------------------------------------------
-
-    @staticmethod
-    def digest(value) -> str | None:
-        """A content digest of an array argument (dtype, shape and bytes), None for anything
-        else."""
-        if isinstance(value, np.ndarray):
-            held = np.ascontiguousarray(value)
-            head = f"{held.dtype.str}{held.shape}".encode()
-            flat = held.view(np.uint8) if held.size else b""
-            tag = (
-                "C:" if held.size > 1 and bool((held == held.flat[0]).all()) else ""
-            )  # zeros, a DC level
-            return (
-                tag + hashlib.blake2b(flat, key=head[:64], digest_size=12).hexdigest()
-            )
-        return None
-
-    @staticmethod
-    def site() -> str:
-        """The nearest project frames (not this file, not a forwarder), innermost first,
-        `a.py:9<b.py:4`."""
-        frame, path = sys._getframe(2), []
-        while frame is not None and len(path) < 3:
-            name = frame.f_code.co_filename
-            if _project(name) and not name.endswith(FORWARDERS):
-                path.append(f"{os.path.relpath(name)}:{frame.f_lineno}")
-            frame = frame.f_back
-        return "<".join(path) or "?"
-
     def record(self, op: str, args: tuple, kwargs: dict, seconds: float) -> None:
-        arrays = [self.digest(one) for one in args] + [
-            self.digest(v) for _, v in sorted(kwargs.items())
-        ]
-        scalars = [
-            repr(one) for one in args if self.digest(one) is None and _plain(one)
-        ]
-        scalars += [
-            f"{k}={v!r}"
-            for k, v in sorted(kwargs.items())
-            if self.digest(v) is None and _plain(v)
-        ]
-        size = sum(
-            one.nbytes
-            for one in list(args) + list(kwargs.values())
-            if isinstance(one, np.ndarray)
-        )
+        """Append a call: its scalar parameters and the digest of each array argument."""
+        named = sorted(kwargs.items())
+        scalars, inputs, size = [], [], 0
+        for key, value in [(None, one) for one in args] + named:
+            digest = _digest(value)
+            if digest is not None:
+                inputs.append(digest)
+                size += value.nbytes
+            elif _scalar(value):
+                scalars.append(repr(value) if key is None else f"{key}={value!r}")
         self.calls.append(
             Call(
                 op,
                 ",".join(scalars),
-                tuple(a for a in arrays if a),
-                self.site(),
+                tuple(inputs),
+                _site(),
                 os.getpid(),
                 seconds,
                 self.scope,
@@ -191,14 +225,8 @@ class Trace:
             )
         )
 
-    # -- patching -----------------------------------------------------------------------------
-
-    def wrap(self, op: str, function):
-        return _recorded(op, function, lambda: self)
-
     def patch(self, spec: str) -> None:
-        """Replace `module:attribute` in its module and in every loaded module that imported it
-        by name."""
+        """Wrap `module:attribute` where it lives and in every module that imported it."""
         module, attribute = spec.split(":")
         try:
             owner = importlib.import_module(module)
@@ -207,7 +235,7 @@ class Trace:
             return
         if hasattr(original, "__redundancy_wrapped__"):
             return
-        wrapped = self.wrap(spec, original)
+        wrapped = _recorded(spec, original, lambda: self)
         for holder in list(sys.modules.values()):
             if holder is None or not hasattr(holder, "__dict__"):
                 continue
@@ -216,11 +244,15 @@ class Trace:
                     setattr(holder, name, wrapped)
                     self._undo.append((holder, name, original))
 
-    def __enter__(self) -> "Trace":
+    def patch_all(self) -> None:
+        """Wrap every primitive and every function the settings name."""
+        for spec in PRIMITIVES + settings()["pure"]:
+            self.patch(spec)
+
+    def __enter__(self) -> Trace:
         global ACTIVE  # pylint: disable=global-statement
         ACTIVE = self
-        for spec in PRIMITIVES + PURE:
-            self.patch(spec)
+        self.patch_all()
         return self
 
     def __exit__(self, *_) -> None:
@@ -231,34 +263,19 @@ class Trace:
         self._undo.clear()
 
     def dump(self, path: str) -> None:
+        """Append the calls to `path` as JSON lines and forget them."""
         with open(path, "a", encoding="utf-8") as out:
             for one in self.calls:
                 out.write(json.dumps(one.__dict__) + "\n")
         self.calls.clear()
 
 
-def _plain(value) -> bool:
-    return (
-        isinstance(
-            value, (int, float, complex, str, bool, tuple, type(None), np.generic)
-        )
-        and len(repr(value)) < 200
-    )
-
-
-# -- numba ------------------------------------------------------------------------------------
-
-#: The trace a kernel call is recorded on; set while a `Trace` is entered.
-ACTIVE: "Trace | None" = None
-
-
 def _recorded(op: str, function, current):
-    """`function` recording each call as `op` on the trace `current()` names (None: unrecorded).
+    """`function` recording each call as `op` on the trace `current()` names (None: none).
 
-    A recorded call made by a recorded call is the outer call's work, so a kernel's own numpy
-    calls are
-    not ops of their own and one run twice on the same bytes is one duplicate, not a pile of
-    small ones.
+    A recorded call made by a recorded call is the outer call's work, so a kernel's own
+    numpy calls are not ops of their own, and a kernel run twice on the same bytes is one
+    duplicate and not a pile of small ones.
     """
 
     @functools.wraps(function)
@@ -280,21 +297,20 @@ def _recorded(op: str, function, current):
 
 
 def _kernel(function):
-    """`function`, a would-be jitted kernel, as plain Python recorded as one op while a trace is
+    """A would-be jitted kernel as the plain function, recorded as one op while a trace is
     active."""
-    op = f"numba:{function.__module__.rsplit('.', 1)[-1]}.{function.__name__}"
-    return _recorded(op, function, lambda: ACTIVE)
+    module = function.__module__.rsplit(".", 1)[-1]
+    return _recorded(f"numba:{module}.{function.__name__}", function, lambda: ACTIVE)
 
 
 def no_jit() -> None:
-    """Run every numba kernel as Python, each recorded as an op: call before the package is
-       imported.
+    """Run every numba kernel as Python, each recorded as an op. Call before the project is
+    imported.
 
-    `numba.njit` and `numba.jit` are replaced, so a kernel declared after this is the plain
-    function behind a
-    recorder, whether it is written `@njit`, `@njit(cache=True, ...)` or
-    `@numba.njit("f8(f8)")`. Kernels run
-    at interpreter speed, so a trace in this mode is for finding repeats, not for timing the kernel.
+    ``numba.njit`` and ``numba.jit`` are replaced, so a kernel declared after this is the
+    plain function behind a recorder, whether it is written ``@njit``,
+    ``@njit(cache=True, ...)`` or ``@numba.njit("f8(f8)")``. ``vectorize`` and the other
+    decorators are not replaced.
     """
     os.environ["NUMBA_DISABLE_JIT"] = "1"
     try:
@@ -305,7 +321,7 @@ def no_jit() -> None:
     def decorate(*args, **_):
         if len(args) == 1 and callable(args[0]):  # bare `@njit`
             return _kernel(args[0])
-        return _kernel  # `@njit(...)`, signature or keywords first
+        return _kernel  # `@njit(...)`: a signature or keywords first
 
     numba.njit = numba.jit = decorate
 
@@ -314,19 +330,17 @@ if os.environ.get("REDUNDANCY_NO_JIT") == "1":
     no_jit()
 
 
-# -- analysis ---------------------------------------------------------------------------------
-
-
 def analyse(calls: list[dict]) -> tuple[list[dict], list[dict]]:
-    """`(duplicates, siblings)` of a run's calls, each ranked by the time a merge would save."""
+    """`(duplicates, siblings)` of a run's calls, each ranked by the time a merge saves."""
     same: dict = collections.defaultdict(list)
     near: dict = collections.defaultdict(list)
     for one in calls:
-        if one["inputs"] and all(d.startswith("C:") for d in one["inputs"]):
-            continue  # a constant array repeats by coincidence: a test's zeros, not shared work
-        same[(one["scope"], one["op"], one["params"], tuple(one["inputs"]))].append(one)
-        if one["inputs"]:
-            near[(one["scope"], one["op"], tuple(one["inputs"]))].append(one)
+        inputs = tuple(one["inputs"])
+        if inputs and all(digest.startswith("C:") for digest in inputs):
+            continue
+        same[(one["scope"], one["op"], one["params"], inputs)].append(one)
+        if inputs:
+            near[(one["scope"], one["op"], inputs)].append(one)
     duplicates = []
     for (scope, op, params, _), group in same.items():
         if len(group) > 1:
@@ -366,8 +380,8 @@ def analyse(calls: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 def merge_scopes(rows: list[dict]) -> list[dict]:
-    """Fold duplicate rows of different scopes (tests) naming the same sites: how often one
-    recurs."""
+    """Duplicates of different scopes (tests) naming the same sites folded together, so a
+    pattern seen in many runs ranks above a one-off."""
     folded: dict = {}
     for row in rows:
         key = (row["op"], tuple(row["sites"]))
@@ -381,14 +395,15 @@ def merge_scopes(rows: list[dict]) -> list[dict]:
 
 
 def report(path: str, top: int = 25) -> str:
+    """The text report of the trace file at `path`: at most `top` rows to a section."""
     with open(path, encoding="utf-8") as lines:
         calls = [json.loads(line) for line in lines if line.strip()]
     duplicates, siblings = analyse(calls)
-    out = [f"{len(calls)} traced calls, {len({c['scope'] for c in calls})} scopes\n"]
-    total = sum(c["seconds"] for c in calls)
+    scopes = len({c["scope"] for c in calls})
+    out = [f"{len(calls)} traced calls, {scopes} scopes\n"]
     out.append(
-        f"time in traced ops {total:.2f}s; in duplicate repeats "
-        f"{sum(d['saving_s'] for d in duplicates):.2f}s\n"
+        f"time in traced ops {sum(c['seconds'] for c in calls):.2f}s; in duplicate "
+        f"repeats {sum(d['saving_s'] for d in duplicates):.2f}s\n"
     )
     out.append(
         "== duplicates: same op, parameters and input bytes, more than once in a run"
@@ -396,25 +411,19 @@ def report(path: str, top: int = 25) -> str:
     for row in merge_scopes(duplicates)[:top]:
         out.append(
             f"  {row['saving_s'] * 1e3:9.2f} ms  {row['extra']:5d} repeats"
-            f" in {len(row['scopes']):3d} runs"
-            f"  {row['op']}({row['params'][:60]})"
+            f" in {len(row['scopes']):3d} runs  {row['op']}({row['params'][:60]})"
             f"\n      via {' | '.join(row['paths'])}"
         )
     shared = [d for d in duplicates if len(d["tags"]) > 1]
     if shared:
-        out.append(
-            "\n== shared: the same work done under more than one consumer (sensor or pass)"
-        )
+        out.append("\n== shared: the same work done under more than one consumer")
         for row in shared[:top]:
             out.append(
                 f"  {row['saving_s'] * 1e3:9.2f} ms  {row['op']}({row['params'][:50]})"
-                f"  by {', '.join(row['tags'])}"
-                f"\n      via {' | '.join(row['paths'])}"
+                f"  by {', '.join(row['tags'])}\n      via {' | '.join(row['paths'])}"
             )
-    out.append(
-        "\n== siblings: same op on the same input bytes with different parameters"
-    )
-    seen = set()
+    out.append("\n== siblings: same op on the same input bytes, different parameters")
+    seen: set = set()
     for row in siblings:
         key = (row["op"], tuple(row["sites"]))
         if key in seen:
@@ -424,51 +433,51 @@ def report(path: str, top: int = 25) -> str:
             break
         out.append(
             f"  {row['seconds'] * 1e3:9.2f} ms  {row['count']} variants  {row['op']}"
-            f"  e.g. {row['variants'][:3]}"
-            f"\n      at {', '.join(row['sites'][:4])}"
+            f"  e.g. {row['variants'][:3]}\n      at {', '.join(row['sites'][:4])}"
         )
     return "\n".join(out)
 
-
-# -- pytest plugin ---------------------------------------------------------------
 
 _TRACE: Trace | None = None
 
 
 def pytest_configure(config) -> None:
-    global _TRACE
+    """Start tracing before any test module is imported."""
+    global _TRACE  # pylint: disable=global-statement
     if _TRACE is None:
         _TRACE = Trace()
         _TRACE.__enter__()  # pylint: disable=unnecessary-dunder-call
 
 
-def pytest_collection_finish(
-    session,
-) -> None:  # modules are imported now: patch the names they hold
+def pytest_collection_finish(session) -> None:
+    """Wrap the names the collected test modules hold now they are imported."""
     if _TRACE is not None:
-        for spec in PRIMITIVES + PURE:
-            _TRACE.patch(spec)
+        _TRACE.patch_all()
 
 
 def pytest_runtest_setup(item) -> None:
+    """A test is a scope."""
     if _TRACE is not None:
         _TRACE.scope = item.nodeid
 
 
 def pytest_runtest_teardown(item) -> None:
+    """Keep what the test traced."""
     if _TRACE is not None:
-        _TRACE.dump(_TRACE.out)
+        _TRACE.dump(settings()["output"])
 
 
 def pytest_unconfigure(config) -> None:
-    global _TRACE
+    """Stop tracing and restore every name."""
+    global _TRACE  # pylint: disable=global-statement
     if _TRACE is not None:
-        _TRACE.dump(_TRACE.out)
+        _TRACE.dump(settings()["output"])
         _TRACE.__exit__()
         _TRACE = None
 
 
 def main(argv=None) -> int:
+    """``report TRACE [--top N]``."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=["report"])
     parser.add_argument("trace")
