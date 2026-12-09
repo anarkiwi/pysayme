@@ -1441,6 +1441,4 @@ def test_a_stand_in_loader_with_no_inner_yet_does_not_recurse():
     loader = tr._Loader(importlib.machinery.BuiltinImporter)
     assert copy.copy(loader).inner is importlib.machinery.BuiltinImporter
     with pytest.raises(AttributeError):
-        tr._Loader.__new__(
-            tr._Loader
-        ).anything  # pylint: disable=expression-not-assigned
+        getattr(tr._Loader.__new__(tr._Loader), "anything")
