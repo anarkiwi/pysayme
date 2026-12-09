@@ -1,9 +1,13 @@
 """The redundancy tracer: repeats on identical bytes are found; what it cannot key, what it
 should not count and what must not break the traced code are not."""
 
+# One file for one tool, so that its fixtures are shared.
+# pylint: disable=too-many-lines
+
 import dataclasses
 import functools
 import json
+import runpy
 import os
 import subprocess
 import sys
@@ -23,7 +27,7 @@ import trace_redundancy as tr
 
 pytest_plugins = ["pytester"]
 
-SETTINGS = ("PURE", "PRIMITIVES", "FORWARDERS", "TRACE", "CHILDREN", "NO_JIT")
+SETTINGS = ("PURE", "PRIMITIVES", "FORWARDERS", "IGNORE", "TRACE", "CHILDREN", "NO_JIT")
 
 
 @pytest.fixture(name="fresh", autouse=True)
@@ -474,6 +478,7 @@ def test_settings_default_to_nothing_named():
         "pure": (),
         "primitives": (),
         "forwarders": (),
+        "ignore": (),
         "output": tr.OUTPUT,
         "children": True,
     }
@@ -495,6 +500,7 @@ def test_settings_come_from_pyproject_and_the_environment_overrides_them(
         "pure": ("pkg.mod:taps",),
         "primitives": ("pkg.mod:slow",),
         "forwarders": ("backend.py",),
+        "ignore": (),
         "output": "from-file.jsonl",
         "children": False,
     }
@@ -648,9 +654,9 @@ def test_repeats(built):
 """
 
 
-def run_plugin(pytester, monkeypatch, worker=None):
+def run_plugin(pytester, monkeypatch, worker=None, name="trace.jsonl"):
     """The plugin over `TEST_FILE` in this process: its trace file's path and the result."""
-    out = pytester.path / "trace.jsonl"
+    out = pytester.path / name
     monkeypatch.setenv("REDUNDANCY_TRACE", str(out))
     monkeypatch.setenv("REDUNDANCY_CHILDREN", "0")
     if worker:
@@ -746,9 +752,9 @@ def test_a_trace_with_children_hands_the_environment_on_and_takes_it_back(
     assert os.environ["PYTHONPATH"] == "/somewhere"
 
 
-def run_python(tmp_path, code, path):
+def run_python(tmp_path, code, path, **more):
     """`code` in a fresh interpreter in `tmp_path` with `path` as its PYTHONPATH."""
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": path}
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": path, **more}
     return subprocess.run(
         [sys.executable, "-c", code],
         cwd=tmp_path,
@@ -810,3 +816,354 @@ def test_a_sitecustomize_the_tool_shadows_still_runs_and_does_nothing_untraced(
     assert done.returncode == 0, done.stderr
     assert (tmp_path / "other").read_text(encoding="utf-8") == "ran"
     assert not list(tmp_path.glob("*.jsonl*"))
+
+
+# -- the second review ------------------------------------------------------------------------
+
+
+def test_the_files_beside_a_trace_file_that_are_not_the_tools_survive(
+    pytester, monkeypatch
+):
+    for name in ("trace.py", "trace.json", "trace.csv", "trace.gwx", "trace.child-x"):
+        (pytester.path / name).write_text("not a trace\n", encoding="utf-8")
+    (pytester.path / "trace.gw3").write_text("stale\n", encoding="utf-8")
+    out, done = run_plugin(pytester, monkeypatch, name="trace")
+    done.assert_outcomes(passed=1)
+    for name in ("trace.py", "trace.json", "trace.csv", "trace.gwx", "trace.child-x"):
+        assert (pytester.path / name).read_text(encoding="utf-8") == "not a trace\n"
+    assert not (pytester.path / "trace.gw3").exists()  # the tool's own, cleared
+    assert tr.read(str(out))  # and the report parses none of the others
+    assert {one["scope"] for one in tr.read(str(out))}
+
+
+def test_a_primitive_whose_module_is_not_imported_is_left_alone(monkeypatch, tmp_path):
+    (tmp_path / "lazy_prim.py").write_text(
+        "import numpy as np\nnp.argsort(np.arange(5.0)[::-1].copy())\n"
+        "def fn(x):\n    return x\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "lazy_prim", raising=False)
+    monkeypatch.setattr(tr, "PRIMITIVES", ("lazy_prim:fn", *tr.PRIMITIVES))
+    with tr.Trace() as trace:
+        assert "lazy_prim" not in sys.modules  # entering did not import it
+    assert not trace.calls
+
+
+def test_importing_what_a_setting_names_is_not_a_traced_call(monkeypatch, tmp_path):
+    (tmp_path / "lazy_pure.py").write_text(
+        "import numpy as np\nnp.argsort(np.arange(5.0)[::-1].copy())\n"
+        "def fn(x):\n    return x\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "lazy_pure", raising=False)
+    monkeypatch.setenv("REDUNDANCY_PURE", "lazy_pure:fn")
+    tr.settings.cache_clear()
+    with tr.Trace() as trace:
+        assert "lazy_pure" in sys.modules
+        assert not trace.calls  # its import-time work was not recorded
+        sys.modules["lazy_pure"].fn(signal(1))
+    assert [one.op for one in trace.calls] == ["lazy_pure:fn"]
+    assert trace.depth() == 0
+
+
+def test_pytest_is_not_imported_by_the_tool_itself(tmp_path):
+    done = run_python(
+        tmp_path,
+        "import sys, trace_redundancy as tr\n"
+        "with tr.Trace(): pass\nassert 'pytest' not in sys.modules\nprint('ok')",
+        str(TOOLS),
+    )
+    assert done.stdout.strip() == "ok", done.stderr
+
+
+def test_a_child_with_a_foreign_pyproject_runs_quietly_on_the_parents_settings(
+    tmp_path,
+):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "pyproject.toml").write_text(
+        "[tool.trace_redundancy]\nfuture_key = 1\n", encoding="utf-8"
+    )
+    done = run_python(
+        other,
+        "import numpy as np; x = np.arange(8.0); np.convolve(x, x); print('ok')",
+        str(TOOLS),
+        REDUNDANCY_CHILD_OUTPUT=str(tmp_path / "t.jsonl"),
+        REDUNDANCY_PURE="",
+    )
+    assert (done.stdout.strip(), done.stderr) == ("ok", "")
+    assert tr.read(str(tmp_path / "t.jsonl"))[0]["op"] == "numpy:convolve"
+
+
+def test_a_child_that_cannot_trace_runs_untraced_and_quietly(tmp_path):
+    (tmp_path / "numpy.py").write_text(
+        "raise ImportError('no numpy')\n", encoding="utf-8"
+    )
+    env = {"REDUNDANCY_CHILD_OUTPUT": str(tmp_path / "t.jsonl")}
+    quiet = run_python(tmp_path, "print('ok')", f"{tmp_path}{os.pathsep}{TOOLS}", **env)
+    assert (quiet.returncode, quiet.stdout.strip(), quiet.stderr) == (0, "ok", "")
+    loud = run_python(
+        tmp_path,
+        "print('ok')",
+        f"{tmp_path}{os.pathsep}{TOOLS}",
+        REDUNDANCY_DEBUG="1",
+        **env,
+    )
+    assert loud.stdout.strip() == "ok"
+    assert "not tracing this interpreter" in loud.stderr
+
+
+def test_a_child_in_another_directory_writes_where_the_report_reads(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    other = tmp_path / "sub"
+    other.mkdir()
+    with tr.Trace(output="t.jsonl", children=True):
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import numpy as np; x = np.arange(8.0); np.convolve(x, x)",
+            ],
+            cwd=other,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert done.returncode == 0, done.stderr
+    assert list(tmp_path.glob("t.jsonl.child-*"))
+    assert not list(other.glob("*"))
+    assert tr.read("t.jsonl")
+
+
+def test_the_parents_settings_go_to_its_children_and_come_back(monkeypatch, tmp_path):
+    monkeypatch.setenv("REDUNDANCY_PURE", "a:b")
+    monkeypatch.setenv("REDUNDANCY_IGNORE", "verbose")
+    tr.settings.cache_clear()
+    with tr.Trace(output=str(tmp_path / "t.jsonl"), children=True):
+        assert os.environ["REDUNDANCY_PURE"] == "a:b"
+        assert os.environ["REDUNDANCY_IGNORE"] == "verbose"
+        assert os.environ["REDUNDANCY_FORWARDERS"] == ""
+    assert os.environ["REDUNDANCY_PURE"] == "a:b"  # the parent's own, as it was
+
+
+def test_a_child_writes_as_it_goes_so_a_killed_worker_loses_little(
+    tmp_path, monkeypatch
+):
+    out = tmp_path / "t.jsonl"
+    x = signal(21)
+    with tr.Trace(output=str(out), flush=3) as trace:
+        np.convolve(x, x[:4])
+        np.convolve(x, x[:5])
+        assert not out.exists()
+        np.convolve(x, x[:6])
+        assert len(tr.read(str(out))) == 3 and not trace.calls
+        monkeypatch.setattr(tr, "FLUSH_S", -1.0)  # the time is up: each call is written
+        np.convolve(x, x[:7])
+        assert len(tr.read(str(out))) == 4 and not trace.calls
+
+
+def test_the_tools_directory_is_not_a_call_site():
+    # pylint: disable=protected-access
+    assert not tr._project(str(TOOLS / "sitecustomize.py"))
+    assert not tr._project(str(TOOLS / "trace_redundancy.py"))
+    assert tr._project(str(Path(__file__).resolve()))
+
+
+def run_sitecustomize():
+    """Run the tool's ``sitecustomize.py`` in this process, as an interpreter's start does."""
+    runpy.run_path(str(TOOLS / "sitecustomize.py"))
+
+
+def test_sitecustomize_starts_a_child_only_where_asked(monkeypatch):
+    started = []
+    monkeypatch.setattr(tr, "start_child", lambda: started.append(1))
+    run_sitecustomize()
+    assert not started
+    monkeypatch.setenv("REDUNDANCY_CHILD_OUTPUT", "t.jsonl")
+    run_sitecustomize()
+    assert started == [1]
+
+
+def test_sitecustomize_keeps_quiet_about_a_fault_unless_debugging(monkeypatch, capsys):
+    def broken():
+        raise RuntimeError("nope")
+
+    monkeypatch.setattr(tr, "start_child", broken)
+    monkeypatch.setenv("REDUNDANCY_CHILD_OUTPUT", "t.jsonl")
+    run_sitecustomize()
+    assert capsys.readouterr().err == ""
+    monkeypatch.setenv("REDUNDANCY_DEBUG", "1")
+    run_sitecustomize()
+    assert "nope" in capsys.readouterr().err
+
+
+def test_sitecustomize_runs_the_one_it_shadows(monkeypatch, tmp_path):
+    (tmp_path / "sitecustomize.py").write_text(
+        "import builtins\nbuiltins.shadowed_ran = True\n", encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delattr("builtins.shadowed_ran", raising=False)
+    run_sitecustomize()
+    assert getattr(__import__("builtins"), "shadowed_ran", False)
+    monkeypatch.delattr("builtins.shadowed_ran")
+
+
+# -- what is the same call -------------------------------------------------------------------
+
+
+def test_closures_that_capture_different_values_are_different_calls(project):
+    def apply(fn, values):
+        return fn(values)
+
+    def make(factor):
+        return lambda v: v * factor
+
+    project.apply = apply
+    project.named("apply")
+    x = signal(30)
+    with tr.Trace() as trace:
+        project.apply(make(2), x)
+        project.apply(make(3), x)
+        assert not duplicates_of(trace)
+        project.apply(make(2), x)  # the same capture: the same work
+    assert duplicates_of(trace) == {("proj:apply", 2)}
+
+
+def test_lambdas_on_one_line_and_other_defaults_are_different_calls(project):
+    def apply(fn, values):
+        return fn(values)
+
+    project.apply = apply
+    project.named("apply")
+    x = signal(31)
+
+    def twice(v):
+        return v * 2
+
+    def thrice(v):
+        return v * 3
+
+    with tr.Trace() as trace:
+        project.apply(twice, x)
+        project.apply(thrice, x)
+        project.apply(lambda v, k=2: v * k, x)
+        project.apply(lambda v, k=3: v * k, x)
+    assert not duplicates_of(trace)
+    assert not any(one.unkeyable for one in trace.calls)
+
+
+def test_a_closure_over_an_opaque_object_or_an_empty_cell_is_unkeyable(project):
+    def apply(fn, values):
+        return fn(values)
+
+    project.apply = apply
+    project.named("apply")
+    handle = object()
+
+    def holds():
+        return handle
+
+    def later():
+        def inner():
+            return missing  # pylint: disable=undefined-variable,used-before-assignment
+
+        project.apply(lambda v: inner, 0)  # `missing` is bound below
+        missing = 1
+        return missing
+
+    with tr.Trace() as trace:
+        project.apply(lambda v: v, holds)
+        project.apply(lambda v: v, holds)
+        later()
+    assert all(one.unkeyable for one in trace.calls[:2])
+
+
+def test_arguments_that_change_how_not_what_do_not_split_identical_work():
+    import scipy.fft as sfft  # pylint: disable=import-outside-toplevel
+
+    x = signal(40)
+    with tr.Trace() as trace:
+        sfft.fft(x, overwrite_x=False)
+        sfft.fft(x.copy(), overwrite_x=True)
+        sfft.fft(x, workers=4)
+    assert duplicates_of(trace) == {("scipy.fft:fft", 3)}
+
+
+def test_more_ignored_arguments_come_from_the_settings(project, monkeypatch):
+    project.render = lambda values, verbose=False: values
+    monkeypatch.setenv("REDUNDANCY_PRIMITIVES", "proj:render")
+    tr.settings.cache_clear()
+    x = signal(41)
+    with tr.Trace() as trace:
+        project.render(x, verbose=True)
+        project.render(x, verbose=False)
+        assert not duplicates_of(trace)
+    monkeypatch.setenv("REDUNDANCY_IGNORE", "verbose")
+    tr.settings.cache_clear()
+    with tr.Trace() as trace:
+        project.render(x, verbose=True)
+        project.render(x, verbose=False)
+    assert duplicates_of(trace) == {("proj:render", 2)}
+
+
+@dataclasses.dataclass
+class Gain:
+    """A method's `self` is keyed by what it holds."""
+
+    factor: float
+
+    def scale(self, values):
+        return values * self.factor
+
+    @staticmethod
+    def square(values):
+        return values * values
+
+    @classmethod
+    def unit(cls, values):
+        return cls(1.0).scale(values)
+
+
+class Wide(Gain):
+    """Inherits `scale` without defining it."""
+
+
+def test_a_method_can_be_named_and_is_put_back(project):
+    project.Gain, project.Wide = Gain, Wide
+    project.named("Gain.scale", "Gain.square", "Gain.unit", "Wide.scale")
+    scale, square, unit = (
+        Gain.__dict__["scale"],
+        Gain.__dict__["square"],
+        Gain.__dict__["unit"],
+    )
+    x = signal(50)
+    with tr.Trace() as trace:
+        assert trace.patch_all() == []
+        Gain(2.0).scale(x)
+        Gain(2.0).scale(x)  # the same object by value: a repeat
+        Gain(3.0).scale(x)  # another `self`: not
+        Gain.square(x)
+        Gain(1.0).square(x)  # through an instance: the same function
+        Gain.unit(x)
+        Wide(2.0).scale(x)  # inherited, wrapped on `Wide`
+    assert duplicates_of(trace) >= {("proj:Gain.scale", 2), ("proj:Gain.square", 2)}
+    assert "proj:Wide.scale" in {one.op for one in trace.calls}
+    assert (Gain.__dict__["scale"], Gain.__dict__["square"], Gain.__dict__["unit"]) == (
+        scale,
+        square,
+        unit,
+    )
+    assert "scale" not in vars(
+        Wide
+    )  # an inherited method is not left behind as an override
+
+
+def test_a_method_that_does_not_exist_is_reported(project):
+    project.Gain = Gain
+    project.named("Gain.nowhere")
+    with tr.Trace() as trace:
+        assert trace.patch_all() == ["proj:Gain.nowhere"]

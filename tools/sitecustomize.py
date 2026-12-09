@@ -13,9 +13,18 @@ import os
 import sys
 
 if os.environ.get("REDUNDANCY_CHILD_OUTPUT"):
-    import trace_redundancy
+    # Tracing is the parent's wish and never the reason another program fails or prints
+    # to stderr: an interpreter without numpy, or any other fault, runs untraced.
+    try:
+        import trace_redundancy
 
-    trace_redundancy.start_child()
+        trace_redundancy.start_child()
+    except Exception as bad:  # pylint: disable=broad-exception-caught
+        if os.environ.get("REDUNDANCY_DEBUG"):
+            print(
+                f"trace_redundancy: not tracing this interpreter: {bad!r}",
+                file=sys.stderr,
+            )
 
 # Another `sitecustomize` on the path, one this file shadows, still runs.
 _HERE = os.path.dirname(os.path.abspath(__file__))

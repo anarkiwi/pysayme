@@ -17,8 +17,9 @@ PYTHONPATH=tools python -m pytest -p trace_redundancy --no-cov
 python tools/trace_redundancy.py report redundancy-trace.jsonl --top 25
 ```
 
-The plugin clears the trace file when it starts, so a second run does not double the first.
-Under xdist each worker writes `redundancy-trace.jsonl.<worker>`, and `report` reads the
+The plugin clears the trace files it wrote (`file`, `file.gw<N>`, `file.child-<pid>`, and
+nothing else that shares the name) when it starts, so a second run does not double the
+first. Under xdist each worker writes `redundancy-trace.jsonl.<worker>`, and `report` reads the
 file and every `file.*` beside it, so `-n auto` works. Around any code:
 
 ```python
@@ -52,7 +53,9 @@ A call is keyed by its signature, with defaults applied, so `fft(x, 8)`, `fft(x,
 `fft(a=x, n=8)` are one op. (`fft(x)` on an array of length 8 is not unified with them:
 `n=None` and `n=8` differ as written.) Each argument is keyed by its name and value:
 
-- a scalar, string or function by value or name (a long one by a digest);
+- a scalar or string by value (a long one by a digest);
+- a function by module, qualified name and what it does, with the values its closure and
+  defaults hold, so `lambda v: v * k` made with two values of `k` is two calls;
 - an array by a blake2b digest of its dtype, shape and bytes;
 - a list, tuple, dict or dataclass by what it holds, to any depth.
 
@@ -62,8 +65,10 @@ array, a device tensor whose `__array__` cannot copy to the host) makes the whol
 hide a repeat nor invent one. The report states how many calls were unkeyable.
 
 Arguments are keyed *before* the call, so a function that overwrites its input is keyed by
-what it was given, and the hashing is not part of the call's time. An `out=` argument is
-where the result goes and not part of the key. A constant array (zeros, a DC level) repeats
+what it was given, and the hashing is not part of the call's time. `out`,
+`overwrite_*`, `workers` and `check_finite` change where a result goes or how it is
+computed, not what it is, so they are not part of the key (the `ignore` setting adds more)
+and `fft(x, overwrite_x=True)` and `fft(x)` are one repeated call. A constant array (zeros, a DC level) repeats
 by coincidence and is left out. Nothing the key does can raise into the traced code: a
 failure to key makes the call unkeyable, and a failure to record is counted in
 `Trace.errors`.
@@ -90,6 +95,7 @@ An unknown key is an error.
 | `pure` | `REDUNDANCY_PURE` | `module:function` to record: functions that are pure in their arguments (comma separated in the variable) |
 | `primitives` | `REDUNDANCY_PRIMITIVES` | more `module:function` to record, beside the built-in list; any function works, not only project code |
 | `forwarders` | `REDUNDANCY_FORWARDERS` | file names of project modules that only forward to a primitive; a call site skips them and names their caller |
+| `ignore` | `REDUNDANCY_IGNORE` | more argument names to leave out of every key, beside `out`, `workers`, `check_finite` and `overwrite_*` |
 | `output` | `REDUNDANCY_TRACE` | the file the plugin writes; `redundancy-trace.jsonl` |
 | `children` | `REDUNDANCY_CHILDREN` | trace the interpreters a traced process spawns; `true` (`0` turns it off) |
 
@@ -102,8 +108,16 @@ forwarders = ["transforms.py"]
 
 Under the plugin, a `pure` or `primitives` name that does not resolve stops the run with an
 error, so a mistyped entry cannot silently trace nothing. A built-in primitive that is not
-installed is skipped. A function memoised with `functools.lru_cache` is recorded beneath
-its cache: a hit does no work and is not a call, and only a miss is, so a repeat that shows
+installed is skipped, and one whose module the run has not imported yet is wrapped once it
+has (the plugin looks again after collection), because importing a module would record its
+import-time work. A name that is configured is imported.
+
+A name may be a method: `pkg.mod:Class.method` replaces it on its class (a static or class
+method stays one; an inherited method is put on the subclass named and removed again). Its
+`self` is keyed by what it holds, if it is a dataclass or a container, so a method of an
+object the key cannot state is counted as unkeyable.
+
+A function memoised with `functools.lru_cache` is recorded beneath its cache: a hit does no work and is not a call, and only a miss is, so a repeat that shows
 up is a miss that did the same work again (a cache that was cleared or is too small).
 
 ## Spawned interpreters and threads
@@ -112,7 +126,15 @@ Threads are traced independently. A worker process is a fresh interpreter, so a 
 entered with `children=True` (the plugin's default) puts `tools/` on `PYTHONPATH` and sets
 `REDUNDANCY_CHILD_OUTPUT`, and `tools/sitecustomize.py` starts a trace in any Python the
 process then starts, including a `ProcessPoolExecutor` under the `spawn` start method. Each
-child writes `output.child-<pid>` when it exits, which `report` reads with the rest. A child
+child writes `output.child-<pid>` (as an absolute path, whatever its working directory)
+every 1000 calls or 5 seconds and when it exits, so a worker that is killed loses little.
+The parent's settings go to the child as `REDUNDANCY_*` variables; a child does not read the
+`pyproject.toml` of its own working directory.
+
+Tracing never makes another program fail. A child that cannot trace (no numpy, a fault)
+runs untraced and prints nothing, unless `REDUNDANCY_DEBUG` is set. It does import numpy and
+this module at start-up, and not pytest. Set `children = false` to leave every subprocess
+alone. A child
 takes the scope and tag the parent had when it was started, so a pool created once keeps
 them for its life. A `sitecustomize` the tool shadows still runs.
 
