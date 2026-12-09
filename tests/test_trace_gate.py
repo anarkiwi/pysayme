@@ -11,7 +11,7 @@ from pysayme.cli import main
 
 pytestmark = pytest.mark.usefixtures("site")
 
-KEY = "repeat:test_work.py:smooth -> numpy:convolve"
+KEY = "repeat:pkg/dsp.py:pipeline -> numpy:convolve"
 SMALL = "repeat:test_work.py:test_small -> numpy.fft:fft"
 
 PROJECT = {
@@ -24,20 +24,40 @@ PROJECT = {
         roots = ["."]
         trace = true
     """,
-    "test_work.py": """
+    "pkg/__init__.py": "",
+    "pkg/dsp.py": """
         import numpy as np
-
-        X = np.random.default_rng(0).standard_normal(1024)
-        SMALL = np.random.default_rng(1).standard_normal(8)
 
 
         def smooth(values):
             return np.convolve(values, values[:8])
 
 
+        def pipeline(values):
+            first = smooth(values)
+            return first, smooth(values)
+
+
+        def settle(values):
+            for _ in range(2):
+                smooth(values)
+
+
+        def tiny(values):
+            for _ in range(150):
+                np.convolve(values, values[:2])
+    """,
+    "test_work.py": """
+        import numpy as np
+
+        from pkg import dsp
+
+        X = np.random.default_rng(0).standard_normal(1024)
+        SMALL = np.random.default_rng(1).standard_normal(8)
+
+
         def test_twice():
-            smooth(X)
-            smooth(X)
+            dsp.pipeline(X)
 
 
         def test_small():
@@ -90,9 +110,10 @@ def test_a_repeat_fails_the_run_naming_its_key(proj):
     res.stdout.fnmatch_lines(
         [
             "*= pysayme trace =*",
-            "test_work.py:smooth repeats numpy:convolve on identical input: 1 repeated "
-            "call in 1 test (* ms, *% of traced time; information only) via *",
-            "*Call it once and reuse the*",
+            "pkg/dsp.py:pipeline repeats numpy:convolve on identical input (made in "
+            "pkg/dsp.py:smooth): 1 repeated call in 1 test (* ms, *% of traced time; "
+            "information only) via *",
+            "*the shared function is where to*",
         ]
     )
     assert sum(line.endswith(f"[{KEY}]") for line in res.outlines) == 1
@@ -158,14 +179,15 @@ LATE = """
 import numpy as np
 import pytest
 
+from pkg import dsp
+
 Y = np.random.default_rng(2).standard_normal(1024)
 
 
 @pytest.fixture(scope="session")
 def late():
     yield
-    np.convolve(Y, Y[:8])
-    np.convolve(Y, Y[:8])
+    dsp.settle(Y)
 
 
 def test_late(late):
@@ -192,7 +214,7 @@ def test_an_xdist_run_is_judged_once_on_every_workers_calls(proj):
     (when xdist calls pytest_testnodedown on the controller)."""
     proj.makepyfile(test_late=LATE)
     proj.makeconftest(NODEDOWN)
-    late = "repeat:test_late.py:late -> numpy:convolve"
+    late = "repeat:pkg/dsp.py:settle -> numpy:convolve"
     res = proj.runpytest_subprocess("-n", "2", "-p", "no:cacheprovider")
     res.assert_outcomes(passed=4)
     assert res.ret == pytest.ExitCode.TESTS_FAILED
@@ -245,7 +267,7 @@ def test_check_trace_judges_the_traced_run(proj, capsys):
     path = str(proj.path / "pyproject.toml")
     assert main(["check", "--config", path, "--trace"]) == 1
     captured = capsys.readouterr()
-    assert f"[{KEY}]" in captured.out and "Call it once" in captured.out
+    assert f"[{KEY}]" in captured.out and "compute once" in captured.out
     assert "pysayme: tracing tests in" in captured.err
     assert "pysayme: traced run exited 0 in" in captured.err
     edit(proj, allow={KEY: "deliberate", SMALL: "tiny"})
@@ -274,3 +296,65 @@ def test_check_trace_cannot_judge_a_run_that_does_not_start(proj, capsys):
     assert main(["check", "--config", str(proj.path / "pyproject.toml")]) == 2
     err = capsys.readouterr().err
     assert "wrote no judgement" in err and "--no-such-flag" in err
+
+
+TINY = """
+import numpy as np
+
+from pkg import dsp
+
+
+def test_tiny():
+    dsp.tiny(np.arange(8.0))
+"""
+
+
+def test_many_small_repeats_are_a_notice_and_never_fail(proj):
+    proj.makepyfile(test_tiny=TINY)
+    edit(proj, allow={KEY: "deliberate", SMALL: {"reason": "tiny"}, TINY_KEY: "loop"})
+    res = proj.runpytest()
+    assert res.ret == pytest.ExitCode.OK
+    res.stdout.fnmatch_lines(
+        [
+            "== many repeats: at least 100 repeated calls on input under "
+            "trace-min-bytes (information only)",
+            f"     149  {TINY_KEY}  (* ms, *% of traced time)",
+        ]
+    )
+
+
+TINY_KEY = "repeat:pkg/dsp.py:tiny -> numpy:convolve"
+
+
+def test_test_driven_repeats_are_gated_with_trace_tests(proj):
+    direct = "repeat:test_more.py:test_direct -> numpy:convolve"
+    proj.makepyfile(test_more=TWICE_IN_TEST)
+    edit(proj, allow={KEY: "deliberate", SMALL: "tiny"})
+    res = proj.runpytest()
+    assert res.ret == pytest.ExitCode.OK
+    res.stdout.fnmatch_lines(
+        [
+            "1 test-driven repeat left out of the gate (the shared function is test "
+            "code; trace-tests = true gates them), most first:",
+            f"       1  {direct}",
+        ]
+    )
+    edit(proj, "trace = true", "trace = true\ntrace-tests = true")
+    res = proj.runpytest()
+    assert res.ret == pytest.ExitCode.TESTS_FAILED
+    assert any(line.endswith(f"[{direct}]") for line in res.outlines)
+    res.stdout.no_fnmatch_line("*test-driven*")
+
+
+TWICE_IN_TEST = """
+import numpy as np
+
+from pkg import dsp
+
+Z = np.random.default_rng(3).standard_normal(1024)
+
+
+def test_direct():
+    dsp.smooth(Z)
+    dsp.smooth(Z)
+"""

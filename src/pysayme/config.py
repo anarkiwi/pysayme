@@ -95,6 +95,7 @@ class Config:
     trace_children: bool = True
     trace_output: str = OUTPUT
     trace_min_bytes: int = MIN_BYTES
+    trace_tests: bool = False
     trace_pytest_args: list = field(default_factory=list)
 
     def test_thresholds(self):
