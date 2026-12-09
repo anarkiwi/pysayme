@@ -32,10 +32,12 @@ pyproject.toml with the reason as the value."""
 
 
 TRACE_HOW = """\
-Each line above is computation a test did again on input bytes identical to an earlier
-call's in the same test (the time shown is information only). Call it once and reuse the
-result, or cache it. Only if the repeat is deliberate, add its key (in brackets) to
-[tool.pysayme.allow] in pyproject.toml with the reason as the value."""
+Each line above is computation done again on input bytes identical to an earlier call's
+in the same test (the time shown is information only). Its key names the shared function,
+the deepest invocation both calls were made under: the shared function is where to
+compute once and reuse the result, or cache it. Only if the repeat is deliberate, add its
+key (in brackets) to [tool.pysayme.allow] in pyproject.toml with the reason as the
+value."""
 
 
 def _facts(cfg, files):
@@ -324,10 +326,12 @@ def check(cfg, found=None, owners=None):
 
 def check_trace(cfg, calls):
     """Result of a traced run's `calls`: repeats on at least ``trace-min-bytes`` of
-    input (`trace.findings`) against the ``repeat:`` allowlist entries. An entry is
-    stale when its key repeated nowhere in the run, at any size. The shared and
-    siblings sections are notices."""
-    found, occurred = trace.findings(calls, cfg.trace_min_bytes)
+    input (`trace.judge`), test-driven ones only with ``trace-tests``, against the
+    ``repeat:`` allowlist entries. An entry is stale when its key repeated nowhere in
+    the run, at any size. The rest of the judgement is notices."""
+    found, occurred, info = trace.judge(
+        calls, cfg.trace_min_bytes, cfg.wide, cfg.trace_tests
+    )
     allow = {k: v for k, v in cfg.allow.items() if claims.repeat(k)}
     return _verdict(
         cfg,
@@ -336,5 +340,5 @@ def check_trace(cfg, calls):
         occurred,
         claims.Verifier(cfg),
         how=TRACE_HOW,
-        info=trace.notices(calls),
+        info=info,
     )

@@ -306,6 +306,7 @@ def test_trace_keys(tmp_path):
         trace-output = "out/t.jsonl"
         trace-min-bytes = 64
         trace-pytest-args = ["-x", "tests"]
+        trace-tests = true
         """,
     )
     cfg = load_config(path, discover=False)
@@ -316,9 +317,9 @@ def test_trace_keys(tmp_path):
     )
     assert (cfg.trace_forwarders, cfg.trace_ignore) == (["backend.py"], ["verbose"])
     assert (cfg.trace_output, cfg.trace_min_bytes) == ("out/t.jsonl", 64)
-    assert cfg.trace_pytest_args == ["-x", "tests"]
+    assert cfg.trace_pytest_args == ["-x", "tests"] and cfg.trace_tests
     default = load_config(pyproject(tmp_path, "[tool.pysayme]\n"), discover=False)
-    assert not default.trace and default.trace_children
+    assert not default.trace and default.trace_children and not default.trace_tests
     assert (default.trace_output, default.trace_min_bytes) == (
         ".pysayme/trace.jsonl",
         4096,

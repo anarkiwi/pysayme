@@ -70,6 +70,9 @@ parallel = true
 [tool.pylint.main]
 source-roots = ["src"]
 
+[tool.pylint.typecheck]
+generated-members = ["(sys\\.)?monitoring\\..*"]
+
 [tool.pylint.design]
 max-attributes = 50
 

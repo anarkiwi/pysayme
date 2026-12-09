@@ -41,8 +41,8 @@ item. The item fails if any of these hold:
 - with `strict-reasons`, an `exclude` or `ignore-dists` entry has no reason;
 - with `strict-roots`, a tracked `.py` file is in no root and no `exclude`;
 - with `trace = true` or `--pysayme-trace`, a test repeats a costly numpy or scipy call
-  on identical input bytes (`repeat:path:qualname -> op` keys; see
-  [docs/trace.md](docs/trace.md)).
+  on identical input bytes, keyed at the function both calls share
+  (`repeat:path:qualname -> op`; see [docs/trace.md](docs/trace.md)).
 
 Without the strict keys, those two are printed as notices (and a pytest warning).
 Under pytest-xdist the item runs once, sized to one worker's share of CPUs and
@@ -114,6 +114,7 @@ iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 | `introspect` | `true` | import dependencies' public modules in a child process to find their public names (`--no-introspect`) |
 | `trace` | `false` | trace the test run and fail on a call repeated on identical input bytes (`--pysayme-trace`, `check --trace`) |
 | `trace-min-bytes` | `4096` | smallest input a repeat must have to fail |
+| `trace-tests` | `false` | also fail on test-driven repeats: those whose shared function is under `test-paths` |
 | `trace-pure`, `trace-primitives` | `[]` | more `module:function` to record, beside the built-in numpy and scipy primitives |
 | `trace-forwarders` | `[]` | file names of modules that only forward to a primitive; keys name their caller |
 | `trace-ignore` | `[]` | more argument names left out of a call's key |

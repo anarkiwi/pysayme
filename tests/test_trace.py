@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import types
 import warnings
 from pathlib import Path
@@ -22,6 +23,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from pysayme import Config
 from pysayme import trace as tr
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
@@ -284,7 +286,9 @@ def test_the_time_to_key_a_call_is_not_the_calls_time(project):
     big = np.arange(1 << 22, dtype=float)
     with tr.Trace() as trace:
         project.work(big)
-    assert trace.calls[0].seconds < 0.005  # hashing 32 MB takes far longer than this
+    start = time.perf_counter()
+    tr._digest(big)  # pylint: disable=protected-access
+    assert trace.calls[0].seconds < time.perf_counter() - start
 
 
 # -- the trace itself -----------------------------------------------------------------------
@@ -584,6 +588,7 @@ def rows(*calls):
             "nbytes": 8,
             "tag": tag,
             "unkeyable": False,
+            "exact": True,
         }
         for op, params, inputs, scope, tag, seconds in calls
     ]
@@ -1488,6 +1493,7 @@ def gate_rows(*calls):
             "nbytes": nbytes,
             "tag": "",
             "unkeyable": False,
+            "exact": True,
         }
         for func, site, inputs, scope, nbytes, seconds in calls
     ]
@@ -1646,3 +1652,279 @@ def test_the_old_plugin_name_traces_a_run(pytester, monkeypatch):
     assert ("numpy:convolve", 2) in {
         (one["op"], one["calls"]) for one in tr.analyse(calls)[0]
     }
+
+
+# -- attribution at the shared frame ----------------------------------------------------------
+
+DSP = """
+import numpy as np
+
+
+def f(x):
+    return np.convolve(x, x[:8])
+
+
+def h(x):
+    return np.fft.rfft(x)
+
+
+def g_twice(x):
+    first = h(x)
+    return first, h(x)
+
+
+def g_loop(x):
+    return [h(x) for _ in range(2)]
+"""
+
+TESTS = """
+import numpy as np
+
+import attr_dsp
+
+X = np.random.default_rng(0).standard_normal(1024)
+
+
+def test_two_lines():
+    attr_dsp.f(X)
+    attr_dsp.f(X)
+
+
+def test_one_line():
+    for _ in range(2):
+        attr_dsp.f(X)
+
+
+def test_g_twice():
+    attr_dsp.g_twice(X)
+
+
+def test_g_loop():
+    attr_dsp.g_loop(X)
+
+
+def test_determinism():
+    assert np.array_equal(attr_dsp.f(X), attr_dsp.f(X))
+"""
+
+TWO = "repeat:tests/test_attr.py:test_two_lines -> numpy:convolve"
+ONE = "repeat:tests/test_attr.py:test_one_line -> numpy:convolve"
+SAME = "repeat:tests/test_attr.py:test_determinism -> numpy:convolve"
+G_TWICE = "repeat:attr_dsp.py:g_twice -> numpy.fft:rfft"
+G_LOOP = "repeat:attr_dsp.py:g_loop -> numpy.fft:rfft"
+
+
+def wide(path):
+    return Config().wide(path)
+
+
+@pytest.fixture(name="attributed")
+def fixture_attributed(fresh, monkeypatch):
+    """The calls of each test in `TESTS`, run under one trace, each test its own scope."""
+    (fresh / "pyproject.toml").write_text("[tool.pysayme]\n", encoding="utf-8")
+    (fresh / "attr_dsp.py").write_text(DSP, encoding="utf-8")
+    (fresh / "tests").mkdir()
+    (fresh / "tests" / "test_attr.py").write_text(TESTS, encoding="utf-8")
+    for where in (fresh, fresh / "tests"):
+        monkeypatch.syspath_prepend(str(where))
+    for name in ("attr_dsp", "test_attr"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    importlib.invalidate_caches()
+    tests = importlib.import_module("test_attr")
+    tr.use(fresh / "pyproject.toml")
+    with tr.Trace() as trace:
+        for name in sorted(vars(tests)):
+            if name.startswith("test_"):
+                trace.scope = name
+                getattr(tests, name)()
+    assert all(one.exact for one in trace.calls)
+    return calls_of(trace)
+
+
+def test_repeats_are_keyed_at_the_shared_frame(attributed):
+    found, occurred = tr.findings(attributed, wide=wide)
+    assert set(found) == {G_TWICE, G_LOOP}
+    assert occurred == {TWO, ONE, SAME, G_TWICE, G_LOOP}
+    assert found[G_TWICE].startswith(
+        "attr_dsp.py:g_twice repeats numpy.fft:rfft on identical input (made in "
+        "attr_dsp.py:h): 1 repeated call in 1 test ("
+    )
+
+
+def test_test_driven_repeats_are_notices_unless_trace_tests(attributed):
+    _, _, text = tr.judge(attributed, wide=wide)
+    assert text.startswith(
+        "3 test-driven repeats left out of the gate (the shared function is test "
+        "code; trace-tests = true gates them), most first:\n"
+    )
+    for key in (TWO, ONE, SAME):
+        assert f"       1  {key}" in text
+    found = tr.findings(attributed, wide=wide, tests=True)[0]
+    assert set(found) == {TWO, ONE, SAME, G_TWICE, G_LOOP}
+    assert "(made in attr_dsp.py:f)" in found[ONE]
+    assert "test-driven" not in tr.judge(attributed, wide=wide, tests=True)[2]
+
+
+def test_without_test_paths_every_repeat_is_gated(attributed):
+    assert len(tr.findings(attributed)[0]) == 5
+
+
+def test_each_invocation_of_a_function_has_its_own_serial(fresh):
+    """Calls of one function from one line, one after the other, are as many
+    invocations, and a frame keeps its serial while it runs."""
+    (fresh / "pyproject.toml").write_text("", encoding="utf-8")
+    tr.use(fresh / "pyproject.toml")
+    seen = []
+
+    def inner():
+        frame = sys._getframe()  # pylint: disable=protected-access
+        seen.append(tr._serial(frame))  # pylint: disable=protected-access
+        seen.append(tr._serial(frame))  # pylint: disable=protected-access
+
+    with tr.Trace():
+        for _ in range(4):
+            inner()
+    assert all(seen) and seen[::2] == seen[1::2] and len(set(seen)) == 4
+    assert tr._serial(sys._getframe()) == 0  # pylint: disable=protected-access
+
+
+POOL_JOBS = """
+import numpy as np
+
+
+def run(x):
+    return np.convolve(x, x[:8])
+
+
+def job(seed):
+    x = np.random.default_rng(seed).standard_normal(1024)
+    run(x)
+    run(x)
+    return seed
+
+
+def job_once(seed):
+    run(np.random.default_rng(seed).standard_normal(1024))
+    return seed
+"""
+
+POOL_RUN = """
+import multiprocessing, sys
+from concurrent.futures import ProcessPoolExecutor
+from pysayme import trace as tr
+import pool_jobs
+
+if __name__ == '__main__':
+    with tr.Trace(output='t.jsonl', children=True) as trace:
+        trace.scope = 'the test'
+        context = multiprocessing.get_context('spawn')
+        with ProcessPoolExecutor(2, mp_context=context) as pool:
+            print(list(pool.map(getattr(pool_jobs, sys.argv[1]), map(int, sys.argv[2:]))))
+"""
+
+
+@pytest.mark.parametrize(
+    "job, seeds, key",
+    [
+        ("job", ["1"], "repeat:pool_jobs.py:job -> numpy:convolve"),
+        ("job_once", ["2", "2"], "repeat:pool_jobs.py:run -> numpy:convolve"),
+    ],
+)
+def test_a_spawned_job_is_keyed_at_its_shared_frame(tmp_path, job, seeds, key):
+    (tmp_path / "pool_jobs.py").write_text(POOL_JOBS, encoding="utf-8")
+    (tmp_path / "run.py").write_text(POOL_RUN, encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "run.py", job, *seeds],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONPATH": f"{CHILD}{os.pathsep}{tmp_path}",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    calls = tr.read(str(tmp_path / "t.jsonl"))
+    assert calls and all(one["exact"] for one in calls)
+    assert set(tr.findings(calls)[0]) == {key}
+
+
+def test_without_a_free_tool_id_repeats_keep_the_innermost_key(attributed, fresh):
+    held = []
+    for tool in range(6):
+        try:
+            sys.monitoring.use_tool_id(tool, "occupied")
+        except ValueError:
+            continue
+        held.append(tool)
+    tests = sys.modules["test_attr"]
+    try:
+        with tr.Trace() as trace:
+            trace.scope = "test_g_loop"
+            tests.test_g_loop()
+    finally:
+        for tool in held:
+            sys.monitoring.free_tool_id(tool)
+    calls = calls_of(trace)
+    assert calls and not any(one["exact"] for one in calls)
+    assert all(serial == 0 for one in calls for _, _, serial in one["stack"])
+    found, _, text = tr.judge(calls)
+    assert set(found) == {"repeat:attr_dsp.py:h -> numpy.fft:rfft"}
+    assert text.count("sys.monitoring was not available") == 1
+    assert attributed and fresh.exists()
+    with tr.Trace():
+        pass  # a free id again: monitoring resumes
+    assert tr._MONITOR["tool"] is None  # pylint: disable=protected-access
+
+
+def test_the_debugger_and_coverage_tool_ids_are_never_taken():
+    # pylint: disable=protected-access
+    before = {tool: sys.monitoring.get_tool(tool) for tool in (0, 1)}
+    held = []
+    for tool in range(2, 6):
+        try:
+            sys.monitoring.use_tool_id(tool, "occupied")
+        except ValueError:
+            continue
+        held.append(tool)
+    try:
+        with tr.Trace():
+            assert tr._MONITOR["tool"] is None
+            assert {t: sys.monitoring.get_tool(t) for t in (0, 1)} == before
+    finally:
+        for tool in held:
+            sys.monitoring.free_tool_id(tool)
+
+
+def test_the_tool_id_is_held_only_while_a_trace_is_entered():
+    # pylint: disable=protected-access
+    with tr.Trace():
+        tool = tr._MONITOR["tool"]
+        assert sys.monitoring.get_tool(tool) == "pysayme.trace"
+        with tr.Trace():
+            assert tr._MONITOR["tool"] == tool
+        assert tr._MONITOR["tool"] == tool
+    assert tr._MONITOR["tool"] is None and sys.monitoring.get_tool(tool) is None
+
+
+def test_many_small_repeats_are_a_notice(fresh):
+    calls = gate_rows(*[("t.py:loop", "t.py:3", ("a",), "t1", 16, 0.001)] * 151)
+    calls += gate_rows(*[("t.py:few", "t.py:9", ("b",), "t1", 16, 0.001)] * 50)
+    found, occurred, text = tr.judge(calls)
+    assert not found and len(occurred) == 2
+    assert "== many repeats: at least 100 repeated calls on input under " in text
+    assert "     150  repeat:t.py:loop -> numpy:convolve  (" in text
+    assert "t.py:few" not in text
+    assert fresh.exists()
+
+
+def test_the_start_callback_numbers_project_code_and_silences_libraries():
+    # pylint: disable=protected-access
+    tr._PROJECT_FILES.clear()
+    before = dict(tr._invocations())
+    assert tr._started(json.dumps.__code__, 0) is sys.monitoring.DISABLE
+    assert tr._started(signal.__code__, 0) is None
+    assert tr._invocations() != before
+    assert tr._started(None, 0) is None  # a fault is swallowed
+    tr._PROJECT_FILES.clear()
