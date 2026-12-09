@@ -14,9 +14,11 @@ as a context manager and as a report over trace files:
 
 It wraps numpy and scipy primitives that cost something (``PRIMITIVES``) and the functions
 the settings name, and records for each call its op, its arguments' keys, the nearest
-project frames that made it, the innermost project function, the process and the wall
-time. An argument's key is its name and value: a scalar by value, an array by a digest of
-its dtype, shape and bytes, a list, tuple, dict or dataclass by what it holds. An argument
+project frames that made it, each project frame's invocation (numbered through
+``sys.monitoring``, so a repeat is keyed at the function both calls share), the process
+and the wall time. An argument's key is its name and value: a scalar by value, an array
+by a digest of its dtype, shape and bytes, a list, tuple, dict or dataclass by what it
+holds. An argument
 that cannot be keyed (an object with no value to read, a device tensor, an object array)
 makes the whole call ``unkeyable``: it is counted but never reported, so it can neither
 hide a repeat nor invent one. Arguments are keyed before the call, so a function that
@@ -77,6 +79,7 @@ import hashlib
 import importlib
 import importlib.abc
 import inspect
+import itertools
 import json
 import multiprocessing.util
 import os
@@ -159,6 +162,8 @@ MIN_BYTES = 4096
 REPEAT = "repeat:"
 #: Frames a call site names, innermost first.
 DEPTH = 3
+#: Project frames a call keeps, innermost first: enough to reach the test function.
+STACK = 16
 #: The longest scalar worth keying as written; a longer one is keyed by its digest.
 SCALAR = 200
 #: Nesting a container argument may have before it is called unkeyable.
@@ -203,6 +208,15 @@ _PATCHED: list[tuple] = []
 _WRAPPED: dict[str, object] = {}
 #: Marks a method that a class inherited, which restoring deletes from the class.
 _INHERITED = object()
+#: The ``sys.monitoring`` tool id held while a trace is entered, or None.
+_MONITOR: dict = {"tool": None}
+#: Tool ids tried in turn: those CPython assigns to no one first.
+_TOOL_IDS = (3, 4, 2, 5, 0, 1)
+#: The serial of each invocation of a project function: its ``id(frame)`` on each thread.
+_INVOKED = threading.local()
+_SERIALS = itertools.count(1)
+#: Whether each file seen starting is project code, for the monitoring callback.
+_PROJECT_FILES: dict = {}
 
 
 def use(pyproject) -> None:
@@ -269,6 +283,11 @@ class Call:
     unkeyable: bool = False
     #: The innermost project function, ``path:qualname`` relative to the settings' base.
     func: str = "?"
+    #: The project frames the call was made under, outermost first, at most `STACK`:
+    #: ``[func, line, serial]``, the serial naming the frame's invocation.
+    stack: list = field(default_factory=list)
+    #: Whether the serials name invocations exactly (``sys.monitoring`` was available).
+    exact: bool = False
 
 
 # -- keying ---------------------------------------------------------------------------------
@@ -450,23 +469,105 @@ def _project(name: str) -> bool:
     )
 
 
-def _site(frame) -> tuple[str, str]:
-    """`(site, func)` from `frame` out: the nearest project frames, innermost first
-    (``a.py:9<b.py:4``), and the innermost one's function as ``path:qualname``, its path
-    relative to the settings' base. A line number would change with every unrelated edit,
-    so the function is what an allowlist names."""
+# -- invocations -----------------------------------------------------------------------------
+
+
+def _invocations() -> dict:
+    """This thread's ``id(frame) -> serial`` of the project frames that started."""
+    held = getattr(_INVOKED, "frames", None)
+    if held is None:
+        held = _INVOKED.frames = {}
+    return held
+
+
+def _started(code, _offset):
+    """``PY_START``: a project function's new invocation takes a new serial, so a frame
+    address reused after a frame exits names a new invocation. A library's code stops
+    reporting after its first start."""
+    try:
+        project = _PROJECT_FILES.get(code.co_filename)
+        if project is None:
+            project = _PROJECT_FILES[code.co_filename] = _project(code.co_filename)
+        if not project:
+            return sys.monitoring.DISABLE
+        _invocations()[id(sys._getframe(1))] = next(_SERIALS)
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+    return None
+
+
+def _monitor() -> bool:
+    """Number invocations from now on; whether a ``sys.monitoring`` tool id was free."""
+    global _INVOKED  # pylint: disable=global-statement
+    if _MONITOR["tool"] is not None:
+        return True
+    monitoring = sys.monitoring
+    for tool in _TOOL_IDS:
+        try:
+            monitoring.use_tool_id(tool, "pysayme.trace")
+        except ValueError:
+            continue
+        _INVOKED = threading.local()
+        _PROJECT_FILES.clear()
+        monitoring.register_callback(tool, monitoring.events.PY_START, _started)
+        monitoring.set_events(tool, monitoring.events.PY_START)
+        # Code a disabled event left silent under an earlier trace reports again.
+        monitoring.restart_events()
+        _MONITOR["tool"] = tool
+        return True
+    return False
+
+
+def _unmonitor() -> None:
+    """Stop numbering invocations and free the tool id."""
+    tool = _MONITOR["tool"]
+    if tool is None:
+        return
+    monitoring = sys.monitoring
+    monitoring.set_events(tool, 0)
+    monitoring.register_callback(tool, monitoring.events.PY_START, None)
+    monitoring.free_tool_id(tool)
+    _MONITOR["tool"] = None
+
+
+def _serial(frame) -> int:
+    """The serial of `frame`'s invocation (0: not numbered). A frame that started before
+    numbering began takes one the first time it is asked for."""
+    if _MONITOR["tool"] is None:
+        return 0
+    frames = _invocations()
+    serial = frames.get(id(frame))
+    if serial is None:
+        serial = frames[id(frame)] = next(_SERIALS)
+    return serial
+
+
+@functools.cache
+def _relative(name: str, base: str) -> str:
+    return pathlib.Path(os.path.relpath(name, base)).as_posix()
+
+
+def _where(frame) -> tuple[str, str, list, bool]:
+    """`(site, func, stack, exact)` from `frame` out: the nearest project frames, innermost
+    first (``a.py:9<b.py:4``); the innermost one's function as ``path:qualname``, its path
+    relative to the settings' base; the project frames as `Call.stack` has them; and
+    whether their serials are exact. A line number would change with every unrelated edit,
+    so a function is what an allowlist names."""
     forwarders = settings()["forwarders"]
+    base = settings()["base"]
     path = []
-    func = "?"
-    while frame is not None and len(path) < DEPTH:
+    stack = []
+    while frame is not None and len(stack) < STACK:
         name = frame.f_code.co_filename
         if _project(name) and not name.endswith(forwarders):
-            if not path:
-                where = os.path.relpath(name, settings()["base"])
-                func = f"{pathlib.Path(where).as_posix()}:{frame.f_code.co_qualname}"
-            path.append(f"{os.path.relpath(name)}:{frame.f_lineno}")
+            if len(path) < DEPTH:
+                path.append(f"{os.path.relpath(name)}:{frame.f_lineno}")
+            func = f"{_relative(name, base)}:{frame.f_code.co_qualname}"
+            stack.append([func, frame.f_lineno, _serial(frame)])
         frame = frame.f_back
-    return "<".join(path) or "?", func
+    stack.reverse()
+    exact = _MONITOR["tool"] is not None
+    return "<".join(path) or "?", stack[-1][0] if stack else "?", stack, exact
 
 
 @dataclass
@@ -522,12 +623,12 @@ class Trace:
         """How many traced calls this thread is inside."""
         return getattr(self._local, "depth", 0)
 
-    def record(
-        self, op: str, key: tuple, site: str, seconds: float, func: str = "?"
-    ) -> None:
-        """Append a call, whatever goes wrong: a trace is never the reason a run fails."""
+    def record(self, op: str, key: tuple, where: tuple, seconds: float) -> None:
+        """Append a call made at `where` (`_where`), whatever goes wrong: a trace is
+        never the reason a run fails."""
         try:
             params, inputs, size, unkeyable = key
+            site, func, stack, exact = where
             call = Call(
                 op,
                 params,
@@ -540,6 +641,8 @@ class Trace:
                 self._tag,
                 unkeyable,
                 func,
+                stack,
+                exact,
             )
             with self._lock:
                 self.calls.append(call)
@@ -572,6 +675,7 @@ class Trace:
             _STACK.append(self)
             if _HOOK not in sys.meta_path:
                 sys.meta_path.insert(0, _HOOK)
+            _monitor()
             self.patch_all(load=False)
         if self.children:
             self._env = {
@@ -643,7 +747,7 @@ def _recorded(op: str, function):
             return function(*args, **kwargs)
         trace._local.depth = 1
         try:
-            site, func = _site(sys._getframe(1))
+            where = _where(sys._getframe(1))
             try:
                 key = _key(bind, args, kwargs)
             except Exception:  # pylint: disable=broad-exception-caught
@@ -652,7 +756,7 @@ def _recorded(op: str, function):
             try:
                 return function(*args, **kwargs)
             finally:
-                trace.record(op, key, site, time.perf_counter() - begin, func)
+                trace.record(op, key, where, time.perf_counter() - begin)
         finally:
             trace._local.depth = 0
 
@@ -747,6 +851,7 @@ def _restore() -> None:
     _WRAPPED.clear()
     if _HOOK in sys.meta_path:
         sys.meta_path.remove(_HOOK)
+    _unmonitor()
 
 
 # -- modules imported while tracing ----------------------------------------------------------
@@ -1026,58 +1131,221 @@ def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
-def findings(calls: list[dict], min_bytes: int = MIN_BYTES) -> tuple[dict, set]:
-    """`({key: message}, occurred)`: the repeats on at least `min_bytes` of input, and the
-    key of every repeat whatever its size.
+#: Repeated calls under `trace-min-bytes` that make a many-repeats notice.
+MANY = 100
+#: Rows a notice lists.
+NOTICE_ROWS = 10
+#: Test-driven keys the notice names.
+TEST_ROWS = 5
 
-    A repeat is a call of a duplicate group (`analyse`) other than its original, the
-    group's call first by function and site, so which call is the original never depends
-    on the order processes wrote their files. A call with no project frame on its stack
-    is a library's own work and is not one. Its key is
-    ``repeat:<path>:<qualname> -> <op>``, the function that made it and the op, so the
-    key does not change when a line moves. Nothing here depends on how long a call took:
-    the time is in the message as information only.
+
+def _order(call: dict) -> tuple:
+    """What picks the original among calls, whatever order they were read in."""
+    return call.get("func", "?"), call["site"]
+
+
+def _path(call: dict) -> list:
+    """`(pid, func, serial)` of each frame invocation `call` was made under, outermost
+    first; empty where the serials are not exact."""
+    stack = call.get("stack") or []
+    if not call.get("exact") or not all(serial for _, _, serial in stack):
+        return []
+    return [(call["pid"], func, serial) for func, _, serial in stack]
+
+
+def _attribute(group: list[dict]) -> list[tuple[str, dict, dict]]:
+    """`(shared, repeat, original)` of every repeat in a duplicate group.
+
+    The group's calls hang in the tree of the frame invocations they were made under. At
+    each invocation, the branches below it (each invocation called beneath it, and each
+    call made in it directly) did the same work: the first branch by `_order` is the
+    original and each other is one repeat, keyed by that invocation's function, where
+    "call once and reuse" belongs. Branches that share no invocation (in two processes,
+    or without exact serials) repeat each other at the top, keyed by the innermost
+    project function of the repeating call. A group of n calls has n - 1 repeats.
     """
-    total = sum(one["seconds"] for one in calls)
-    rows: dict = {}
-    occurred: set = set()
+    parent: dict = {}
+    made: dict = collections.defaultdict(list)
+    loose = []
+    for one in group:
+        path = _path(one)
+        if not path:
+            loose.append(one)
+            continue
+        for up, down in zip(path, path[1:]):
+            parent.setdefault(down, up)
+        made[path[-1]].append(one)
+    below: dict = collections.defaultdict(list)
+    for down, up in parent.items():
+        below[up].append(down)
+    nodes = set(parent) | set(parent.values()) | set(made)
+    first: dict = {}
+
+    def earliest(node) -> dict:
+        if node not in first:
+            first[node] = min(
+                [*made[node], *(earliest(down) for down in below[node])], key=_order
+            )
+        return first[node]
+
+    out = []
+    for node in nodes:
+        branches = sorted(
+            [*made[node], *(earliest(down) for down in below[node])], key=_order
+        )
+        out += [(node[1], one, branches[0]) for one in branches[1:]]
+    top = sorted([*loose, *(earliest(n) for n in nodes if n not in parent)], key=_order)
+    out += [(one.get("func", "?"), one, top[0]) for one in top[1:]]
+    return out
+
+
+def _repeats(calls: list[dict]) -> list[dict]:
+    """Every repeat of `calls` made under a project frame: its key, its shared and
+    innermost functions, its op, scope, input size, time and the call paths of it and its
+    original."""
+    out = []
     for (scope, op, _, _), group in _groups(calls)[0].items():
         if len(group) < 2:
             continue
-        first, *rest = sorted(group, key=lambda c: (c.get("func", "?"), c["site"]))
-        for one in rest:
-            func = one.get("func", "?")
-            if func == "?":
+        for shared, one, original in _attribute(group):
+            if shared == "?":
                 continue
-            key = f"{REPEAT}{func} -> {op}"
-            occurred.add(key)
-            if one["nbytes"] < min_bytes:
-                continue
-            row = rows.setdefault(
-                key,
+            out.append(
                 {
-                    "func": func,
+                    "key": f"{REPEAT}{shared} -> {op}",
+                    "shared": shared,
+                    "inner": one.get("func", "?"),
                     "op": op,
-                    "calls": 0,
-                    "scopes": set(),
-                    "paths": set(),
-                    "seconds": 0.0,
-                },
+                    "scope": scope,
+                    "nbytes": one["nbytes"],
+                    "seconds": one["seconds"],
+                    "paths": (original["site"], one["site"]),
+                }
             )
-            row["paths"].update((first["site"], one["site"]))
-            row["calls"] += 1
-            row["scopes"].add(scope)
-            row["seconds"] += one["seconds"]
-    found = {
-        key: (
-            f"{row['func']} repeats {row['op']} on identical input: "
-            f"{_plural(row['calls'], 'repeated call')} in "
-            f"{_plural(len(row['scopes']), 'test')} ({_share(row['seconds'], total)}; "
-            f"information only) via {' | '.join(sorted(row['paths'])[:3])} [{key}]"
+    return out
+
+
+def _fold(repeats: list[dict]) -> dict:
+    """`{key: row}` of `repeats` with one key folded across tests."""
+    rows: dict = {}
+    for one in repeats:
+        row = rows.setdefault(
+            one["key"],
+            {
+                "shared": one["shared"],
+                "op": one["op"],
+                "calls": 0,
+                "inner": set(),
+                "scopes": set(),
+                "paths": set(),
+                "seconds": 0.0,
+            },
         )
-        for key, row in rows.items()
-    }
-    return found, occurred
+        row["calls"] += 1
+        row["inner"].add(one["inner"])
+        row["scopes"].add(one["scope"])
+        row["paths"].update(one["paths"])
+        row["seconds"] += one["seconds"]
+    return rows
+
+
+def _message(key: str, row: dict, total: float) -> str:
+    made = sorted(row["inner"] - {row["shared"]})
+    by = f" (made in {', '.join(made[:3])})" if made else ""
+    return (
+        f"{row['shared']} repeats {row['op']} on identical input{by}: "
+        f"{_plural(row['calls'], 'repeated call')} in "
+        f"{_plural(len(row['scopes']), 'test')} ({_share(row['seconds'], total)}; "
+        f"information only) via {' | '.join(sorted(row['paths'])[:3])} [{key}]"
+    )
+
+
+def _testing(key: str, wide) -> bool:
+    """Whether a repeat's shared function is test code, by `wide` (a path predicate)."""
+    path = key.removeprefix(REPEAT).rpartition(" -> ")[0].rpartition(":")[0]
+    return wide is not None and wide(path)
+
+
+def judge(
+    calls: list[dict],
+    min_bytes: int = MIN_BYTES,
+    wide=None,
+    tests: bool = False,
+) -> tuple[dict, set, str]:
+    """`({key: message}, occurred, notices)` of a traced run.
+
+    A finding is a repeat (`_attribute`) on at least `min_bytes` of input. A repeat whose
+    shared function is test code (`wide` of its path) is test-driven: left out unless
+    `tests`, and counted in the notices. `occurred` is the key of every repeat, whatever
+    its size, test-driven or not. A call with no project frame on its stack is a
+    library's own work and is no repeat. Nothing here depends on how long a call took:
+    times are in the messages and notices as information only.
+    """
+    total = sum(one["seconds"] for one in calls)
+    repeats = _repeats(calls)
+    sections = _sections(calls, NOTICE_ROWS)
+    big = [one for one in repeats if one["nbytes"] >= min_bytes]
+    held = [one for one in big if not tests and _testing(one["key"], wide)]
+    gated = _fold([one for one in big if tests or not _testing(one["key"], wide)])
+    found = {key: _message(key, row, total) for key, row in gated.items()}
+    parts = [
+        _fallback_lines(calls),
+        _test_lines(_fold(held)),
+        _many_lines(
+            _fold([one for one in repeats if one["nbytes"] < min_bytes]), total
+        ),
+        _shared_lines(sections),
+        _sibling_lines(sections),
+    ]
+    text = "\n\n".join("\n".join(lines) for lines in parts if lines)
+    return found, {one["key"] for one in repeats}, text
+
+
+def findings(
+    calls: list[dict], min_bytes: int = MIN_BYTES, wide=None, tests: bool = False
+) -> tuple[dict, set]:
+    """`({key: message}, occurred)` of `judge`."""
+    return judge(calls, min_bytes, wide, tests)[:2]
+
+
+def _ranked(rows: dict) -> list:
+    return sorted(rows.items(), key=lambda kv: (-kv[1]["calls"], kv[0]))
+
+
+def _fallback_lines(calls: list[dict]) -> list[str]:
+    if all(one.get("exact") for one in calls):
+        return []
+    return [
+        "sys.monitoring was not available (no free tool id) for some calls: their "
+        "repeats are keyed by the innermost project function, not the shared one"
+    ]
+
+
+def _test_lines(rows: dict) -> list[str]:
+    if not rows:
+        return []
+    count = sum(row["calls"] for row in rows.values())
+    out = [
+        f"{_plural(count, 'test-driven repeat')} left out of the gate (the shared "
+        "function is test code; trace-tests = true gates them), most first:"
+    ]
+    return out + [
+        f"  {row['calls']:6d}  {key}" for key, row in _ranked(rows)[:TEST_ROWS]
+    ]
+
+
+def _many_lines(rows: dict, total: float) -> list[str]:
+    many = [(key, row) for key, row in _ranked(rows) if row["calls"] >= MANY]
+    if not many:
+        return []
+    out = [
+        f"== many repeats: at least {MANY} repeated calls on input under "
+        "trace-min-bytes (information only)"
+    ]
+    return out + [
+        f"  {row['calls']:6d}  {key}  ({_share(row['seconds'], total)})"
+        for key, row in many[:NOTICE_ROWS]
+    ]
 
 
 def _companions(path: str) -> list[str]:
@@ -1176,11 +1444,11 @@ def _sibling_lines(data: dict) -> list[str]:
     return out
 
 
-def notices(calls: list[dict], top: int = 10) -> str:
-    """The shared and siblings sections of `calls`: information, never a failure."""
-    data = _sections(calls, top)
-    shared, siblings = _shared_lines(data), _sibling_lines(data)
-    return "\n".join(shared + ([""] if shared and siblings else []) + siblings)
+def notices(
+    calls: list[dict], min_bytes: int = MIN_BYTES, wide=None, tests: bool = False
+) -> str:
+    """The notices of `judge`: information, never a failure."""
+    return judge(calls, min_bytes, wide, tests)[2]
 
 
 def report(paths: list[str] | str, top: int = 25) -> str:
