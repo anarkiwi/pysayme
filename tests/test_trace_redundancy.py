@@ -1,10 +1,15 @@
-"""The redundancy tracer: repeats on identical bytes are found, constants and variants not."""
+"""The redundancy tracer: repeats on identical bytes are found; what it cannot key, what it
+should not count and what must not break the traced code are not."""
 
+import dataclasses
+import functools
 import json
 import os
 import subprocess
 import sys
+import threading
 import types
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -14,68 +19,359 @@ TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 
 # pylint: disable=wrong-import-position,wrong-import-order,import-error
-import trace_redundancy
+import trace_redundancy as tr
+
+pytest_plugins = ["pytester"]
+
+SETTINGS = ("PURE", "PRIMITIVES", "FORWARDERS", "TRACE", "CHILDREN", "NO_JIT")
 
 
-def traced(work):
-    """The calls `work` makes under one trace, as the records the report reads."""
-    with trace_redundancy.Trace() as trace:
-        work()
+@pytest.fixture(name="fresh", autouse=True)
+def fixture_fresh(monkeypatch, tmp_path):
+    """No settings in the environment, an empty working directory, and settings read afresh."""
+    monkeypatch.chdir(tmp_path)
+    for name in SETTINGS:
+        monkeypatch.delenv(f"REDUNDANCY_{name}", raising=False)
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)  # this run is not a worker
+    tr.settings.cache_clear()
+    yield tmp_path
+    tr.settings.cache_clear()
+
+
+def calls_of(trace):
+    """The calls a trace holds, as the records the report reads."""
     return [one.__dict__ for one in trace.calls]
 
 
+def duplicates_of(trace):
+    """`{(op, calls)}` of the duplicates a trace holds."""
+    return {(one["op"], one["calls"]) for one in tr.analyse(calls_of(trace))[0]}
+
+
+@pytest.fixture(name="project")
+def fixture_project(monkeypatch):
+    """A module `proj` to put functions in; `named(...)` makes them `pure` settings."""
+    module = types.ModuleType("proj")
+    monkeypatch.setitem(sys.modules, "proj", module)
+
+    def named(*names):
+        monkeypatch.setenv("REDUNDANCY_PURE", ",".join(f"proj:{one}" for one in names))
+        tr.settings.cache_clear()
+        return module
+
+    module.named = named
+    return module
+
+
+def signal(seed=0, size=64):
+    return np.random.default_rng(seed).standard_normal(size)
+
+
+# -- what is a duplicate -------------------------------------------------------------------
+
+
 def test_a_primitive_run_twice_on_the_same_bytes_is_a_duplicate():
-    signal = np.random.default_rng(0).standard_normal(256)
-    calls = traced(lambda: [np.convolve(signal, signal[:8]) for _ in range(2)])
-    duplicates, _ = trace_redundancy.analyse(calls)
-    assert [(one["op"], one["calls"]) for one in duplicates] == [("numpy:convolve", 2)]
+    x = signal()
+    with tr.Trace() as trace:
+        for _ in range(2):
+            np.convolve(x, x[:8])
+    assert duplicates_of(trace) == {("numpy:convolve", 2)}
 
 
 def test_the_same_input_under_other_parameters_is_a_sibling_not_a_duplicate():
-    signal = np.random.default_rng(1).standard_normal(256)
-    calls = traced(lambda: [np.fft.fft(signal, n) for n in (256, 512)])
-    duplicates, siblings = trace_redundancy.analyse(calls)
+    x = signal(1)
+    with tr.Trace() as trace:
+        for n in (64, 128):
+            np.fft.fft(x, n)
+    duplicates, siblings = tr.analyse(calls_of(trace))
     assert not duplicates
     assert [one["count"] for one in siblings] == [2]
 
 
 def test_constant_arrays_repeat_by_coincidence_and_are_left_out():
     zeros = np.zeros(64)
-    calls = traced(lambda: [np.convolve(zeros, zeros[:4]) for _ in range(3)])
-    assert len(calls) == 3
-    assert not trace_redundancy.analyse(calls)[0]
+    with tr.Trace() as trace:
+        for _ in range(3):
+            np.convolve(zeros, zeros[:4])
+    assert len(trace.calls) == 3
+    assert not tr.analyse(calls_of(trace))[0]
 
 
-def test_a_duplicate_under_two_tags_is_reported_as_shared():
-    signal = np.random.default_rng(2).standard_normal(128)
-    with trace_redundancy.Trace() as trace:
-        for tag in ("one", "two"):
-            trace.tag = tag
-            np.convolve(signal, signal[:4])
-    duplicates, _ = trace_redundancy.analyse([one.__dict__ for one in trace.calls])
-    assert duplicates[0]["tags"] == ["one", "two"]
+def test_a_constant_array_is_found_by_blocks_and_a_late_difference_ends_it():
+    flat = np.full(2 * tr.BLOCK + 5, 3.0)
+    assert tr._constant(flat)  # pylint: disable=protected-access
+    flat[-1] = 4.0
+    assert not tr._constant(flat)  # pylint: disable=protected-access
+    flat[-1], flat[0] = 3.0, np.nan
+    assert not tr._constant(flat)  # pylint: disable=protected-access
 
 
-def test_a_traced_call_that_calls_a_traced_call_is_one_op():
-    signal = np.random.default_rng(3).standard_normal(64)
-    calls = traced(
-        lambda: np.convolve(np.fft.ifft(np.fft.fft(signal)).real, signal[:4])
-    )
-    assert [one["op"] for one in calls if one["op"].startswith("numpy:conv")] == [
-        "numpy:convolve"
-    ]
+def test_a_call_inside_a_traced_call_is_the_outer_calls_work():
+    x = signal(2)
+    with tr.Trace() as trace:
+        np.convolve(np.fft.ifft(np.fft.fft(x)).real, x[:4])
+    assert [one.op for one in trace.calls if "conv" in one.op] == ["numpy:convolve"]
+
+
+def test_equivalent_spellings_of_a_call_are_one_op():
+    x = signal(3, 8)
+    with tr.Trace() as trace:
+        np.fft.fft(x, 8)
+        np.fft.fft(x, n=8)
+        np.fft.fft(a=x, n=8)
+    assert duplicates_of(trace) == {("numpy.fft:fft", 3)}
+
+
+def test_an_out_buffer_is_where_the_result_goes_not_what_it_comes_from(project):
+    def fill(values, out=None):
+        out[:] = values
+        return out
+
+    project.fill = fill
+    project.named("fill")
+    x = signal(4, 8)
+    with tr.Trace() as trace:
+        project.fill(x, out=np.zeros(8))
+        project.fill(x, out=np.ones(8))
+    assert duplicates_of(trace) == {("proj:fill", 2)}
+
+
+# -- what cannot be keyed -------------------------------------------------------------------
+
+
+def test_arrays_inside_a_list_are_part_of_the_key(project):
+    project.energy = lambda parts, scale: 0
+    project.named("energy")
+    x = signal(5)
+    with tr.Trace() as trace:
+        project.energy([x, x], 1.0)
+        project.energy([x * 2, x * 3], 1.0)
+    assert not duplicates_of(trace)
+    with tr.Trace() as again:
+        project.energy([x, x], 1.0)
+        project.energy([x, x], 1.0)
+    assert duplicates_of(again) == {("proj:energy", 2)}
+
+
+def test_a_dict_and_a_dataclass_are_keyed_by_what_they_hold(project):
+    @dataclasses.dataclass
+    class Capture:
+        """A capture: samples and the rate they were taken at."""
+
+        samples: np.ndarray
+        rate: float
+
+    project.use = lambda held, options: 0
+    project.named("use")
+    x = signal(6)
+    with tr.Trace() as trace:
+        project.use(Capture(x, 1.0), {"a": x, "b": 2})
+        project.use(
+            Capture(x, 1.0), {"b": 2, "a": x}
+        )  # the same dict, written another way
+        project.use(Capture(x * 2, 1.0), {"a": x, "b": 2})
+        project.use(Capture(x, 2.0), {"a": x, "b": 2})
+    assert duplicates_of(trace) == {("proj:use", 2)}
+
+
+def test_an_object_with_no_value_to_read_makes_the_call_unkeyable_not_a_duplicate(
+    project,
+):
+    class Opaque:  # pylint: disable=too-few-public-methods
+        """An object with no value to read."""
+
+    project.take = lambda thing: 0
+    project.named("take")
+    with tr.Trace() as trace:
+        project.take(Opaque())
+        project.take(Opaque())
+    assert [one.unkeyable for one in trace.calls] == [True, True]
+    assert not duplicates_of(trace)
+
+
+def test_an_object_array_is_unkeyable_and_the_call_is_not_broken(project):
+    project.total = sum
+    project.named("total")
+    objects = np.array([1, 2, 3], dtype=object)
+    with tr.Trace() as trace:
+        assert project.total(objects) == 6
+    assert [one.unkeyable for one in trace.calls] == [True]
+
+
+def test_a_value_that_fails_to_key_never_breaks_the_traced_call(project, monkeypatch):
+    project.twice = lambda value: 2 * value
+    project.named("twice")
+
+    def broken(*_):
+        raise RuntimeError("a repr that raises")
+
+    monkeypatch.setattr(tr, "_walk", broken)
+    with tr.Trace() as trace:
+        assert project.twice(21) == 42
+    assert [one.unkeyable for one in trace.calls] == [True]
+
+
+def test_a_failure_recording_a_call_is_counted_and_never_raised(project, monkeypatch):
+    project.once = lambda value: value
+    project.named("once")
+    monkeypatch.setattr(tr, "Call", None)  # building the record fails
+    with tr.Trace() as trace:
+        assert project.once(7) == 7
+    assert trace.errors == 1
+
+
+def test_a_device_tensor_that_cannot_be_read_as_an_array_is_unkeyable(project):
+    class Device:  # pylint: disable=too-few-public-methods
+        """A device tensor: it cannot be copied to the host."""
+
+        def __array__(self, *_, **__):
+            raise RuntimeError("cuda tensor: copy to host first")
+
+    project.run = lambda tensor: 0
+    project.named("run")
+    with tr.Trace() as trace:
+        project.run(Device())
+    assert [one.unkeyable for one in trace.calls] == [True]
+
+
+def test_a_long_scalar_is_keyed_by_a_digest_and_a_function_by_name(project):
+    project.read = lambda text, function: 0
+    project.named("read")
+    with tr.Trace() as trace:
+        project.read("x" * 500, len)
+        project.read("x" * 500, len)
+        project.read("y" * 500, len)
+    assert duplicates_of(trace) == {("proj:read", 2)}
+
+
+def test_a_call_that_overwrites_its_input_is_keyed_by_what_it_was_given(project):
+    def clobber(values):
+        values[:] = 0
+        values[0] = 1
+        return values
+
+    project.clobber = clobber
+    project.named("clobber")
+    with tr.Trace() as trace:
+        project.clobber(np.arange(8.0))
+        project.clobber(np.arange(8.0) * 7)
+    assert not duplicates_of(trace)
+    with tr.Trace() as again:
+        project.clobber(np.arange(8.0))
+        project.clobber(np.arange(8.0))
+    assert duplicates_of(again) == {("proj:clobber", 2)}
+
+
+def test_the_time_to_key_a_call_is_not_the_calls_time(project):
+    project.work = lambda values: values
+    project.named("work")
+    big = np.arange(1 << 22, dtype=float)
+    with tr.Trace() as trace:
+        project.work(big)
+    assert trace.calls[0].seconds < 0.005  # hashing 32 MB takes far longer than this
+
+
+# -- the trace itself -----------------------------------------------------------------------
+
+
+def test_threads_are_traced_independently():
+    x = signal(7)
+
+    def run():
+        for _ in range(50):
+            np.convolve(x, x[:4])
+
+    with tr.Trace() as trace:
+        workers = [threading.Thread(target=run) for _ in range(4)]
+        for one in workers:
+            one.start()
+        for one in workers:
+            one.join()
+    assert sum(one.op == "numpy:convolve" for one in trace.calls) == 200
+
+
+def test_a_name_held_under_another_name_is_traced(project):
+    project.alias = np.convolve
+    x = signal(8)
+    with tr.Trace() as trace:
+        project.alias(x, x[:4])
+        project.alias(x, x[:4])
+    assert duplicates_of(trace) == {("numpy:convolve", 2)}
+
+
+def test_traces_nest_and_the_inner_exit_leaves_the_outer_recording():
+    original = np.convolve
+    x = signal(9)
+    with tr.Trace() as outer:
+        with tr.Trace() as inner:
+            np.convolve(x, x[:4])
+        np.convolve(x, x[:4])
+        assert np.convolve is not original
+    assert np.convolve is original
+    assert [len(inner.calls), len(outer.calls)] == [1, 1]
+
+
+def test_a_memoised_function_is_recorded_beneath_its_cache(project):
+    @functools.lru_cache(maxsize=None)
+    def taps(size):
+        return np.hanning(size)
+
+    project.taps = taps
+    project.named("taps")
+    with tr.Trace() as trace:
+        project.taps(64)
+        project.taps(64)  # a hit: no work
+        assert project.taps.cache_info().hits == 1
+        project.taps.cache_clear()
+        project.taps(64)  # a miss that repeats work
+    assert [one.op for one in trace.calls] == ["proj:taps", "proj:taps"]
+    assert project.taps is taps  # put back
+
+
+def test_a_name_that_does_not_resolve_is_reported(project):
+    project.named("nowhere")
+    with tr.Trace() as trace:
+        assert trace.patch_all() == ["proj:nowhere"]
+    assert not trace.calls
+
+
+def test_a_primitive_that_is_not_installed_is_not_an_error(monkeypatch):
+    monkeypatch.setattr(tr, "PRIMITIVES", ("no_such_library:fft", *tr.PRIMITIVES))
+    with tr.Trace() as trace:
+        assert trace.patch_all() == []
+
+
+def test_more_primitives_come_from_the_settings(project, monkeypatch):
+    project.heavy = lambda values: values
+    monkeypatch.setenv("REDUNDANCY_PRIMITIVES", "proj:heavy")
+    tr.settings.cache_clear()
+    with tr.Trace() as trace:
+        project.heavy(signal(10))
+        project.heavy(signal(10))
+    assert duplicates_of(trace) == {("proj:heavy", 2)}
+
+
+def test_every_name_is_unwrapped_when_the_last_trace_exits():
+    original = np.fft.fft
+    with tr.Trace():
+        assert np.fft.fft is not original
+    assert np.fft.fft is original
+
+
+# -- numba ----------------------------------------------------------------------------------
 
 
 @pytest.fixture(name="numba")
 def fixture_numba(monkeypatch):
-    """A stand-in `numba` module, so the no-JIT patch is tested whether or not numba is
-    installed, with `no_jit()` applied to it."""
+    """A stand-in `numba` module, so the patch is tested whether or not numba is installed,
+    with `no_jit()` applied to it."""
     stand_in = types.SimpleNamespace(njit=None, jit=None)
     monkeypatch.setitem(sys.modules, "numba", stand_in)
     monkeypatch.delenv("NUMBA_DISABLE_JIT", raising=False)
-    trace_redundancy.no_jit()
+    tr.no_jit()
     yield stand_in
     os.environ.pop("NUMBA_DISABLE_JIT", None)
+    os.environ.pop("REDUNDANCY_NO_JIT", None)
 
 
 def test_no_jit_turns_numba_off_and_replaces_both_decorators(numba):
@@ -97,14 +393,35 @@ def test_every_njit_spelling_becomes_a_recorded_plain_function(numba):
         return values - 1
 
     values = np.arange(8.0)
-    with trace_redundancy.Trace() as trace:
+    with tr.Trace() as trace:
         for kernel in (bare, keywords, signature):
             kernel(values)
             kernel(values)
-    duplicates, _ = trace_redundancy.analyse([one.__dict__ for one in trace.calls])
-    got = sorted((one["op"].split(".")[-1], one["calls"]) for one in duplicates)
+    got = sorted((op.split(".")[-1], n) for op, n in duplicates_of(trace))
     assert got == [("bare", 2), ("keywords", 2), ("signature", 2)]
-    assert bare(values).tolist() == (values + 1).tolist()  # still the function itself
+    assert bare(values).tolist() == (values + 1).tolist()
+
+
+def test_kernels_of_one_name_in_two_modules_are_two_ops(numba):
+    def make(module):
+        def run(values):
+            return values
+
+        run.__module__ = module
+        return numba.njit(run)
+
+    first, second = make("pkg.a"), make("pkg.b")
+    values = np.arange(4.0)
+    with tr.Trace() as trace:
+        first(values)
+        second(values)
+    assert not duplicates_of(trace)
+    ops = sorted(one.op for one in trace.calls)
+    assert len(ops) == 2 and len(set(ops)) == 2
+    assert [op.startswith(f"numba:pkg.{m}.") for op, m in zip(ops, "ab")] == [
+        True,
+        True,
+    ]
 
 
 def test_a_kernel_outside_a_trace_just_runs(numba):
@@ -120,146 +437,376 @@ def test_a_numpy_call_inside_a_kernel_is_the_kernels_work(numba):
     def smooth(values):
         return np.convolve(values, values[:2])
 
-    values = np.arange(16.0)
-    with trace_redundancy.Trace() as trace:
-        smooth(values)
+    with tr.Trace() as trace:
+        smooth(np.arange(16.0))
     assert [one.op.split(".")[-1] for one in trace.calls] == ["smooth"]
 
 
-def test_the_report_names_the_repeat(tmp_path):
-    signal = np.random.default_rng(4).standard_normal(128)
-    with trace_redundancy.Trace() as trace:
-        trace.scope = "s"
-        for _ in range(2):
-            np.convolve(signal, signal[:4])
-    trace.dump(str(tmp_path / "t.jsonl"))
-    text = trace_redundancy.report(str(tmp_path / "t.jsonl"))
-    assert "numpy:convolve" in text and "duplicates" in text
+@pytest.mark.usefixtures("numba")
+def test_a_kernel_compiled_before_no_jit_is_warned_of(monkeypatch):
+    class Dispatcher:  # pylint: disable=too-few-public-methods
+        """Stands in for numba's."""
+
+    monkeypatch.setitem(
+        sys.modules,
+        "numba.core.dispatcher",
+        types.SimpleNamespace(Dispatcher=Dispatcher),
+    )
+    holder = types.ModuleType("compiled_early")
+    holder.kernel = Dispatcher()
+    monkeypatch.setitem(sys.modules, "compiled_early", holder)
+    monkeypatch.setenv("REDUNDANCY_NO_JIT", "1")
+    with pytest.warns(RuntimeWarning, match="compiled_early.kernel"):
+        with tr.Trace():
+            pass
+    monkeypatch.delitem(sys.modules, "compiled_early")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with tr.Trace():
+            pass
 
 
-@pytest.fixture(name="fresh_settings")
-def fixture_fresh_settings(monkeypatch, tmp_path):
-    """Settings read from an empty directory with no variables, and read again after."""
-    monkeypatch.chdir(tmp_path)
-    for name in ("REDUNDANCY_PURE", "REDUNDANCY_FORWARDERS", "REDUNDANCY_TRACE"):
-        monkeypatch.delenv(name, raising=False)
-    trace_redundancy.settings.cache_clear()
-    yield tmp_path
-    trace_redundancy.settings.cache_clear()
+# -- settings -------------------------------------------------------------------------------
 
 
-@pytest.mark.usefixtures("fresh_settings")
 def test_settings_default_to_nothing_named():
-    assert trace_redundancy.settings() == {
+    assert tr.settings() == {
         "pure": (),
+        "primitives": (),
         "forwarders": (),
-        "output": trace_redundancy.OUTPUT,
+        "output": tr.OUTPUT,
+        "children": True,
     }
 
 
 def test_settings_come_from_pyproject_and_the_environment_overrides_them(
-    fresh_settings, monkeypatch
+    fresh, monkeypatch
 ):
-    (fresh_settings / "pyproject.toml").write_text(
+    (fresh / "pyproject.toml").write_text(
         "[tool.trace_redundancy]\n"
         'pure = ["pkg.mod:taps"]\n'
+        'primitives = ["pkg.mod:slow"]\n'
         'forwarders = ["backend.py"]\n'
-        'output = "from-file.jsonl"\n',
+        'output = "from-file.jsonl"\n'
+        "children = false\n",
         encoding="utf-8",
     )
-    assert trace_redundancy.settings() == {
+    assert tr.settings() == {
         "pure": ("pkg.mod:taps",),
+        "primitives": ("pkg.mod:slow",),
         "forwarders": ("backend.py",),
         "output": "from-file.jsonl",
+        "children": False,
     }
     monkeypatch.setenv("REDUNDANCY_PURE", "a:b,c:d")
     monkeypatch.setenv("REDUNDANCY_TRACE", "from-env.jsonl")
-    trace_redundancy.settings.cache_clear()
-    got = trace_redundancy.settings()
+    monkeypatch.setenv("REDUNDANCY_CHILDREN", "1")
+    tr.settings.cache_clear()
+    got = tr.settings()
     assert got["pure"] == ("a:b", "c:d")
     assert got["output"] == "from-env.jsonl"
+    assert got["children"] is True
     assert got["forwarders"] == ("backend.py",)
 
 
-def test_an_unknown_settings_key_is_refused(fresh_settings):
-    (fresh_settings / "pyproject.toml").write_text(
+def test_an_unknown_settings_key_is_refused(fresh):
+    (fresh / "pyproject.toml").write_text(
         "[tool.trace_redundancy]\npures = []\n", encoding="utf-8"
     )
     with pytest.raises(ValueError, match="pures"):
-        trace_redundancy.settings()
+        tr.settings()
 
 
-def test_each_array_argument_is_digested_once(monkeypatch):
-    seen = []
-    real = trace_redundancy._digest  # pylint: disable=protected-access
-
-    def counting(value):
-        seen.append(1)
-        return real(value)
-
-    monkeypatch.setattr(trace_redundancy, "_digest", counting)
-    trace = trace_redundancy.Trace()
-    trace.record("op", (np.arange(8.0), 3), {"axis": 1}, 0.0)
-    assert len(seen) == 3  # two positional values and one keyword, each once
-    assert trace.calls[0].params == "3,axis=1"
-
-
-def test_the_plugin_traces_a_test_run_and_the_report_names_the_repeat(tmp_path):
-    (tmp_path / "helper.py").write_text(
-        "import numpy as np\n\ndef taps(n):\n    return np.hanning(n)\n",
+def test_a_forwarder_is_skipped_when_a_call_site_is_named(fresh, monkeypatch):
+    (fresh / "forward.py").write_text(
+        "import numpy as np\n\ndef go(x):\n    return np.convolve(x, x[:2])\n",
         encoding="utf-8",
     )
-    (tmp_path / "test_work.py").write_text(
-        "import numpy as np\n"
-        "import helper\n\n"
-        "def test_repeats():\n"
-        "    signal = np.random.default_rng(0).standard_normal(256)\n"
-        "    for _ in range(2):\n"
-        "        np.convolve(signal, helper.taps(8))\n",
-        encoding="utf-8",
+    monkeypatch.syspath_prepend(str(fresh))
+    import forward  # pylint: disable=import-error,import-outside-toplevel
+
+    x = signal(11)
+    with tr.Trace() as plain:
+        forward.go(x)
+    monkeypatch.setenv("REDUNDANCY_FORWARDERS", "forward.py")
+    tr.settings.cache_clear()
+    with tr.Trace() as skipped:
+        forward.go(x)
+    sys.modules.pop("forward", None)
+    assert plain.calls[0].site.startswith("forward.py:")
+    assert not skipped.calls[0].site.startswith("forward.py:")
+
+
+# -- the report -----------------------------------------------------------------------------
+
+
+def rows(*calls):
+    """Call records for `analyse`, each `(op, params, inputs, scope, tag, seconds)`."""
+    return [
+        {
+            "op": op,
+            "params": params,
+            "inputs": inputs,
+            "site": "same.py:1",
+            "pid": 1,
+            "seconds": seconds,
+            "scope": scope,
+            "nbytes": 8,
+            "tag": tag,
+            "unkeyable": False,
+        }
+        for op, params, inputs, scope, tag, seconds in calls
+    ]
+
+
+def test_the_same_pattern_with_other_parameters_is_not_folded_together():
+    calls = rows(
+        *[("op", "n=8", ("a",), "t1", "", 0.1)] * 2,
+        *[("op", "n=16", ("b",), "t2", "", 0.1)] * 2,
     )
-    trace = tmp_path / "out.jsonl"
-    env = {
-        "PATH": "/usr/bin:/bin",
-        "PYTHONPATH": f"{TOOLS}:{tmp_path}",
-        "REDUNDANCY_TRACE": str(trace),
-        "REDUNDANCY_PURE": "helper:taps",
-    }
-    done = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "trace_redundancy", "-n0", "-q"],
+    folded = tr.merge_scopes(tr.analyse(calls)[0])
+    assert sorted(one["params"] for one in folded) == ["n=16", "n=8"]
+
+
+def test_shared_work_is_folded_across_scopes_and_rendered(tmp_path):
+    calls = rows(
+        ("op", "", ("a",), "t1", "one", 0.1),
+        ("op", "", ("a",), "t1", "two", 0.2),
+        ("op", "", ("b",), "t2", "one", 0.1),
+        ("op", "", ("b",), "t2", "two", 0.3),
+        ("op", "n=8", ("c",), "t3", "", 0.1),
+        ("op", "n=9", ("c",), "t3", "", 0.1),
+    )
+    path = tmp_path / "t.jsonl"
+    path.write_text(
+        "\n".join(json.dumps(one) for one in calls) + "\n", encoding="utf-8"
+    )
+    data = tr.analysis([str(path)])
+    assert len(data["shared"]) == 1
+    assert data["shared"][0]["tags"] == ["one", "two"]
+    assert data["shared"][0]["scopes"] == ["t1", "t2"]
+    assert len(data["siblings"]) == 1
+    text = tr.report(str(path))
+    assert "== shared" in text
+    assert "by one, two" in text
+    assert "== siblings" in text
+    assert "2 variants" in text
+
+
+def test_the_report_counts_what_it_could_not_key(tmp_path):
+    calls = rows(("op", "", ("a",), "t", "", 0.1))
+    calls[0]["unkeyable"] = True
+    path = tmp_path / "t.jsonl"
+    path.write_text(json.dumps(calls[0]) + "\n", encoding="utf-8")
+    assert tr.analysis([str(path)])["unkeyable"] == 1
+    assert "1 unkeyable" in tr.report(str(path))
+
+
+def test_a_report_reads_the_files_a_worker_or_child_wrote_beside_it(tmp_path):
+    calls = rows(("op", "", ("a",), "t", "", 0.1))
+    for name in ("t.jsonl", "t.jsonl.gw0", "t.jsonl.child-77"):
+        (tmp_path / name).write_text(json.dumps(calls[0]) + "\n", encoding="utf-8")
+    (tmp_path / "other.jsonl").write_text("not read", encoding="utf-8")
+    assert tr.analysis([str(tmp_path / "t.jsonl")])["calls"] == 3
+    assert tr.analysis([str(tmp_path / "t.jsonl.*")])["calls"] == 2
+    with pytest.raises(FileNotFoundError):
+        tr.read(str(tmp_path / "missing.jsonl"))
+
+
+def test_the_command_line_prints_the_report_and_the_json(tmp_path, capsys):
+    x = signal(12)
+    with tr.Trace() as trace:
+        for _ in range(2):
+            np.convolve(x, x[:4])
+    trace.dump(str(tmp_path / "t.jsonl"))
+    assert tr.main(["report", str(tmp_path / "t.jsonl"), "--top", "3"]) == 0
+    assert "numpy:convolve" in capsys.readouterr().out
+    assert tr.main(["report", str(tmp_path / "t.jsonl"), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["duplicates"][0]["op"] == "numpy:convolve"
+    assert data["duplicates"][0]["extra"] == 1
+
+
+# -- the pytest plugin, in this process so it is measured -------------------------------------
+
+TEST_FILE = """
+import numpy as np
+import pytest
+
+X = np.random.default_rng(0).standard_normal(64)
+np.convolve(X, X[:4])  # at import: collection's own scope
+
+
+@pytest.fixture(scope="module")
+def built():
+    return np.fft.fft(X)  # work a module-scoped fixture does
+
+
+def test_repeats(built):
+    for _ in range(2):
+        np.convolve(X, X[:8])
+"""
+
+
+def run_plugin(pytester, monkeypatch, worker=None):
+    """The plugin over `TEST_FILE` in this process: its trace file's path and the result."""
+    out = pytester.path / "trace.jsonl"
+    monkeypatch.setenv("REDUNDANCY_TRACE", str(out))
+    monkeypatch.setenv("REDUNDANCY_CHILDREN", "0")
+    if worker:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
+    tr.settings.cache_clear()
+    pytester.makepyfile(test_work=TEST_FILE)
+    done = pytester.runpytest_inprocess(
+        "-p", "trace_redundancy", "-p", "no:cacheprovider"
+    )
+    return out, done
+
+
+def test_the_plugin_traces_a_run_by_test_collection_and_fixture(pytester, monkeypatch):
+    out, done = run_plugin(pytester, monkeypatch)
+    done.assert_outcomes(passed=1)
+    calls = tr.read(str(out))
+    scopes = {one["scope"] for one in calls}
+    assert any(scope.startswith("collect:") for scope in scopes)
+    assert "fixture:built" in scopes
+    assert any(scope.endswith("::test_repeats") for scope in scopes)
+    duplicates = tr.analyse(calls)[0]
+    assert {(one["op"], one["calls"]) for one in duplicates} == {("numpy:convolve", 2)}
+    assert duplicates[0]["scope"].endswith("::test_repeats")
+
+
+def test_a_second_run_does_not_double_the_first(pytester, monkeypatch):
+    out, _ = run_plugin(pytester, monkeypatch)
+    first = len(tr.read(str(out)))
+    run_plugin(pytester, monkeypatch)
+    assert len(tr.read(str(out))) == first
+
+
+def test_a_worker_writes_its_own_file_and_leaves_the_others(pytester, monkeypatch):
+    out = pytester.path / "trace.jsonl"
+    out.write_text("controller's, kept\n", encoding="utf-8")
+    (pytester.path / "trace.jsonl.gw1").write_text(
+        "another's, kept\n", encoding="utf-8"
+    )
+    run_plugin(pytester, monkeypatch, worker="gw0")
+    assert out.read_text(encoding="utf-8") == "controller's, kept\n"
+    assert (pytester.path / "trace.jsonl.gw1").read_text(
+        encoding="utf-8"
+    ) == "another's, kept\n"
+    assert tr.read(str(out) + ".gw0")
+
+
+def test_a_setting_that_names_nothing_stops_the_run_before_it_starts(
+    pytester, monkeypatch
+):
+    monkeypatch.setenv("REDUNDANCY_PURE", "nowhere:nothing")
+    out, done = run_plugin(pytester, monkeypatch)
+    assert done.ret == 4
+    done.stdout.fnmatch_lines(["*nowhere:nothing*"])
+    assert not any(one["scope"].endswith("::test_repeats") for one in tr.read(str(out)))
+
+
+# -- spawned interpreters ---------------------------------------------------------------------
+
+
+def test_a_child_interpreter_traces_itself_into_its_own_file(monkeypatch, tmp_path):
+    out = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("REDUNDANCY_CHILD_OUTPUT", str(out))
+    monkeypatch.setenv("REDUNDANCY_SCOPE", "the parent's test")
+    monkeypatch.setenv("REDUNDANCY_TAG", "a pass")
+    hooks = []
+    monkeypatch.setattr(
+        tr.multiprocessing.util, "Finalize", lambda *a, **k: hooks.append(a)
+    )
+    monkeypatch.setattr(tr.atexit, "register", hooks.append)
+    tr.start_child()
+    trace = tr._STACK[-1]  # pylint: disable=protected-access
+    try:
+        x = signal(13)
+        np.convolve(x, x[:4])
+    finally:
+        trace.__exit__()
+    assert len(hooks) == 2  # the multiprocessing exit and atexit
+    assert (trace.calls[0].scope, trace.calls[0].tag) == ("the parent's test", "a pass")
+    assert trace.output == f"{out}.child-{os.getpid()}"
+
+
+def test_a_trace_with_children_hands_the_environment_on_and_takes_it_back(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("PYTHONPATH", "/somewhere")
+    with tr.Trace(output=str(tmp_path / "t.jsonl"), children=True) as trace:
+        trace.scope, trace.tag = "a test", "a pass"
+        assert os.environ["REDUNDANCY_CHILD_OUTPUT"] == str(tmp_path / "t.jsonl")
+        assert os.environ["REDUNDANCY_SCOPE"] == "a test"
+        assert os.environ["REDUNDANCY_TAG"] == "a pass"
+        assert os.environ["PYTHONPATH"] == f"{TOOLS}{os.pathsep}/somewhere"
+    assert "REDUNDANCY_CHILD_OUTPUT" not in os.environ
+    assert os.environ["PYTHONPATH"] == "/somewhere"
+
+
+def run_python(tmp_path, code, path):
+    """`code` in a fresh interpreter in `tmp_path` with `path` as its PYTHONPATH."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": path}
+    return subprocess.run(
+        [sys.executable, "-c", code],
         cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+WORKER = """
+import numpy as np
+
+def job(seed):
+    x = np.random.default_rng(seed).standard_normal(64)
+    for _ in range(2):
+        np.convolve(x, x[:4])
+    return seed
+"""
+
+POOL = """
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+import trace_redundancy as tr
+import worker
+
+if __name__ == '__main__':
+    with tr.Trace(output='t.jsonl', children=True) as trace:
+        trace.scope = 'the test'
+        context = multiprocessing.get_context('spawn')
+        with ProcessPoolExecutor(2, mp_context=context) as pool:
+            print(list(pool.map(worker.job, [1, 2])))
+"""
+
+
+def test_a_spawned_pool_worker_is_traced(tmp_path):
+    (tmp_path / "worker.py").write_text(WORKER, encoding="utf-8")
+    done = run_python(tmp_path, POOL, f"{TOOLS}{os.pathsep}{tmp_path}")
     assert done.returncode == 0, done.stdout + done.stderr
-    calls = [one.__dict__ for one in _read(trace)]
-    ops = {one["op"] for one in calls}
-    assert {"numpy:convolve", "helper:taps"} <= ops
-    duplicates, _ = trace_redundancy.analyse(calls)
-    assert {(one["op"], one["calls"]) for one in duplicates} == {
-        ("numpy:convolve", 2),
-        ("helper:taps", 2),
-    }
-    assert all("test_work.py::test_repeats" in one["scope"] for one in duplicates)
-
-
-def test_the_command_line_prints_the_report(tmp_path, capsys):
-    signal = np.random.default_rng(5).standard_normal(128)
-    with trace_redundancy.Trace() as trace:
-        for _ in range(2):
-            np.convolve(signal, signal[:4])
-    trace.dump(str(tmp_path / "t.jsonl"))
+    assert sorted(tmp_path.glob("t.jsonl.child-*"))
+    data = tr.analysis([str(tmp_path / "t.jsonl")])
+    assert data["processes"] >= 1
+    assert {one["op"] for one in data["duplicates"]} == {"numpy:convolve"}
+    assert all(one["scopes"] == ["the test"] for one in data["duplicates"])
     assert (
-        trace_redundancy.main(["report", str(tmp_path / "t.jsonl"), "--top", "3"]) == 0
+        sum(one["extra"] for one in data["duplicates"]) == 2
+    )  # one repeat in each worker
+
+
+def test_a_sitecustomize_the_tool_shadows_still_runs_and_does_nothing_untraced(
+    tmp_path,
+):
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    (other / "sitecustomize.py").write_text(
+        "import pathlib\npathlib.Path('other').write_text('ran')\n", encoding="utf-8"
     )
-    assert "numpy:convolve" in capsys.readouterr().out
-
-
-def _read(path):
-    """The calls a trace file holds."""
-    with open(path, encoding="utf-8") as lines:
-        return [
-            trace_redundancy.Call(**json.loads(line)) for line in lines if line.strip()
-        ]
+    done = run_python(tmp_path, "print('ok')", f"{TOOLS}{os.pathsep}{other}")
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "other").read_text(encoding="utf-8") == "ran"
+    assert not list(tmp_path.glob("*.jsonl*"))
