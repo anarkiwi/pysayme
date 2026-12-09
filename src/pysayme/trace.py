@@ -1290,12 +1290,15 @@ def judge(
     held = [one for one in big if not tests and _testing(one["key"], wide)]
     gated = _fold([one for one in big if tests or not _testing(one["key"], wide)])
     found = {key: _message(key, row, total) for key, row in gated.items()}
+    small = [
+        one
+        for one in repeats
+        if one["nbytes"] < min_bytes and (tests or not _testing(one["key"], wide))
+    ]
     parts = [
         _fallback_lines(calls),
         _test_lines(_fold(held)),
-        _many_lines(
-            _fold([one for one in repeats if one["nbytes"] < min_bytes]), total
-        ),
+        _many_lines(_fold(small), total),
         _shared_lines(sections),
         _sibling_lines(sections),
     ]
