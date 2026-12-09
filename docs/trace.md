@@ -113,7 +113,10 @@ entered an import hook wraps what a module holds as soon as it has loaded, and d
 count a library's import-time work as a call (importing project code is counted: that is
 what the plugin's `collect:` scopes are). A spawned interpreter therefore needs no project
 on its path when it starts, and sees the scipy its job imports later. The hook costs a
-little on every import while a trace is entered. The plugin imports the names the settings
+little on every import while a trace is entered. It changes no loader: each load goes through
+a stand-in for that one load, so nothing is left on a shared loader (a builtin importer,
+pytest's assertion rewriter) when the trace ends, and each module is judged library or
+project on its own. The plugin imports the names the settings
 give after collection, which is where a mistyped one stops the run.
 
 A name must be a function. A name may be a method: `pkg.mod:Class.method` replaces it on its class (a static or class

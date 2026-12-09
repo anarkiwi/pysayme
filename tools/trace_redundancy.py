@@ -756,31 +756,47 @@ class _Import(importlib.abc.MetaPathFinder):
 
     @staticmethod
     def _wrap(spec) -> None:
-        loader = spec.loader
-        execute = getattr(loader, "exec_module", None)
-        if execute is None or getattr(execute, "__redundancy_wrapped__", None):
-            return
+        """Give `spec` a loader that stands in for its own for this one load. The loader
+        is not changed, as a shared one (a builtin or frozen importer, pytest's rewriter)
+        would keep the change for the life of the process."""
+        if spec.loader is not None and hasattr(spec.loader, "exec_module"):
+            spec.loader = _Loader(spec.loader)
 
-        quiet = not _project(spec.origin or "")
 
-        def exec_module(module):
-            trace = _top()
-            held = trace.depth() if trace else 0
-            if trace and quiet:
-                trace._local.depth = held + 1
-            try:
-                execute(module)
-            finally:
-                if trace:
-                    trace._local.depth = held
-            if _STACK:
-                _loaded(module.__name__)
+class _Loader:
+    """A spec's loader for one load: what it does, with the load not a traced call when
+    the module is a library's, and the module's names wrapped when it has loaded."""
 
-        exec_module.__redundancy_wrapped__ = execute
+    def __init__(self, inner) -> None:
+        self.inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def create_module(self, spec):
+        """The inner loader's module (None: the default one)."""
+        create = getattr(self.inner, "create_module", None)
+        return create(spec) if create else None
+
+    def exec_module(self, module) -> None:
+        """Run the module, then put the inner loader back where the import put this one."""
+        spec = getattr(module, "__spec__", None)
+        quiet = not _project(getattr(spec, "origin", None) or "")
+        trace = _top()
+        held = trace.depth() if trace else 0
+        if trace and quiet:
+            trace._local.depth = held + 1
         try:
-            loader.exec_module = exec_module
-        except AttributeError:  # a loader that takes no attribute is left alone
-            pass
+            self.inner.exec_module(module)
+        finally:
+            if trace:
+                trace._local.depth = held
+            if spec is not None and spec.loader is self:
+                spec.loader = self.inner
+            if getattr(module, "__loader__", None) is self:
+                module.__loader__ = self.inner
+        if _STACK:
+            _loaded(module.__name__)
 
 
 _HOOK = _Import()

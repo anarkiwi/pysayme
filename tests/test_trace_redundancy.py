@@ -6,6 +6,9 @@ should not count and what must not break the traced code are not."""
 
 import dataclasses
 import functools
+import importlib.abc
+import importlib.machinery
+import importlib.util
 import json
 import runpy
 import os
@@ -1352,3 +1355,80 @@ def test_a_property_cannot_be_named_and_the_program_is_left_alone(project):
         assert Base().prop == 5
         assert Base().cached == 6
         assert Base.stat(np.zeros(2)).tolist() == [1.0, 1.0]
+
+
+# -- the fourth review -----------------------------------------------------------------------
+
+
+def test_no_loader_is_changed_by_a_trace_whatever_loaded_through_it(
+    monkeypatch, tmp_path
+):
+    # pylint: disable=protected-access
+    (tmp_path / "loaded_in_trace.py").write_text("VALUE = 1\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "loaded_in_trace", raising=False)
+    shared = importlib.machinery.BuiltinImporter
+    before = vars(shared).get("exec_module")
+    with tr.Trace():
+        import loaded_in_trace  # pylint: disable=import-outside-toplevel,import-error
+
+        import _string  # pylint: disable=import-outside-toplevel,unused-import
+    assert vars(shared).get("exec_module") is before
+    assert not isinstance(loaded_in_trace.__spec__.loader, tr._Loader)
+    assert not isinstance(loaded_in_trace.__loader__, tr._Loader)
+
+
+def test_a_shared_loader_decides_library_or_project_for_each_module(
+    monkeypatch, tmp_path
+):
+    # pylint: disable=protected-access,exec-used
+    """One loader object loads a project module and then a library's: each is judged on
+    its own, whichever came first."""
+    (tmp_path / "first_project.py").write_text(
+        "import numpy as np\nnp.argsort(np.arange(5.0)[::-1].copy())\n",
+        encoding="utf-8",
+    )
+    lib = tmp_path / "libdir"
+    lib.mkdir()
+    (lib / "then_library.py").write_text(
+        "import numpy as np\nnp.argsort(np.arange(5.0)[::-1].copy())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.syspath_prepend(str(lib))
+    for name in ("first_project", "then_library"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(
+        tr, "_LIBRARY", (str(lib), *tr._LIBRARY)
+    )  # pylint: disable=protected-access
+
+    class Shared(importlib.abc.Loader):
+        """One loader object for every module it is given, as pytest's rewriter is."""
+
+        def exec_module(self, module):
+            with open(module.__spec__.origin, encoding="utf-8") as source:
+                exec(
+                    compile(source.read(), module.__spec__.origin, "exec"), vars(module)
+                )  # pylint: disable=exec-used
+
+    loader = Shared()
+
+    class Once(importlib.abc.MetaPathFinder):
+        """Hands both modules the same loader instance."""
+
+        def find_spec(
+            self, fullname, path=None, target=None
+        ):  # pylint: disable=unused-argument
+            if fullname not in ("first_project", "then_library"):
+                return None
+            where = lib if fullname == "then_library" else tmp_path
+            return importlib.util.spec_from_file_location(
+                fullname, str(where / f"{fullname}.py"), loader=loader
+            )
+
+    finder = Once()
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+    with tr.Trace() as trace:
+        import first_project  # pylint: disable=import-outside-toplevel,import-error,unused-import
+        import then_library  # pylint: disable=import-outside-toplevel,import-error,unused-import
+    assert [one.op for one in trace.calls] == ["numpy:argsort"]  # the project's only
