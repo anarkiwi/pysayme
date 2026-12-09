@@ -1,8 +1,10 @@
 """The redundancy tracer: repeats on identical bytes are found, constants and variants not."""
 
 import json
+import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -64,25 +66,64 @@ def test_a_traced_call_that_calls_a_traced_call_is_one_op():
     ]
 
 
-def test_numba_kernels_become_recorded_plain_functions_in_no_jit_mode(monkeypatch):
-    numba = __import__("numba")
-    monkeypatch.setattr(numba, "njit", numba.njit)
-    monkeypatch.setattr(numba, "jit", numba.jit)
-    monkeypatch.setenv("NUMBA_DISABLE_JIT", "1")
+@pytest.fixture(name="numba")
+def fixture_numba(monkeypatch):
+    """A stand-in `numba` module, so the no-JIT patch is tested whether or not numba is
+    installed, with `no_jit()` applied to it."""
+    stand_in = types.SimpleNamespace(njit=None, jit=None)
+    monkeypatch.setitem(sys.modules, "numba", stand_in)
+    monkeypatch.delenv("NUMBA_DISABLE_JIT", raising=False)
     trace_redundancy.no_jit()
+    yield stand_in
+    os.environ.pop("NUMBA_DISABLE_JIT", None)
 
+
+def test_no_jit_turns_numba_off_and_replaces_both_decorators(numba):
+    assert os.environ["NUMBA_DISABLE_JIT"] == "1"
+    assert numba.njit is numba.jit
+
+
+def test_every_njit_spelling_becomes_a_recorded_plain_function(numba):
+    @numba.njit
+    def bare(values):
+        return values + 1
+
+    @numba.njit(cache=False, nogil=True)
+    def keywords(values):
+        return values * 2
+
+    @numba.njit("f8[:](f8[:])")
+    def signature(values):
+        return values - 1
+
+    values = np.arange(8.0)
+    with trace_redundancy.Trace() as trace:
+        for kernel in (bare, keywords, signature):
+            kernel(values)
+            kernel(values)
+    duplicates, _ = trace_redundancy.analyse([one.__dict__ for one in trace.calls])
+    got = sorted((one["op"].split(".")[-1], one["calls"]) for one in duplicates)
+    assert got == [("bare", 2), ("keywords", 2), ("signature", 2)]
+    assert bare(values).tolist() == (values + 1).tolist()  # still the function itself
+
+
+def test_a_kernel_outside_a_trace_just_runs(numba):
     @numba.njit(cache=False)
     def double(values):
         return values * 2
 
-    values = np.arange(8.0)
+    assert double(np.ones(3)).tolist() == [2.0, 2.0, 2.0]
+
+
+def test_a_numpy_call_inside_a_kernel_is_the_kernels_work(numba):
+    @numba.njit(cache=False)
+    def smooth(values):
+        return np.convolve(values, values[:2])
+
+    values = np.arange(16.0)
     with trace_redundancy.Trace() as trace:
-        double(values)
-        double(values)
-    duplicates, _ = trace_redundancy.analyse([one.__dict__ for one in trace.calls])
-    assert [(one["op"].split(".")[-1], one["calls"]) for one in duplicates] == [
-        ("double", 2)
-    ]
+        smooth(values)
+    assert [one.op.split(".")[-1] for one in trace.calls] == ["smooth"]
 
 
 def test_the_report_names_the_repeat(tmp_path):
