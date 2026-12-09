@@ -41,12 +41,16 @@ judgement as JSON to `--pysayme-trace-result PATH`.
 
 ## Findings and the allowlist
 
-A finding is a group of calls in one test (one scope) with the same op, the same
-parameters and identical input bytes, whose input is at least `trace-min-bytes` (4096)
-bytes. Unkeyable calls, calls on constant input, and calls with no project frame on the
-stack (a library's own work) are never findings. One call of each group is the original
-(the first by function and call path), and each other call is a repeat. A repeat's key
-names the innermost project function that made it, after skipping forwarders, and the op:
+A duplicate group is the calls in one test (one scope) with the same op, the same
+parameters and identical input bytes. Unkeyable calls, calls on constant input, and calls
+with no project frame on the stack (a library's own work) are never part of one. A group of
+n calls holds n - 1 repeats; a repeat on at least `trace-min-bytes` (4096) bytes of input
+is a finding.
+
+### Attribution: the shared function
+
+A repeat is keyed at the deepest project function *invocation* that it and the call it
+repeats were both made under: the place where "call once and reuse" belongs.
 
 ```
 repeat:<path>:<qualname> -> <op>
@@ -54,34 +58,82 @@ repeat:<path>:<qualname> -> <op>
 
 `<path>` is relative to the pyproject's directory, and `<qualname>` is the function's
 qualified name (`test_x.<locals>.helper`, `Model.fit`), not a line, so an entry does not go
-stale when unrelated lines move. Findings with one key are folded across tests. Each line
-names the function, the op, the repeated calls, the tests, the repeated time (also as a
-share of all traced time; information only), up to three call paths and the key:
+stale when unrelated lines move. Forwarders are skipped. If `g` calls `h` twice and `h`
+runs the op, the key names `g`; if `g` loops calling `h`, it names `g` too; if a test calls
+`f` twice, it names the test.
+
+Invocations are told apart exactly, not by frame address or line: while a trace is entered
+it holds a `sys.monitoring` tool id, and each start of a project function (`PY_START`)
+gives that invocation a new serial, so a test looping over `g()` from one line is two
+invocations of `g` under one of the test. Library code stops reporting after its first
+start. Each recorded call keeps its project frames, at most 16 (innermost first), as
+`(function, line, serial)`. A generator keeps its serial across resumes. Spawned children
+number their invocations the same way.
+
+In a group of more than two calls, the calls hang in the tree of the invocations they were
+made under. At each invocation, the branches below it did the same work: the first (by
+function and call path, never by time or file order) is the original and each other is one
+repeat keyed by that invocation's function. Calls that share no invocation (two pool jobs
+repeating each other's work, two processes) fall back to the innermost project function
+of the repeating call. If no `sys.monitoring` tool id is free, every repeat falls back to
+that key, and a notice says so once.
+
+Findings with one key are folded across tests. Each line names the shared function, the
+op, the innermost functions that made the repeated calls when they differ from it, the
+repeated calls, the tests, the repeated time (also as a share of all traced time;
+information only), up to three call paths and the key:
 
 ```
-src/app/dsp.py:smooth repeats numpy:convolve on identical input: 3 repeated calls in 2 tests (12.3 ms, 4.1% of traced time; information only) via src/app/dsp.py:8<tests/test_dsp.py:12 | ... [repeat:src/app/dsp.py:smooth -> numpy:convolve]
+src/app/pipeline.py:run repeats numpy:convolve on identical input (made in src/app/dsp.py:smooth): 3 repeated calls in 2 tests (12.3 ms, 4.1% of traced time; information only) via src/app/dsp.py:8<src/app/pipeline.py:12<tests/test_run.py:5 | ... [repeat:src/app/pipeline.py:run -> numpy:convolve]
 ```
 
-Call it once and reuse the result, or cache it. A deliberate repeat goes in
-`[tool.pysayme.allow]` with a reason, as other keys do:
+The shared function is where to compute once and reuse the result, or cache it. A
+deliberate repeat goes in `[tool.pysayme.allow]` with a reason, as other keys do:
 
 ```toml
 [tool.pysayme.allow]
-"repeat:src/app/dsp.py:smooth -> numpy:convolve" = "each sensor smooths its own copy"
-"repeat:tests/test_dsp.py:test_stable -> numpy.fft:fft" = {reason = "checks determinism", until = "numpy>=3"}
+"repeat:src/app/pipeline.py:run -> numpy:convolve" = "each sensor smooths its own copy"
 ```
 
 - an unallowed finding fails;
-- an allowed `repeat:` key that did not repeat at all in the traced run (at any size) is
-  stale and fails, so the list only shrinks;
+- an allowed `repeat:` key that did not repeat at all in the traced run (at any size, test
+  driven or not) is stale and fails, so the list only shrinks;
 - an entry without a reason fails, `until` works as for other keys, and a `claim` on a
   `repeat:` key is an error.
+
+Keys written for pysayme 0.7.0 named the innermost function, so some need re-keying to the
+shared function: the stale entries and new findings of the first run name both sides.
 
 Pass or fail never depends on time: timings vary between machines, so they are reported
 and never compared. The static gate ignores `repeat:` entries, and a run that did not trace
 does not judge them.
 
-The shared and siblings sections (below) are printed as notices and never fail.
+### Test-driven repeats
+
+A repeat whose shared function is in a file matching `test-paths` (a test that calls `f()`
+directly and again through a wrapper, or twice to check determinism) is test-driven: the
+test, not the library, did the work twice. It is left out of the gate and counted in a
+notice with its most frequent keys. `trace-tests = true` gates them as well.
+
+### Notices
+
+Notices never fail a run:
+
+- test-driven repeats left out, as above;
+- many repeats: up to 10 keys whose repeats are under `trace-min-bytes` but number at least
+  100, most first, with their time share (a small solve repeated thousands of times can
+  cost more than one large one);
+- the fallback to innermost keys, when `sys.monitoring` had no free tool id;
+- the shared and siblings sections of the report (below).
+
+### Keeping CI cost down
+
+A trace digests every traced array, so it need not cover every test. `trace-pytest-args`
+names the tests `pysayme check --trace` runs: paths, or a marker for representative or slow
+tests, such as `trace-pytest-args = ["-m", "traced"]` with that marker registered and set on
+the tests that exercise the main pipelines. A plain `pytest` run with `trace = true` traces
+every test it runs; select tests on its command line, or leave `trace` off and use
+`--pysayme-trace` on the CI job that should trace.
 
 ## What it records
 
@@ -89,8 +141,8 @@ While a trace is entered it wraps the numpy and scipy primitives that cost somet
 (`pysayme.trace.PRIMITIVES`: convolutions and correlations, the FFTs, resampling,
 filters, order statistics such as `median` and `sort`, `einsum`, `ndimage` filters and
 others) and the functions the settings name. For each call it keeps the op, a key for each
-argument, the nearest three project frames, the innermost project function, the process
-and the wall time. A traced call made inside a traced call, on the same thread, is the
+argument, the nearest three project frames, the project frames with their invocation
+serials, the process and the wall time. A traced call made inside a traced call, on the same thread, is the
 outer call's work. pysayme's own files are never project frames.
 
 A test is the unit. Collection has a scope of its own (`collect:<module>`), so work done
