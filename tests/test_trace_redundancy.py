@@ -846,6 +846,7 @@ def library(monkeypatch, tmp_path, name, body):
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.delitem(sys.modules, name, raising=False)
+    # pylint: disable-next=protected-access
     monkeypatch.setattr(tr, "_LIBRARY", (str(tmp_path), *tr._LIBRARY))
 
 
