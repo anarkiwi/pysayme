@@ -1919,6 +1919,23 @@ def test_many_small_repeats_are_a_notice(fresh):
     assert fresh.exists()
 
 
+@pytest.mark.parametrize("tests", [False, True])
+def test_many_small_repeats_driven_by_tests_follow_trace_tests(tests):
+    calls = gate_rows(
+        *[("tests/test_t.py:helper", "tests/test_t.py:3", ("a",), "t1", 16, 0.1)] * 301
+    )
+    calls += gate_rows(
+        *[("pkg/lib.py:loop", "pkg/lib.py:5", ("b",), "t1", 16, 0.1)] * 101
+    )
+    _, occurred, text = tr.judge(
+        calls, wide=lambda path: path.startswith("tests/"), tests=tests
+    )
+    assert "repeat:tests/test_t.py:helper -> numpy:convolve" in occurred
+    many = text.partition("== many repeats")[2]
+    assert "     100  repeat:pkg/lib.py:loop -> numpy:convolve  (" in many
+    assert ("tests/test_t.py:helper" in many) is tests
+
+
 def test_the_start_callback_numbers_project_code_and_silences_libraries():
     # pylint: disable=protected-access
     tr._PROJECT_FILES.clear()

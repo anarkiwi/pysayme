@@ -122,7 +122,8 @@ Notices never fail a run:
 - test-driven repeats left out, as above;
 - many repeats: up to 10 keys whose repeats are under `trace-min-bytes` but number at least
   100, most first, with their time share (a small solve repeated thousands of times can
-  cost more than one large one);
+  cost more than one large one); a key whose shared function is test code is left out of
+  it too, unless `trace-tests = true`;
 - the fallback to innermost keys, when `sys.monitoring` had no free tool id;
 - the shared and siblings sections of the report (below).
 
