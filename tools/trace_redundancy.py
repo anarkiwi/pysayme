@@ -771,6 +771,8 @@ class _Loader:
         self.inner = inner
 
     def __getattr__(self, name):
+        if name == "inner":  # not set yet, as in `copy.copy`: no lookup may recurse
+            raise AttributeError(name)
         return getattr(self.inner, name)
 
     def create_module(self, spec):

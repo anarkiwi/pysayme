@@ -170,3 +170,8 @@ jitted cost, least of all for `parallel=True` kernels, whose `prange` runs seria
 - Arrays are digested in full, so a trace is a measurement run and never a default. An
   object that is only a default `repr` cannot be keyed, so a method called on one is
   unkeyable.
+- While a module executes under a trace, its `__loader__` is a stand-in, so
+  `isinstance(__loader__, SourceFileLoader)` is false at import time (and `pkg_resources`'
+  type-keyed provider lookup falls back to its default). `importlib.resources`,
+  `pkgutil.get_data` and `__loader__.get_source` still work, and the real loader is back on
+  `__loader__` and `__spec__.loader` once the module has loaded.

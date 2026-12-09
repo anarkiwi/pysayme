@@ -1432,3 +1432,15 @@ def test_a_shared_loader_decides_library_or_project_for_each_module(
         import first_project  # pylint: disable=import-outside-toplevel,import-error,unused-import
         import then_library  # pylint: disable=import-outside-toplevel,import-error,unused-import
     assert [one.op for one in trace.calls] == ["numpy:argsort"]  # the project's only
+
+
+def test_a_stand_in_loader_with_no_inner_yet_does_not_recurse():
+    # pylint: disable=protected-access
+    import copy  # pylint: disable=import-outside-toplevel
+
+    loader = tr._Loader(importlib.machinery.BuiltinImporter)
+    assert copy.copy(loader).inner is importlib.machinery.BuiltinImporter
+    with pytest.raises(AttributeError):
+        tr._Loader.__new__(
+            tr._Loader
+        ).anything  # pylint: disable=expression-not-assigned
