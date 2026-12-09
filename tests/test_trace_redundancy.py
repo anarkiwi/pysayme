@@ -710,7 +710,8 @@ def test_a_setting_that_names_nothing_stops_the_run_before_it_starts(
     out, done = run_plugin(pytester, monkeypatch)
     assert done.ret == 4
     done.stdout.fnmatch_lines(["*nowhere:nothing*"])
-    assert not any(one["scope"].endswith("::test_repeats") for one in tr.read(str(out)))
+    calls = tr.read(str(out)) if out.exists() else []
+    assert not any(one["scope"].endswith("::test_repeats") for one in calls)
 
 
 # -- spawned interpreters ---------------------------------------------------------------------
@@ -836,36 +837,80 @@ def test_the_files_beside_a_trace_file_that_are_not_the_tools_survive(
     assert {one["scope"] for one in tr.read(str(out))}
 
 
-def test_a_primitive_whose_module_is_not_imported_is_left_alone(monkeypatch, tmp_path):
-    (tmp_path / "lazy_prim.py").write_text(
+def library(monkeypatch, tmp_path, name, body):
+    """A module `name` that is importable and counts as a library, not project code."""
+    (tmp_path / f"{name}.py").write_text(
         "import numpy as np\nnp.argsort(np.arange(5.0)[::-1].copy())\n"
-        "def fn(x):\n    return x\n",
+        f"def fn(x):\n    return x\n{body}",
         encoding="utf-8",
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.delitem(sys.modules, "lazy_prim", raising=False)
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(tr, "_LIBRARY", (str(tmp_path), *tr._LIBRARY))
+
+
+def test_a_primitive_is_wrapped_when_its_module_loads_and_the_import_is_not_a_call(
+    monkeypatch, tmp_path
+):
+    library(monkeypatch, tmp_path, "lazy_prim", "")
     monkeypatch.setattr(tr, "PRIMITIVES", ("lazy_prim:fn", *tr.PRIMITIVES))
     with tr.Trace() as trace:
         assert "lazy_prim" not in sys.modules  # entering did not import it
-    assert not trace.calls
+        import lazy_prim  # pylint: disable=import-outside-toplevel,import-error
+
+        assert not trace.calls  # its import-time numpy work is not recorded
+        x = signal(1)
+        lazy_prim.fn(x)
+        lazy_prim.fn(x)
+    assert duplicates_of(trace) == {("lazy_prim:fn", 2)}
+    assert trace.depth() == 0
+    assert not hasattr(lazy_prim.fn, "__redundancy_wrapped__")  # put back
 
 
-def test_importing_what_a_setting_names_is_not_a_traced_call(monkeypatch, tmp_path):
-    (tmp_path / "lazy_pure.py").write_text(
-        "import numpy as np\nnp.argsort(np.arange(5.0)[::-1].copy())\n"
-        "def fn(x):\n    return x\n",
-        encoding="utf-8",
-    )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.delitem(sys.modules, "lazy_pure", raising=False)
+def test_a_name_the_settings_give_is_wrapped_when_its_module_loads(
+    monkeypatch, tmp_path
+):
+    library(monkeypatch, tmp_path, "lazy_pure", "")
     monkeypatch.setenv("REDUNDANCY_PURE", "lazy_pure:fn")
     tr.settings.cache_clear()
     with tr.Trace() as trace:
-        assert "lazy_pure" in sys.modules
-        assert not trace.calls  # its import-time work was not recorded
-        sys.modules["lazy_pure"].fn(signal(1))
+        assert "lazy_pure" not in sys.modules
+        import lazy_pure  # pylint: disable=import-outside-toplevel,import-error
+
+        assert not trace.calls
+        lazy_pure.fn(signal(1))
     assert [one.op for one in trace.calls] == ["lazy_pure:fn"]
-    assert trace.depth() == 0
+
+
+def test_importing_what_the_settings_name_on_demand_is_not_a_call_either(
+    monkeypatch, tmp_path
+):
+    library(monkeypatch, tmp_path, "eager_pure", "")
+    monkeypatch.setenv("REDUNDANCY_PURE", "eager_pure:fn")
+    tr.settings.cache_clear()
+    with tr.Trace() as trace:
+        assert trace.patch_all() == []  # the plugin's post-collection pass
+        assert "eager_pure" in sys.modules
+        assert not trace.calls
+
+
+def test_importing_project_code_is_work_and_is_recorded(monkeypatch, tmp_path):
+    (tmp_path / "proj_import.py").write_text(
+        "import numpy as np\nnp.argsort(np.arange(5.0)[::-1].copy())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "proj_import", raising=False)
+    with tr.Trace() as trace:
+        import proj_import  # pylint: disable=import-outside-toplevel,import-error,unused-import
+    assert [one.op for one in trace.calls] == ["numpy:argsort"]
+
+
+def test_the_import_hook_is_removed_when_the_trace_ends():
+    # pylint: disable=protected-access
+    with tr.Trace():
+        assert tr._HOOK in sys.meta_path
+    assert tr._HOOK not in sys.meta_path
 
 
 def test_pytest_is_not_imported_by_the_tool_itself(tmp_path):
@@ -1167,3 +1212,142 @@ def test_a_method_that_does_not_exist_is_reported(project):
     project.named("Gain.nowhere")
     with tr.Trace() as trace:
         assert trace.patch_all() == ["proj:Gain.nowhere"]
+
+
+# -- the third review ------------------------------------------------------------------------
+
+SCIPY_WORKER = """
+import numpy as np
+import scipy.fft as sfft
+from scipy import signal
+
+def job(seed):
+    x = np.random.default_rng(seed).standard_normal(256)
+    for _ in range(2):
+        sfft.fft(x)
+        signal.welch(x)
+        np.convolve(x, x[:4])
+    return seed
+"""
+
+
+def pool_script():
+    """A parent that traces a spawn pool running `worker.job`, importing `worker` from a path
+    only it knows (so a child can import it only through the spawn's own `sys.path`)."""
+    return """
+import multiprocessing, os, sys
+from concurrent.futures import ProcessPoolExecutor
+sys.path.insert(0, os.environ['WORKER_DIR'])
+import trace_redundancy as tr
+import worker
+
+if __name__ == '__main__':
+    with tr.Trace(output='t.jsonl', children=True) as trace:
+        trace.scope = 'the test'
+        context = multiprocessing.get_context('spawn')
+        with ProcessPoolExecutor(1, mp_context=context) as pool:
+            print(list(pool.map(worker.job, [1])))
+"""
+
+
+def test_a_spawned_child_traces_scipy_it_imports_after_it_starts(tmp_path):
+    (tmp_path / "worker.py").write_text(SCIPY_WORKER, encoding="utf-8")
+    done = run_python(tmp_path, pool_script(), str(TOOLS), WORKER_DIR=str(tmp_path))
+    assert done.returncode == 0, done.stdout + done.stderr
+    ops = {
+        (one["op"], one["calls"])
+        for one in tr.analysis([str(tmp_path / "t.jsonl")])["duplicates"]
+    }
+    assert {
+        ("scipy.fft:fft", 2),
+        ("scipy.signal:welch", 2),
+        ("numpy:convolve", 2),
+    } <= ops
+
+
+def test_a_pure_function_of_a_project_off_the_path_at_start_is_traced_in_a_child(
+    tmp_path,
+):
+    (tmp_path / "worker.py").write_text(WORKER, encoding="utf-8")
+    done = run_python(
+        tmp_path,
+        pool_script(),
+        str(TOOLS),
+        WORKER_DIR=str(tmp_path),
+        REDUNDANCY_PURE="worker:job",
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    calls = tr.read(str(tmp_path / "t.jsonl"))
+    assert "worker:job" in {one["op"] for one in calls}
+
+
+def test_a_child_says_what_it_never_resolved_when_debugging(tmp_path):
+    done = run_python(
+        tmp_path,
+        "print('ok')",
+        str(TOOLS),
+        REDUNDANCY_CHILD_OUTPUT=str(tmp_path / "t.jsonl"),
+        REDUNDANCY_PURE="nowhere:thing",
+        REDUNDANCY_DEBUG="1",
+    )
+    assert done.stdout.strip() == "ok"
+    assert "never resolved in this child: nowhere:thing" in done.stderr
+
+
+class Base:
+    """Holds what a subclass inherits."""
+
+    @staticmethod
+    def stat(values):
+        return values + 1
+
+    @classmethod
+    def klass(cls, values):
+        return values + 2
+
+    def plain(self, values):
+        return values + 3
+
+    @property
+    def prop(self):
+        return 5
+
+    @functools.cached_property
+    def cached(self):
+        return 6
+
+
+class Sub(Base):
+    """Inherits all of it."""
+
+
+def test_inherited_static_and_class_methods_still_work_when_named_on_a_subclass(
+    project,
+):
+    project.Sub = Sub
+    project.named("Sub.stat", "Sub.klass", "Sub.plain")
+    x = signal(60)
+    with tr.Trace() as trace:
+        assert trace.patch_all() == []
+        assert np.array_equal(Sub.stat(x), x + 1)
+        assert np.array_equal(Sub().stat(x), x + 1)
+        assert np.array_equal(Sub.klass(x), x + 2)
+        assert np.array_equal(Sub().klass(x), x + 2)
+        assert np.array_equal(Sub().plain(x), x + 3)
+    assert {one.op for one in trace.calls} == {
+        "proj:Sub.stat",
+        "proj:Sub.klass",
+        "proj:Sub.plain",
+    }
+    assert "stat" not in vars(Sub) and "klass" not in vars(Sub)  # nothing left behind
+    assert isinstance(vars(Base)["stat"], staticmethod)
+
+
+def test_a_property_cannot_be_named_and_the_program_is_left_alone(project):
+    project.Base = Base
+    project.named("Base.prop", "Base.cached", "Base.stat")
+    with tr.Trace() as trace:
+        assert trace.patch_all() == ["proj:Base.prop", "proj:Base.cached"]
+        assert Base().prop == 5
+        assert Base().cached == 6
+        assert Base.stat(np.zeros(2)).tolist() == [1.0, 1.0]

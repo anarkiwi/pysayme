@@ -108,12 +108,17 @@ forwarders = ["transforms.py"]
 
 Under the plugin, a `pure` or `primitives` name that does not resolve stops the run with an
 error, so a mistyped entry cannot silently trace nothing. A built-in primitive that is not
-installed is skipped, and one whose module the run has not imported yet is wrapped once it
-has (the plugin looks again after collection), because importing a module would record its
-import-time work. A name that is configured is imported.
+installed is skipped. A name is wrapped when its module is imported: while a trace is
+entered an import hook wraps what a module holds as soon as it has loaded, and does not
+count a library's import-time work as a call (importing project code is counted: that is
+what the plugin's `collect:` scopes are). A spawned interpreter therefore needs no project
+on its path when it starts, and sees the scipy its job imports later. The hook costs a
+little on every import while a trace is entered. The plugin imports the names the settings
+give after collection, which is where a mistyped one stops the run.
 
-A name may be a method: `pkg.mod:Class.method` replaces it on its class (a static or class
-method stays one; an inherited method is put on the subclass named and removed again). Its
+A name must be a function. A name may be a method: `pkg.mod:Class.method` replaces it on its class (a static or class
+method stays one; an inherited method is put on the subclass named, as the static or class method it is, and
+removed again; a `property` or `cached_property` is refused, as it would stop returning its value). Its
 `self` is keyed by what it holds, if it is a dataclass or a container, so a method of an
 object the key cannot state is counted as unkeyable.
 

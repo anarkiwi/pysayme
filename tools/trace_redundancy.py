@@ -72,6 +72,7 @@ import functools
 import glob
 import hashlib
 import importlib
+import importlib.abc
 import inspect
 import json
 import multiprocessing.util
@@ -513,24 +514,27 @@ class Trace:
         except Exception:  # pylint: disable=broad-exception-caught
             self.errors += 1
 
-    def patch_all(self) -> list[str]:
-        """Wrap every primitive whose module is imported already (importing one here would
-        record its import-time work) and every function the settings name, importing what
-        they name; the names that did not resolve and the settings insist on."""
+    def patch_all(self, load: bool = True) -> list[str]:
+        """Wrap every primitive and every function the settings name whose module is
+        imported, and with `load` import the ones the settings name; the names the settings
+        insist on that did not resolve. What is imported later is wrapped when it loads.
+        """
         insisted = settings()["pure"] + settings()["primitives"]
         held = self.depth()
         self._local.depth = held + 1  # importing a module is not a traced call
         try:
             for spec in PRIMITIVES:
                 _patch(spec, load=False)
-            return [spec for spec in insisted if not _patch(spec)]
+            return [spec for spec in insisted if not _patch(spec, load=load)]
         finally:
             self._local.depth = held
 
     def __enter__(self) -> Trace:
         with _LOCK:
             _STACK.append(self)
-            self.patch_all()
+            if _HOOK not in sys.meta_path:
+                sys.meta_path.insert(0, _HOOK)
+            self.patch_all(load=False)
         if self.children:
             self._env = {
                 name: os.environ.get(name)
@@ -627,8 +631,9 @@ def _wrap(spec: str, original):
 
 def _resolve(spec: str, load: bool):
     """`(owner, name, original)` of ``module:attribute``, where `attribute` may be dotted
-    (``Class.method``); None where it does not resolve, or `load` is off and its module is
-    not imported."""
+    (``Class.method``); None where it does not resolve, where `load` is off and its module
+    is not imported, or where it is not a function (a property, say, which wrapping would
+    turn into a method)."""
     module, attribute = spec.split(":")
     try:
         owner = importlib.import_module(module) if load else sys.modules.get(module)
@@ -637,12 +642,18 @@ def _resolve(spec: str, load: bool):
         *parents, name = attribute.split(".")
         for one in parents:
             owner = getattr(owner, one)
-        # A class keeps a static or class method as the descriptor, not what it unwraps to.
-        original = (
-            vars(owner)[name]
-            if isinstance(owner, type) and name in vars(owner)
-            else getattr(owner, name)
-        )
+        if isinstance(owner, type):
+            # The descriptor as the class holds it, inherited or not: a static or class
+            # method looked up with `getattr` comes back unwrapped.
+            original = inspect.getattr_static(owner, name)
+            if not isinstance(
+                original, (types.FunctionType, staticmethod, classmethod)
+            ):
+                return None
+        else:
+            original = getattr(owner, name)
+            if not callable(original):
+                return None
     except (ImportError, AttributeError):
         return None
     return owner, name, original
@@ -692,6 +703,87 @@ def _restore() -> None:
             setattr(holder, name, original)
     _PATCHED.clear()
     _WRAPPED.clear()
+    if _HOOK in sys.meta_path:
+        sys.meta_path.remove(_HOOK)
+
+
+# -- modules imported while tracing ----------------------------------------------------------
+
+
+def _loaded(name: str) -> None:
+    """Wrap what the settings and `PRIMITIVES` name in module `name`, which just loaded."""
+    trace = _top()
+    held = trace.depth() if trace else 0
+    if trace:
+        trace._local.depth = held + 1  # looking a name up may import a submodule
+    try:
+        for spec in (*PRIMITIVES, *settings()["pure"], *settings()["primitives"]):
+            if spec.split(":")[0] == name:
+                _patch(spec, load=False)
+    finally:
+        if trace:
+            trace._local.depth = held
+
+
+class _Import(importlib.abc.MetaPathFinder):
+    """While a trace is entered, importing a library is not a traced call (importing project
+    code is: that is the work of collection), and a module that holds a name to wrap is
+    wrapped as soon as it has loaded: coverage does not depend on whether the
+    project imported scipy before the trace began, and a spawned interpreter, which starts
+    tracing before the project's imports, sees everything it imports."""
+
+    def __init__(self) -> None:
+        self._finding = threading.local()
+
+    def find_spec(self, fullname, path=None, target=None):
+        """The spec the other finders would give, its loader wrapped."""
+        busy = self._finding.__dict__.setdefault("names", set())
+        if fullname in busy or not _STACK:
+            return None
+        busy.add(fullname)
+        try:
+            for finder in sys.meta_path:
+                find = getattr(finder, "find_spec", None)
+                if finder is self or find is None:
+                    continue
+                spec = find(fullname, path, target)
+                if spec is not None:
+                    self._wrap(spec)
+                    return spec
+        finally:
+            busy.discard(fullname)
+        return None
+
+    @staticmethod
+    def _wrap(spec) -> None:
+        loader = spec.loader
+        execute = getattr(loader, "exec_module", None)
+        if execute is None or getattr(execute, "__redundancy_wrapped__", None):
+            return
+
+        quiet = not _project(spec.origin or "")
+
+        def exec_module(module):
+            trace = _top()
+            held = trace.depth() if trace else 0
+            if trace and quiet:
+                trace._local.depth = held + 1
+            try:
+                execute(module)
+            finally:
+                if trace:
+                    trace._local.depth = held
+            if _STACK:
+                _loaded(module.__name__)
+
+        exec_module.__redundancy_wrapped__ = execute
+        try:
+            loader.exec_module = exec_module
+        except AttributeError:  # a loader that takes no attribute is left alone
+            pass
+
+
+_HOOK = _Import()
 
 
 # -- numba --------------------------------------------------------------------------------------
@@ -766,9 +858,25 @@ def start_child() -> None:
     trace._scope = os.environ.get("REDUNDANCY_SCOPE", "-")
     trace._tag = os.environ.get("REDUNDANCY_TAG", "")
     trace.__enter__()  # pylint: disable=unnecessary-dunder-call
+
     # `multiprocessing` workers leave through `os._exit`, which skips `atexit`.
-    multiprocessing.util.Finalize(None, trace.dump, exitpriority=100)
-    atexit.register(trace.dump)
+    def leave() -> None:
+        trace.dump()
+        if os.environ.get("REDUNDANCY_DEBUG"):
+            lost = [
+                spec
+                for spec in settings()["pure"] + settings()["primitives"]
+                if spec not in _WRAPPED
+            ]
+            if lost:
+                print(
+                    "trace_redundancy: never resolved in this child: "
+                    + ", ".join(lost),
+                    file=sys.stderr,
+                )
+
+    multiprocessing.util.Finalize(None, leave, exitpriority=100)
+    atexit.register(leave)
 
 
 # -- the report -------------------------------------------------------------------------------
@@ -999,7 +1107,7 @@ def pytest_collection_finish(session) -> None:
             import pytest  # pylint: disable=import-outside-toplevel
 
             pytest.exit(
-                "[tool.trace_redundancy] names that do not resolve: "
+                "[tool.trace_redundancy] names that do not resolve to a function: "
                 + ", ".join(missing),
                 returncode=4,
             )
