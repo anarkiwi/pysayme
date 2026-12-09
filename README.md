@@ -118,6 +118,7 @@ distributions that require the project, are never indexed. See
 
 - [docs/design.md](docs/design.md): how matching works
 - [docs/validation.md](docs/validation.md): results on real projects
+- [docs/trace.md](docs/trace.md): tracing a run for repeated computation
 - [docs/releasing.md](docs/releasing.md): CI and PyPI publishing
 
 ## License

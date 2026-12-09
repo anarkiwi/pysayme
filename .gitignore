@@ -7,3 +7,6 @@ __pycache__/
 coverage.xml
 dist/
 build/
+
+# trace_redundancy output
+redundancy-trace.jsonl
