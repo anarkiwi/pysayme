@@ -71,7 +71,7 @@ parallel = true
 source-roots = ["src"]
 
 [tool.pylint.design]
-max-attributes = 40
+max-attributes = 50
 
 [tool.pylint."messages control"]
 disable = ["missing-function-docstring", "too-many-arguments", "too-many-positional-arguments", "too-many-locals"]

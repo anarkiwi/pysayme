@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import collections
+import json
+import os
+import subprocess
 import sys
+import tempfile
+import time
 
 from . import __version__, advise, gate, semantic, sources, vectorize
 from .config import load_config
@@ -56,6 +62,13 @@ def parser():
         action="store_true",
         default=None,
         help="also report pure-Python loops that numpy would do faster",
+    )
+    c.add_argument(
+        "--trace",
+        action="store_true",
+        default=None,
+        help="also run the tests traced and fail on computation repeated on "
+        "identical input (also on with trace = true)",
     )
     c.add_argument("--all", action="store_true", help="include allowlisted matches")
     d = sub.add_parser("advise", help="rank loops worth refactoring (never fails)")
@@ -130,6 +143,122 @@ def _vectorize(a):
     return 0 if result.ok else 1
 
 
+#: Lines of a traced run's output shown when it could not be judged.
+TAIL = 40
+#: Failed or errored tests of a traced run named.
+NAMED = 20
+
+
+def trace_command(cfg, result):
+    """The pytest command that traces `cfg`'s tests and writes the judgement to
+    `result`. pysayme's plugin is loaded by module, so a project that turns it off
+    by name in its addopts is still traced."""
+    return [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-p",
+        "no:pysayme",
+        "-p",
+        "pysayme.plugin",
+        "-p",
+        "no:randomly",
+        "--pysayme-trace-only",
+        "--pysayme-trace-result",
+        result,
+        *cfg.trace_pytest_args,
+    ]
+
+
+def _run(command, cwd):
+    """(exit code, last TAIL lines) of `command`, its output streamed to stderr."""
+    tail = collections.deque(maxlen=TAIL)
+    with subprocess.Popen(
+        command,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ) as proc:
+        for line in proc.stdout:
+            sys.stderr.write(line)
+            tail.append(line)
+    return proc.returncode, "".join(tail)
+
+
+def traced(cfg):
+    """The judgement of `cfg`'s tests run traced, as written by the plugin: a dict
+    with ``result`` (a gate.Result), ``passed``, ``failed`` and ``errors``; None when
+    pytest wrote none."""
+    with tempfile.TemporaryDirectory(prefix="pysayme-trace-") as tmp:
+        path = os.path.join(tmp, "result.json")
+        command = trace_command(cfg, path)
+        print(
+            f"pysayme: tracing tests in {cfg.base}: {' '.join(command[1:])}",
+            file=sys.stderr,
+            flush=True,
+        )
+        start = time.monotonic()
+        code, tail = _run(command, cfg.base)
+        print(
+            f"pysayme: traced run exited {code} in {time.monotonic() - start:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            print(
+                f"pysayme: the traced test run wrote no judgement; its output ended:\n"
+                f"{tail}",
+                file=sys.stderr,
+            )
+            return None
+    data["result"] = gate.Result(**data["result"])
+    return data
+
+
+def _failures(data):
+    """Lines naming a traced run's failed and errored tests, or []."""
+    bad = data["failed"] + data["errors"]
+    if not bad:
+        return []
+    out = [
+        f"traced test run: {len(data['failed'])} failed, {len(data['errors'])} "
+        f"errors (fix them, then trace again):"
+    ]
+    out += [f"  {one}" for one in bad[:NAMED]]
+    if len(bad) > NAMED:
+        out.append(f"  ... and {len(bad) - NAMED} more")
+    return out
+
+
+def _check(a, cfg):
+    """``pysayme check``: the static gate, and with --trace or trace = true the
+    traced run's; exit 1 if either fails, 2 if the traced run cannot be judged."""
+    result = gate.check(cfg)
+    run = None
+    if a.trace or cfg.trace:
+        run = traced(cfg)
+        if run is None:
+            return 2
+    results = [result] + ([run["result"]] if run else [])
+    for res in results:
+        for line in sorted((res.found if a.all else res.new).values()):
+            print(line)
+    if run and run["result"].new:
+        print("\n" + gate.TRACE_HOW)
+    for res in results:
+        problems = str(res.problems())
+        if problems:
+            print(problems)
+    failures = _failures(run) if run else []
+    for line in failures:
+        print(line)
+    return 0 if all(res.ok for res in results) and not failures else 1
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] not in COMMANDS + ("-h", "--help", "--version"):
@@ -160,14 +289,7 @@ def main(argv=None):
                 for score, lk in hits:
                     print(f"  {score:.2f} {lk}")
         return 0
-    result = gate.check(cfg)
-    shown = result.found if a.all else result.new
-    for line in sorted(shown.values()):
-        print(line)
-    problems = str(result.problems())
-    if problems:
-        print(problems)
-    return 0 if result.ok else 1
+    return _check(a, cfg)
 
 
 if __name__ == "__main__":

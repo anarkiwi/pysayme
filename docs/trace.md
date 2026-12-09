@@ -1,51 +1,102 @@
 # Tracing repeated computation
 
-pysayme's checks are static: they find code that duplicates other code. A function can
-also be called twice on the same input, and then the work is done twice whether or not
-any line of it is copied. `tools/trace_redundancy.py` finds that by running the project
-and recording what it computes.
-
-It is a development tool beside the other tools under `tools/`. It is not part of the
-gate, it changes nothing in `src/pysayme`, and a trace slows the run it measures.
+pysayme's static checks find code that duplicates other code. A function can also be
+called twice on the same input, and then the work is done twice whether or not any line
+of it is copied. The trace gate finds that by running the project's tests and recording
+what they compute. It is opt-in: a trace digests every traced array in full and slows the
+run it measures.
 
 ## Use
 
-As a pytest plugin, one trace file for the run:
+Turn it on in `pyproject.toml`, or per run:
 
-```
-PYTHONPATH=tools python -m pytest -p trace_redundancy --no-cov
-python tools/trace_redundancy.py report redundancy-trace.jsonl --top 25
-```
-
-The plugin clears the trace files it wrote (`file`, `file.gw<N>`, `file.child-<pid>`, and
-nothing else that shares the name) when it starts, so a second run does not double the
-first. Under xdist each worker writes `redundancy-trace.jsonl.<worker>`, and `report` reads the
-file and every `file.*` beside it, so `-n auto` works. Around any code:
-
-```python
-import trace_redundancy
-
-with trace_redundancy.Trace() as trace:
-    work()
-trace.dump("trace.jsonl")
+```toml
+[tool.pysayme]
+trace = true
 ```
 
-`report` takes several files and `--json` for the analysed rows, so two traces can be
-compared before and after a change, or a gate can read the repeated time.
+```
+pytest                          # with trace = true: a full run traces and is judged
+pytest --pysayme-trace          # trace this run whatever the config says
+pysayme check --trace           # static check, then the tests traced in a subprocess
+```
+
+Under pytest, tracing follows the gate: it runs on a full run of a project with a
+`[tool.pysayme]` table, or with `--pysayme`, and never with `--no-pysayme`; then
+`trace = true` or `--pysayme-trace` turns it on. Tracing starts in `pytest_configure`,
+before test modules are imported. At the end of the session the process that saw every
+test (the xdist controller, or the only process) reads every trace file, judges it against
+the allowlist, prints a `pysayme trace` section in the terminal summary and fails the
+session's exit status. It writes progress lines to stderr. pysayme's own static gate item
+is not traced.
+
+`pysayme check --trace` (or `check` with `trace = true`) runs the static check and then
+`python -m pytest --pysayme-trace-only ... <trace-pytest-args>` in the pyproject's
+directory, streaming its output to stderr. Trace findings print with the static findings
+and trace allowlist problems with the other problems; `check` exits 1 if either fails, 1
+if any traced test failed or errored (up to 20 are named), and 2 if pytest wrote no
+judgement (its output's tail is printed). `--pysayme-trace-only` traces even with
+`--no-pysayme` in `addopts`, does not collect the static gate item, and writes the
+judgement as JSON to `--pysayme-trace-result PATH`.
+
+## Findings and the allowlist
+
+A finding is a group of calls in one test (one scope) with the same op, the same
+parameters and identical input bytes, whose input is at least `trace-min-bytes` (4096)
+bytes. Unkeyable calls, calls on constant input, and calls with no project frame on the
+stack (a library's own work) are never findings. One call of each group is the original
+(the first by function and call path), and each other call is a repeat. A repeat's key
+names the innermost project function that made it, after skipping forwarders, and the op:
+
+```
+repeat:<path>:<qualname> -> <op>
+```
+
+`<path>` is relative to the pyproject's directory, and `<qualname>` is the function's
+qualified name (`test_x.<locals>.helper`, `Model.fit`), not a line, so an entry does not go
+stale when unrelated lines move. Findings with one key are folded across tests. Each line
+names the function, the op, the repeated calls, the tests, the repeated time (also as a
+share of all traced time; information only), up to three call paths and the key:
+
+```
+src/app/dsp.py:smooth repeats numpy:convolve on identical input: 3 repeated calls in 2 tests (12.3 ms, 4.1% of traced time; information only) via src/app/dsp.py:8<tests/test_dsp.py:12 | ... [repeat:src/app/dsp.py:smooth -> numpy:convolve]
+```
+
+Call it once and reuse the result, or cache it. A deliberate repeat goes in
+`[tool.pysayme.allow]` with a reason, as other keys do:
+
+```toml
+[tool.pysayme.allow]
+"repeat:src/app/dsp.py:smooth -> numpy:convolve" = "each sensor smooths its own copy"
+"repeat:tests/test_dsp.py:test_stable -> numpy.fft:fft" = {reason = "checks determinism", until = "numpy>=3"}
+```
+
+- an unallowed finding fails;
+- an allowed `repeat:` key that did not repeat at all in the traced run (at any size) is
+  stale and fails, so the list only shrinks;
+- an entry without a reason fails, `until` works as for other keys, and a `claim` on a
+  `repeat:` key is an error.
+
+Pass or fail never depends on time: timings vary between machines, so they are reported
+and never compared. The static gate ignores `repeat:` entries, and a run that did not trace
+does not judge them.
+
+The shared and siblings sections (below) are printed as notices and never fail.
 
 ## What it records
 
-While a `Trace` is entered it wraps the numpy and scipy primitives that cost something
-(`trace_redundancy.PRIMITIVES`: convolutions and correlations, the FFTs, resampling,
+While a trace is entered it wraps the numpy and scipy primitives that cost something
+(`pysayme.trace.PRIMITIVES`: convolutions and correlations, the FFTs, resampling,
 filters, order statistics such as `median` and `sort`, `einsum`, `ndimage` filters and
 others) and the functions the settings name. For each call it keeps the op, a key for each
-argument, the nearest three project frames, the process and the wall time. A traced call
-made inside a traced call, on the same thread, is the outer call's work.
+argument, the nearest three project frames, the innermost project function, the process
+and the wall time. A traced call made inside a traced call, on the same thread, is the
+outer call's work. pysayme's own files are never project frames.
 
-A run is the unit: one test under the plugin, or one `with Trace()` block. Under the plugin
-collection has a scope of its own (`collect:<module>`), so work done at import is not one
-pseudo-run with everything else, and a module- or session-scoped fixture has one too
-(`fixture:<name>`), so its work is not counted toward whichever test needed it first.
+A test is the unit. Collection has a scope of its own (`collect:<module>`), so work done
+at import is not one pseudo-run with everything else, and a module- or session-scoped
+fixture has one too (`fixture:<name>`), so its work is not counted toward whichever test
+needed it first.
 
 ### The key
 
@@ -62,114 +113,128 @@ A call is keyed by its signature, with defaults applied, so `fft(x, 8)`, `fft(x,
 An argument that has no value to read (an object with only a default `repr`, an object
 array, a device tensor whose `__array__` cannot copy to the host) makes the whole call
 **unkeyable**: it is counted, and left out of duplicates and siblings, so it can neither
-hide a repeat nor invent one. The report states how many calls were unkeyable.
+hide a repeat nor invent one.
 
 Arguments are keyed *before* the call, so a function that overwrites its input is keyed by
-what it was given, and the hashing is not part of the call's time. `out`,
-`overwrite_*`, `workers` and `check_finite` change where a result goes or how it is
-computed, not what it is, so they are not part of the key (the `ignore` setting adds more)
-and `fft(x, overwrite_x=True)` and `fft(x)` are one repeated call. A constant array (zeros, a DC level) repeats
-by coincidence and is left out. Nothing the key does can raise into the traced code: a
-failure to key makes the call unkeyable, and a failure to record is counted in
-`Trace.errors`.
+what it was given, and the hashing is not part of the call's time. `out`, `overwrite_*`,
+`workers` and `check_finite` change where a result goes or how it is computed, not what it
+is, so they are not part of the key (`trace-ignore` adds more) and
+`fft(x, overwrite_x=True)` and `fft(x)` are one repeated call. A constant array (zeros, a
+DC level) repeats by coincidence and is left out. Nothing the key does can raise into the
+traced code: a failure to key makes the call unkeyable, and a failure to record is counted
+in `Trace.errors`.
 
 ## The report
 
+The trace files stay in `trace-output` after the run. The full report reads them:
+
+```
+python -m pysayme.trace report .pysayme/trace.jsonl --top 25 [--json]
+```
+
 | Section | Meaning |
 |---|---|
-| duplicates | the same op, parameters and input bytes more than once in a run, ranked by the time of every call after the first; call once, or cache |
+| duplicates | the same op, parameters and input bytes more than once in a run, ranked by the time of every call after the first, with that time's share of all traced time |
 | shared | duplicates made under more than one `Trace.tag`; set `trace.tag` to the consumer that is running (a sensor, a pass) and work several consumers repeat shows as one row |
 | siblings | the same op on the same input bytes under different parameters, such as one signal transformed at two sizes; not mergeable as they stand, but one lower-level product may feed both |
 
-Each row names the call path, innermost first: `a.py:9<b.py:4<c.py:7`. Rows from different
-tests with the same op, parameters and sites are folded, so a pattern seen in many tests
-ranks above a one-off.
+Each row names the call path, innermost first: `a.py:9<b.py:4<c.py:7`. `report` takes
+several files, and reads each file's `.gw<N>` and `.child-<pid>` companions.
+
+Around any code:
+
+```python
+from pysayme import trace
+
+with trace.Trace() as t:
+    work()
+t.dump("trace.jsonl")
+```
+
+`tools/trace_redundancy.py` is the same module under its old name
+(`PYTHONPATH=tools pytest -p trace_redundancy`, `python tools/trace_redundancy.py report
+...`): that plugin traces every run and does not judge it.
 
 ## Settings
 
-`[tool.trace_redundancy]` in `pyproject.toml`. An environment variable overrides its key.
-An unknown key is an error.
+The `trace-*` keys of `[tool.pysayme]` (see the README's configuration table). An
+environment variable overrides each recording key, which is also how a traced process
+hands its settings to the interpreters it spawns.
 
 | Key | Variable | Meaning |
 |---|---|---|
-| `pure` | `REDUNDANCY_PURE` | `module:function` to record: functions that are pure in their arguments (comma separated in the variable) |
-| `primitives` | `REDUNDANCY_PRIMITIVES` | more `module:function` to record, beside the built-in list; any function works, not only project code |
-| `forwarders` | `REDUNDANCY_FORWARDERS` | file names of project modules that only forward to a primitive; a call site skips them and names their caller |
-| `ignore` | `REDUNDANCY_IGNORE` | more argument names to leave out of every key, beside `out`, `workers`, `check_finite` and `overwrite_*` |
-| `output` | `REDUNDANCY_TRACE` | the file the plugin writes; `redundancy-trace.jsonl` |
-| `children` | `REDUNDANCY_CHILDREN` | trace the interpreters a traced process spawns; `true` (`0` turns it off) |
+| `trace-pure` | `REDUNDANCY_PURE` | `module:function` to record: functions that are pure in their arguments (comma separated in the variable) |
+| `trace-primitives` | `REDUNDANCY_PRIMITIVES` | more `module:function` to record, beside the built-in list; any function works, not only project code |
+| `trace-forwarders` | `REDUNDANCY_FORWARDERS` | file names of project modules that only forward to a primitive; a call site and a key skip them and name their caller |
+| `trace-ignore` | `REDUNDANCY_IGNORE` | more argument names to leave out of every key |
+| `trace-output` | `REDUNDANCY_TRACE` | the trace file, relative to the pyproject's directory; `.pysayme/trace.jsonl` |
+| `trace-children` | `REDUNDANCY_CHILDREN` | trace the interpreters a traced process spawns; `true` (`0` turns it off) |
 
-```toml
-[tool.trace_redundancy]
-pure = ["myproject.dsp:taps"]
-primitives = ["myproject.dsp:heavy_filter"]
-forwarders = ["transforms.py"]
-```
-
-Under the plugin, a `pure` or `primitives` name that does not resolve stops the run with an
+A `trace-pure` or `trace-primitives` name that does not resolve stops the run with an
 error, so a mistyped entry cannot silently trace nothing. A built-in primitive that is not
 installed is skipped. A name is wrapped when its module is imported: while a trace is
 entered an import hook wraps what a module holds as soon as it has loaded, and does not
 count a library's import-time work as a call (importing project code is counted: that is
-what the plugin's `collect:` scopes are). A spawned interpreter therefore needs no project
-on its path when it starts, and sees the scipy its job imports later. The hook costs a
-little on every import while a trace is entered. It changes no loader: each load goes through
-a stand-in for that one load, so nothing is left on a shared loader (a builtin importer,
-pytest's assertion rewriter) when the trace ends, and each module is judged library or
-project on its own. The plugin imports the names the settings
-give after collection, which is where a mistyped one stops the run.
+what the `collect:` scopes are). A spawned interpreter therefore needs no project on its
+path when it starts, and sees the scipy its job imports later. The hook changes no loader:
+each load goes through a stand-in for that one load, so nothing is left on a shared loader
+(a builtin importer, pytest's assertion rewriter) when the trace ends.
 
-A name must be a function. A name may be a method: `pkg.mod:Class.method` replaces it on its class (a static or class
-method stays one; an inherited method is put on the subclass named, as the static or class method it is, and
-removed again; a `property` or `cached_property` is refused, as it would stop returning its value). Its
-`self` is keyed by what it holds, if it is a dataclass or a container, so a method of an
-object the key cannot state is counted as unkeyable.
+A name must be a function. A name may be a method: `pkg.mod:Class.method` replaces it on
+its class (a static or class method stays one; an inherited method is put on the subclass
+named and removed again; a `property` or `cached_property` is refused). Its `self` is
+keyed by what it holds, if it is a dataclass or a container, so a method of an object the
+key cannot state is unkeyable. A function memoised with `functools.lru_cache` is recorded
+beneath its cache: a hit does no work and is not a call.
 
-A function memoised with `functools.lru_cache` is recorded beneath its cache: a hit does no work and is not a call, and only a miss is, so a repeat that shows
-up is a miss that did the same work again (a cache that was cleared or is too small).
+The run clears the files it writes (`file`, `file.gw<N>`, `file.child-<pid>`, and nothing
+else that shares the name) when it starts, so a second run does not double the first.
 
 ## Spawned interpreters and threads
 
-Threads are traced independently. A worker process is a fresh interpreter, so a `Trace`
-entered with `children=True` (the plugin's default) puts `tools/` on `PYTHONPATH` and sets
-`REDUNDANCY_CHILD_OUTPUT`, and `tools/sitecustomize.py` starts a trace in any Python the
-process then starts, including a `ProcessPoolExecutor` under the `spawn` start method. Each
-child writes `output.child-<pid>` (as an absolute path, whatever its working directory)
-every 1000 calls or 5 seconds and when it exits, so a worker that is killed loses little.
-The parent's settings go to the child as `REDUNDANCY_*` variables; a child does not read the
-`pyproject.toml` of its own working directory.
+Threads are traced independently. A worker process is a fresh interpreter, so a traced
+process (with `trace-children`, the default) puts `pysayme/_child`, which holds only a
+`sitecustomize.py`, on `PYTHONPATH` and sets `REDUNDANCY_CHILD_OUTPUT`; any Python it then
+starts, including a `ProcessPoolExecutor` under the `spawn` start method, starts a trace
+before it imports the project. The child loads `pysayme/trace.py` without the rest of
+pysayme, and imports numpy and not pytest. Each child writes `output.child-<pid>` (as an
+absolute path, whatever its working directory) every 1000 calls or 5 seconds and when it
+exits, so a worker that is killed loses little. A child does not read the `pyproject.toml`
+of its own working directory, and names functions relative to the parent's project.
 
 Tracing never makes another program fail. A child that cannot trace (no numpy, a fault)
-runs untraced and prints nothing, unless `REDUNDANCY_DEBUG` is set. It does import numpy and
-this module at start-up, and not pytest. Set `children = false` to leave every subprocess
-alone. A child
-takes the scope and tag the parent had when it was started, so a pool created once keeps
-them for its life. A `sitecustomize` the tool shadows still runs.
+runs untraced and prints nothing, unless `REDUNDANCY_DEBUG` is set. Set
+`trace-children = false` to leave every subprocess alone. A child takes the scope and tag
+the parent had when it was started, so a pool created once keeps them for its life. A
+`sitecustomize` the tracer shadows still runs.
+
+Under xdist each worker writes `output.gw<N>` and writes everything it holds in
+`pytest_sessionfinish`, before xdist reports the worker finished, so the controller reads
+complete files.
 
 ## Numba kernels
 
-`REDUNDANCY_NO_JIT=1`, or `trace_redundancy.no_jit()` before the project is imported, sets
+`REDUNDANCY_NO_JIT=1`, or `pysayme.trace.no_jit()` before the project is imported, sets
 `NUMBA_DISABLE_JIT` and replaces `numba.njit` and `numba.jit` so each kernel is the plain
-function behind a recorder: the report then sees a kernel run twice on the same bytes, and
-the numpy calls inside it are the kernel's, not separate ops. A kernel is named by its
-module and qualified name. `vectorize`, `guvectorize`, `stencil` and `cfunc` are not
-replaced, and a kernel that was compiled before `no_jit()` ran is not recorded: entering a
-`Trace` warns of any it finds.
+function behind a recorder: a kernel run twice on the same bytes is seen, and the numpy
+calls inside it are the kernel's, not separate ops. A kernel is named by its module and
+qualified name. `vectorize`, `guvectorize`, `stencil` and `cfunc` are not replaced, and a
+kernel that was compiled before `no_jit()` ran is not recorded: entering a trace warns of
+any it finds.
 
-Kernels run at interpreter speed in this mode, so a pass can take a hundred times as long.
-Counts are meaningful and times are not: a kernel's share of the traced time is not its
-jitted cost, least of all for `parallel=True` kernels, whose `prange` runs serially.
+Kernels run at interpreter speed in this mode. Counts are meaningful and times are not: a
+kernel's share of the traced time is not its jitted cost, least of all for
+`parallel=True` kernels, whose `prange` runs serially.
 
 ## Limits
 
 - It sees the wrapped primitives, the named functions and numba kernels. Work in other
   compiled extensions is invisible.
-- A repeat is found only if a run makes it; the static passes find what no run reaches.
+- A repeat is found only if a test makes it; the static passes find what no run reaches.
 - Equal bytes are not always equal work to remove: whether two calls may merge depends on
-  the project's own rules, such as bit-exact outputs, which the trace cannot know.
-- Arrays are digested in full, so a trace is a measurement run and never a default. An
-  object that is only a default `repr` cannot be keyed, so a method called on one is
-  unkeyable.
+  the project's own rules, such as bit-exact outputs, which the trace cannot know. That is
+  what an allowlist reason records.
+- Arrays are digested in full, so a trace is a measurement run and never a default.
 - While a module executes under a trace, its `__loader__` is a stand-in, so
   `isinstance(__loader__, SourceFileLoader)` is false at import time (and `pkg_resources`'
   type-keyed provider lookup falls back to its default). `importlib.resources`,

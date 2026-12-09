@@ -14,10 +14,17 @@ from packaging.version import InvalidVersion, Version
 
 from . import config, extract, sources
 from .behaviour import importable
+from .trace import REPEAT
 
 CLAIMS = ("downstream", "optional-extra", "parity", "reference")
 KEYS = frozenset(("reason", "claim", "until"))
 _FLOORS = (">=", "==", "~=", "===", ">")
+
+
+def repeat(key):
+    """Whether allowlist `key` names computation a traced run repeated
+    (``repeat:path:qualname -> op``) rather than duplicated code."""
+    return key.startswith(REPEAT)
 
 
 def reason(entry):
@@ -26,8 +33,8 @@ def reason(entry):
     return text.strip() if isinstance(text, str) else ""
 
 
-def malformed(entry):
-    """Why an allowlist value is not a reason or a valid table, or None."""
+def malformed(entry, key=""):
+    """Why an allowlist value (of `key`) is not a reason or a valid table, or None."""
     if isinstance(entry, str):
         return None
     if not isinstance(entry, dict):
@@ -36,14 +43,25 @@ def malformed(entry):
     if unknown:
         return f"unknown key(s) {', '.join(unknown)}; use {', '.join(sorted(KEYS))}"
     claim = entry.get("claim")
-    if claim is not None and claim not in CLAIMS:
-        return f"unknown claim {claim!r}; use one of {', '.join(CLAIMS)}"
+    if claim is not None:
+        bad = _claimed(claim, key)
+        if bad:
+            return bad
     until = entry.get("until")
     if until is not None:
         try:
             Requirement(until)
         except (InvalidRequirement, TypeError):
             return f"until {until!r} is not a requirement such as 'numpy>=2'"
+    return None
+
+
+def _claimed(claim, key):
+    """Why `claim` cannot be made of `key`, or None."""
+    if repeat(key):
+        return f"claim {claim!r} cannot apply to a {REPEAT} key; give only a reason"
+    if claim not in CLAIMS:
+        return f"unknown claim {claim!r}; use one of {', '.join(CLAIMS)}"
     return None
 
 
@@ -61,7 +79,7 @@ def floor(req):
 
 
 def _sides(key):
-    left, _, right = key.partition(" -> ")
+    left, _, right = key.removeprefix(REPEAT).partition(" -> ")
     return left, right
 
 
@@ -85,7 +103,7 @@ class Verifier:
         out = []
         if entry.get("until") is not None:
             out += self._until(Requirement(entry["until"]))
-        claim = entry.get("claim")
+        claim = None if repeat(key) else entry.get("claim")
         if found and claim in ("downstream", "optional-extra"):
             out += self._dependency(key, claim)
         elif found and claim == "reference":

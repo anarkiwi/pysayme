@@ -3,7 +3,7 @@
 import pytest
 
 from conftest import KEYS, UNRELATED
-from pysayme import Config, behaviour, check, load_config, report, runtime
+from pysayme import Config, behaviour, check, gate, load_config, report, runtime
 from pysayme.cli import main
 
 
@@ -204,3 +204,39 @@ def test_problems_keep_notices():
     )
     assert res.narrowing == ['ignore-dists "py65"']
     assert 'ignore-dists "py65"' in str(res.problems())
+
+
+def traced_call(func, scope, inputs, tag="", params=""):
+    return {
+        "op": "numpy:fft",
+        "params": params,
+        "inputs": inputs,
+        "site": f"{func}:1",
+        "func": func,
+        "pid": 1,
+        "seconds": 0.01,
+        "scope": scope,
+        "nbytes": 1 << 13,
+        "tag": tag,
+        "unkeyable": False,
+    }
+
+
+def test_check_trace_judges_repeat_entries_only():
+    calls = [
+        traced_call("a.py:f", "t1", ["x"], "one"),
+        traced_call("a.py:f", "t1", ["x"], "two"),
+        traced_call("a.py:g", "t2", ["y"], params="n=8"),
+        traced_call("a.py:g", "t2", ["y"], params="n=9"),
+    ]
+    allow = {"repeat:b.py:h -> numpy:fft": "old", "src/a.py:f -> numpy:f": "static"}
+    res = gate.check_trace(Config(allow=allow), calls)
+    assert list(res.new) == ["repeat:a.py:f -> numpy:fft"]
+    assert res.stale == ["repeat:b.py:h -> numpy:fft"] and not res.ok
+    text = str(res)
+    assert gate.TRACE_HOW in text and gate.HOW not in text
+    assert "== shared" in text and "== siblings" in text
+    problems = str(res.problems())
+    assert "a.py:f repeats" not in problems and "== siblings" in problems
+    allow = {"repeat:a.py:f -> numpy:fft": "deliberate"}
+    assert gate.check_trace(Config(allow=allow), calls).ok
