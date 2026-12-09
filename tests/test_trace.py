@@ -1878,6 +1878,25 @@ def test_without_a_free_tool_id_repeats_keep_the_innermost_key(attributed, fresh
     assert tr._MONITOR["tool"] is None  # pylint: disable=protected-access
 
 
+def test_the_debugger_and_coverage_tool_ids_are_never_taken():
+    # pylint: disable=protected-access
+    before = {tool: sys.monitoring.get_tool(tool) for tool in (0, 1)}
+    held = []
+    for tool in range(2, 6):
+        try:
+            sys.monitoring.use_tool_id(tool, "occupied")
+        except ValueError:
+            continue
+        held.append(tool)
+    try:
+        with tr.Trace():
+            assert tr._MONITOR["tool"] is None
+            assert {t: sys.monitoring.get_tool(t) for t in (0, 1)} == before
+    finally:
+        for tool in held:
+            sys.monitoring.free_tool_id(tool)
+
+
 def test_the_tool_id_is_held_only_while_a_trace_is_entered():
     # pylint: disable=protected-access
     with tr.Trace():

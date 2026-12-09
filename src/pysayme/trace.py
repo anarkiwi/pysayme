@@ -210,8 +210,10 @@ _WRAPPED: dict[str, object] = {}
 _INHERITED = object()
 #: The ``sys.monitoring`` tool id held while a trace is entered, or None.
 _MONITOR: dict = {"tool": None}
-#: Tool ids tried in turn: those CPython assigns to no one first.
-_TOOL_IDS = (3, 4, 2, 5, 0, 1)
+#: Tool ids tried in turn: those CPython assigns to no one, then the profiler's and the
+#: optimizer's. The debugger's (0) and coverage's (1) are never taken, so a traced run
+#: leaves pdb and coverage free to register.
+_TOOL_IDS = (3, 4, 2, 5)
 #: The serial of each invocation of a project function: its ``id(frame)`` on each thread.
 _INVOKED = threading.local()
 _SERIALS = itertools.count(1)
