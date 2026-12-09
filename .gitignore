@@ -8,5 +8,5 @@ coverage.xml
 dist/
 build/
 
-# trace_redundancy output
-redundancy-trace.jsonl
+# trace output
+.pysayme/

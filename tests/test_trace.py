@@ -1,7 +1,7 @@
 """The redundancy tracer: repeats on identical bytes are found; what it cannot key, what it
 should not count and what must not break the traced code are not."""
 
-# One file for one tool, so that its fixtures are shared.
+# One file for one module, so that its fixtures are shared.
 # pylint: disable=too-many-lines
 
 import dataclasses
@@ -22,15 +22,24 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-TOOLS = Path(__file__).resolve().parents[1] / "tools"
-sys.path.insert(0, str(TOOLS))
+from pysayme import trace as tr
 
-# pylint: disable=wrong-import-position,wrong-import-order,import-error
-import trace_redundancy as tr
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+CHILD = Path(tr.__file__).resolve().parent / "_child"
 
 pytest_plugins = ["pytester"]
 
-SETTINGS = ("PURE", "PRIMITIVES", "FORWARDERS", "IGNORE", "TRACE", "CHILDREN", "NO_JIT")
+SETTINGS = (
+    "PURE",
+    "PRIMITIVES",
+    "FORWARDERS",
+    "IGNORE",
+    "TRACE",
+    "CHILDREN",
+    "NO_JIT",
+    "BASE",
+    "CHILD_OUTPUT",
+)
 
 
 @pytest.fixture(name="fresh", autouse=True)
@@ -40,9 +49,9 @@ def fixture_fresh(monkeypatch, tmp_path):
     for name in SETTINGS:
         monkeypatch.delenv(f"REDUNDANCY_{name}", raising=False)
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)  # this run is not a worker
-    tr.settings.cache_clear()
+    tr.use("pyproject.toml")
     yield tmp_path
-    tr.settings.cache_clear()
+    tr.use("pyproject.toml")
 
 
 def calls_of(trace):
@@ -476,36 +485,41 @@ def test_a_kernel_compiled_before_no_jit_is_warned_of(monkeypatch):
 # -- settings -------------------------------------------------------------------------------
 
 
-def test_settings_default_to_nothing_named():
+def test_settings_default_to_nothing_named(fresh):
     assert tr.settings() == {
         "pure": (),
         "primitives": (),
         "forwarders": (),
         "ignore": (),
-        "output": tr.OUTPUT,
+        "output": str(fresh / ".pysayme" / "trace.jsonl"),
         "children": True,
+        "base": str(fresh),
     }
 
 
 def test_settings_come_from_pyproject_and_the_environment_overrides_them(
     fresh, monkeypatch
 ):
-    (fresh / "pyproject.toml").write_text(
-        "[tool.trace_redundancy]\n"
-        'pure = ["pkg.mod:taps"]\n'
-        'primitives = ["pkg.mod:slow"]\n'
-        'forwarders = ["backend.py"]\n'
-        'output = "from-file.jsonl"\n'
-        "children = false\n",
+    (fresh / "sub").mkdir()
+    (fresh / "sub" / "pyproject.toml").write_text(
+        "[tool.pysayme]\n"
+        "roots = ['.']\n"
+        'trace-pure = ["pkg.mod:taps"]\n'
+        'trace-primitives = ["pkg.mod:slow"]\n'
+        'trace-forwarders = ["backend.py"]\n'
+        'trace-output = "out/from-file.jsonl"\n'
+        "trace-children = false\n",
         encoding="utf-8",
     )
+    tr.use(fresh / "sub" / "pyproject.toml")
     assert tr.settings() == {
         "pure": ("pkg.mod:taps",),
         "primitives": ("pkg.mod:slow",),
         "forwarders": ("backend.py",),
         "ignore": (),
-        "output": "from-file.jsonl",
+        "output": str(fresh / "sub" / "out" / "from-file.jsonl"),
         "children": False,
+        "base": str(fresh / "sub"),
     }
     monkeypatch.setenv("REDUNDANCY_PURE", "a:b,c:d")
     monkeypatch.setenv("REDUNDANCY_TRACE", "from-env.jsonl")
@@ -513,17 +527,20 @@ def test_settings_come_from_pyproject_and_the_environment_overrides_them(
     tr.settings.cache_clear()
     got = tr.settings()
     assert got["pure"] == ("a:b", "c:d")
-    assert got["output"] == "from-env.jsonl"
+    assert got["output"] == str(fresh / "from-env.jsonl")
     assert got["children"] is True
     assert got["forwarders"] == ("backend.py",)
 
 
-def test_an_unknown_settings_key_is_refused(fresh):
+def test_a_child_takes_its_base_from_the_parent(fresh, monkeypatch):
     (fresh / "pyproject.toml").write_text(
-        "[tool.trace_redundancy]\npures = []\n", encoding="utf-8"
+        "[tool.pysayme]\ntrace-pure = ['x:y']\n", encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="pures"):
-        tr.settings()
+    monkeypatch.setenv("REDUNDANCY_CHILD_OUTPUT", str(fresh / "t.jsonl"))
+    monkeypatch.setenv("REDUNDANCY_BASE", "/the/parents/project")
+    tr.settings.cache_clear()
+    assert tr.settings()["base"] == "/the/parents/project"
+    assert not tr.settings()["pure"]
 
 
 def test_a_forwarder_is_skipped_when_a_call_site_is_named(fresh, monkeypatch):
@@ -543,7 +560,11 @@ def test_a_forwarder_is_skipped_when_a_call_site_is_named(fresh, monkeypatch):
         forward.go(x)
     sys.modules.pop("forward", None)
     assert plain.calls[0].site.startswith("forward.py:")
+    assert plain.calls[0].func == "forward.py:go"
     assert not skipped.calls[0].site.startswith("forward.py:")
+    assert skipped.calls[0].func.endswith(
+        ":test_a_forwarder_is_skipped_when_a_call_site_is_named"
+    )
 
 
 # -- the report -----------------------------------------------------------------------------
@@ -568,6 +589,12 @@ def rows(*calls):
     ]
 
 
+def written(path, calls):
+    """`path`, a trace file holding `calls`."""
+    path.write_text("".join(json.dumps(one) + "\n" for one in calls), encoding="utf-8")
+    return path
+
+
 def test_the_same_pattern_with_other_parameters_is_not_folded_together():
     calls = rows(
         *[("op", "n=8", ("a",), "t1", "", 0.1)] * 2,
@@ -586,10 +613,7 @@ def test_shared_work_is_folded_across_scopes_and_rendered(tmp_path):
         ("op", "n=8", ("c",), "t3", "", 0.1),
         ("op", "n=9", ("c",), "t3", "", 0.1),
     )
-    path = tmp_path / "t.jsonl"
-    path.write_text(
-        "\n".join(json.dumps(one) for one in calls) + "\n", encoding="utf-8"
-    )
+    path = written(tmp_path / "t.jsonl", calls)
     data = tr.analysis([str(path)])
     assert len(data["shared"]) == 1
     assert data["shared"][0]["tags"] == ["one", "two"]
@@ -667,7 +691,7 @@ def run_plugin(pytester, monkeypatch, worker=None, name="trace.jsonl"):
     tr.settings.cache_clear()
     pytester.makepyfile(test_work=TEST_FILE)
     done = pytester.runpytest_inprocess(
-        "-p", "trace_redundancy", "-p", "no:cacheprovider"
+        "-p", "pysayme.trace", "-p", "no:cacheprovider", "--no-pysayme"
     )
     return out, done
 
@@ -751,7 +775,8 @@ def test_a_trace_with_children_hands_the_environment_on_and_takes_it_back(
         assert os.environ["REDUNDANCY_CHILD_OUTPUT"] == str(tmp_path / "t.jsonl")
         assert os.environ["REDUNDANCY_SCOPE"] == "a test"
         assert os.environ["REDUNDANCY_TAG"] == "a pass"
-        assert os.environ["PYTHONPATH"] == f"{TOOLS}{os.pathsep}/somewhere"
+        assert os.environ["PYTHONPATH"] == f"{CHILD}{os.pathsep}/somewhere"
+        assert os.environ["REDUNDANCY_BASE"] == tr.settings()["base"]
     assert "REDUNDANCY_CHILD_OUTPUT" not in os.environ
     assert os.environ["PYTHONPATH"] == "/somewhere"
 
@@ -782,7 +807,7 @@ def job(seed):
 POOL = """
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
-import trace_redundancy as tr
+from pysayme import trace as tr
 import worker
 
 if __name__ == '__main__':
@@ -796,7 +821,7 @@ if __name__ == '__main__':
 
 def test_a_spawned_pool_worker_is_traced(tmp_path):
     (tmp_path / "worker.py").write_text(WORKER, encoding="utf-8")
-    done = run_python(tmp_path, POOL, f"{TOOLS}{os.pathsep}{tmp_path}")
+    done = run_python(tmp_path, POOL, f"{CHILD}{os.pathsep}{tmp_path}")
     assert done.returncode == 0, done.stdout + done.stderr
     assert sorted(tmp_path.glob("t.jsonl.child-*"))
     data = tr.analysis([str(tmp_path / "t.jsonl")])
@@ -816,7 +841,7 @@ def test_a_sitecustomize_the_tool_shadows_still_runs_and_does_nothing_untraced(
     (other / "sitecustomize.py").write_text(
         "import pathlib\npathlib.Path('other').write_text('ran')\n", encoding="utf-8"
     )
-    done = run_python(tmp_path, "print('ok')", f"{TOOLS}{os.pathsep}{other}")
+    done = run_python(tmp_path, "print('ok')", f"{CHILD}{os.pathsep}{other}")
     assert done.returncode == 0, done.stderr
     assert (tmp_path / "other").read_text(encoding="utf-8") == "ran"
     assert not list(tmp_path.glob("*.jsonl*"))
@@ -920,9 +945,9 @@ def test_the_import_hook_is_removed_when_the_trace_ends():
 def test_pytest_is_not_imported_by_the_tool_itself(tmp_path):
     done = run_python(
         tmp_path,
-        "import sys, trace_redundancy as tr\n"
+        "import sys\nfrom pysayme import trace as tr\n"
         "with tr.Trace(): pass\nassert 'pytest' not in sys.modules\nprint('ok')",
-        str(TOOLS),
+        str(CHILD),
     )
     assert done.stdout.strip() == "ok", done.stderr
 
@@ -933,14 +958,14 @@ def test_a_child_with_a_foreign_pyproject_runs_quietly_on_the_parents_settings(
     other = tmp_path / "other"
     other.mkdir()
     (other / "pyproject.toml").write_text(
-        "[tool.trace_redundancy]\nfuture_key = 1\n", encoding="utf-8"
+        "[tool.pysayme]\ntrace-pure = ['nowhere:thing']\n", encoding="utf-8"
     )
     done = run_python(
         other,
         "import numpy as np; x = np.arange(8.0); np.convolve(x, x); print('ok')",
-        str(TOOLS),
+        str(CHILD),
         REDUNDANCY_CHILD_OUTPUT=str(tmp_path / "t.jsonl"),
-        REDUNDANCY_PURE="",
+        REDUNDANCY_DEBUG="1",
     )
     assert (done.stdout.strip(), done.stderr) == ("ok", "")
     assert tr.read(str(tmp_path / "t.jsonl"))[0]["op"] == "numpy:convolve"
@@ -951,12 +976,12 @@ def test_a_child_that_cannot_trace_runs_untraced_and_quietly(tmp_path):
         "raise ImportError('no numpy')\n", encoding="utf-8"
     )
     env = {"REDUNDANCY_CHILD_OUTPUT": str(tmp_path / "t.jsonl")}
-    quiet = run_python(tmp_path, "print('ok')", f"{tmp_path}{os.pathsep}{TOOLS}", **env)
+    quiet = run_python(tmp_path, "print('ok')", f"{tmp_path}{os.pathsep}{CHILD}", **env)
     assert (quiet.returncode, quiet.stdout.strip(), quiet.stderr) == (0, "ok", "")
     loud = run_python(
         tmp_path,
         "print('ok')",
-        f"{tmp_path}{os.pathsep}{TOOLS}",
+        f"{tmp_path}{os.pathsep}{CHILD}",
         REDUNDANCY_DEBUG="1",
         **env,
     )
@@ -1015,16 +1040,17 @@ def test_a_child_writes_as_it_goes_so_a_killed_worker_loses_little(
         assert len(tr.read(str(out))) == 4 and not trace.calls
 
 
-def test_the_tools_directory_is_not_a_call_site():
+def test_pysayme_itself_is_not_a_call_site():
     # pylint: disable=protected-access
-    assert not tr._project(str(TOOLS / "sitecustomize.py"))
-    assert not tr._project(str(TOOLS / "trace_redundancy.py"))
+    assert not tr._project(str(CHILD / "sitecustomize.py"))
+    assert not tr._project(tr.__file__)
     assert tr._project(str(Path(__file__).resolve()))
 
 
 def run_sitecustomize():
-    """Run the tool's ``sitecustomize.py`` in this process, as an interpreter's start does."""
-    runpy.run_path(str(TOOLS / "sitecustomize.py"))
+    """Run the child's ``sitecustomize.py`` in this process, as an interpreter's start
+    does."""
+    runpy.run_path(str(CHILD / "sitecustomize.py"))
 
 
 def test_sitecustomize_starts_a_child_only_where_asked(monkeypatch):
@@ -1242,7 +1268,7 @@ def pool_script():
 import multiprocessing, os, sys
 from concurrent.futures import ProcessPoolExecutor
 sys.path.insert(0, os.environ['WORKER_DIR'])
-import trace_redundancy as tr
+from pysayme import trace as tr
 import worker
 
 if __name__ == '__main__':
@@ -1256,7 +1282,7 @@ if __name__ == '__main__':
 
 def test_a_spawned_child_traces_scipy_it_imports_after_it_starts(tmp_path):
     (tmp_path / "worker.py").write_text(SCIPY_WORKER, encoding="utf-8")
-    done = run_python(tmp_path, pool_script(), str(TOOLS), WORKER_DIR=str(tmp_path))
+    done = run_python(tmp_path, pool_script(), str(CHILD), WORKER_DIR=str(tmp_path))
     assert done.returncode == 0, done.stdout + done.stderr
     ops = {
         (one["op"], one["calls"])
@@ -1276,7 +1302,7 @@ def test_a_pure_function_of_a_project_off_the_path_at_start_is_traced_in_a_child
     done = run_python(
         tmp_path,
         pool_script(),
-        str(TOOLS),
+        str(CHILD),
         WORKER_DIR=str(tmp_path),
         REDUNDANCY_PURE="worker:job",
     )
@@ -1289,7 +1315,7 @@ def test_a_child_says_what_it_never_resolved_when_debugging(tmp_path):
     done = run_python(
         tmp_path,
         "print('ok')",
-        str(TOOLS),
+        str(CHILD),
         REDUNDANCY_CHILD_OUTPUT=str(tmp_path / "t.jsonl"),
         REDUNDANCY_PURE="nowhere:thing",
         REDUNDANCY_DEBUG="1",
@@ -1442,3 +1468,181 @@ def test_a_stand_in_loader_with_no_inner_yet_does_not_recurse():
     assert copy.copy(loader).inner is importlib.machinery.BuiltinImporter
     with pytest.raises(AttributeError):
         getattr(tr._Loader.__new__(tr._Loader), "anything")
+
+
+# -- the gate's findings ---------------------------------------------------------------------
+
+
+def gate_rows(*calls):
+    """Call records, each `(func, site, inputs, scope, nbytes, seconds)`, of one op."""
+    return [
+        {
+            "op": "numpy:convolve",
+            "params": "",
+            "inputs": inputs,
+            "site": site,
+            "func": func,
+            "pid": 1,
+            "seconds": seconds,
+            "scope": scope,
+            "nbytes": nbytes,
+            "tag": "",
+            "unkeyable": False,
+        }
+        for func, site, inputs, scope, nbytes, seconds in calls
+    ]
+
+
+def test_a_finding_is_keyed_by_function_and_op_and_folded_across_tests():
+    calls = gate_rows(
+        ("t.py:helper", "t.py:3<t.py:9", ("a",), "t1", 8192, 0.02),
+        ("t.py:helper", "t.py:3<t.py:10", ("a",), "t1", 8192, 0.02),
+        ("t.py:helper", "t.py:3<t.py:20", ("b",), "t2", 8192, 0.01),
+        ("t.py:helper", "t.py:3<t.py:21", ("b",), "t2", 8192, 0.01),
+        ("t.py:other", "t.py:30", ("c",), "t3", 8192, 0.04),
+    )
+    found, occurred = tr.findings(calls, 4096)
+    key = "repeat:t.py:helper -> numpy:convolve"
+    assert set(found) == occurred == {key}
+    assert found[key].startswith(
+        "t.py:helper repeats numpy:convolve on identical input: 2 repeated calls in "
+        "2 tests ("
+    )
+    assert "% of traced time; information only" in found[key]
+    assert found[key].endswith(f"[{key}]")
+    assert found[key].count("t.py:3<") == 3  # at most three call paths
+
+
+def test_a_small_repeat_occurs_but_is_not_a_finding():
+    calls = gate_rows(*[("t.py:f", "t.py:2", ("a",), "t1", 4095, 0.1)] * 2)
+    found, occurred = tr.findings(calls, 4096)
+    assert not found
+    assert occurred == {"repeat:t.py:f -> numpy:convolve"}
+    assert set(tr.findings(calls, 4095)[0]) == occurred
+
+
+def test_the_original_call_is_chosen_by_function_whatever_the_order_read():
+    calls = gate_rows(
+        ("t.py:second", "t.py:9", ("a",), "t1", 8192, 0.1),
+        ("t.py:first", "t.py:4", ("a",), "t1", 8192, 0.1),
+    )
+    want = {"repeat:t.py:second -> numpy:convolve"}
+    assert set(tr.findings(calls)[0]) == want
+    assert set(tr.findings(calls[::-1])[0]) == want
+
+
+def test_timing_never_changes_the_findings():
+    fast = gate_rows(*[("t.py:f", "t.py:2", ("a",), "t1", 8192, 0.0)] * 2)
+    slow = gate_rows(*[("t.py:f", "t.py:2", ("a",), "t1", 8192, 9.0)] * 2)
+    assert set(tr.findings(fast)[0]) == set(tr.findings(slow)[0])
+    assert "0.0 ms, 0.0% of traced time" in next(iter(tr.findings(fast)[0].values()))
+
+
+def test_a_call_with_no_project_frame_is_never_a_finding():
+    calls = gate_rows(*[("?", "?", ("a",), "t1", 8192, 0.1)] * 2)
+    assert tr.findings(calls) == ({}, set())
+
+
+def test_the_innermost_project_function_is_recorded_by_qualified_name():
+    tr.use(Path(__file__).resolve().parents[1] / "pyproject.toml")
+
+    class Holder:  # pylint: disable=too-few-public-methods
+        """Its method makes the call."""
+
+        @staticmethod
+        def run(values):
+            return np.convolve(values, values[:4])
+
+    with tr.Trace() as trace:
+        Holder.run(signal(70))
+    assert trace.calls[0].func == (
+        "tests/test_trace.py:test_the_innermost_project_function_is_recorded_by_"
+        "qualified_name.<locals>.Holder.run"
+    )
+
+
+def test_notices_list_shared_work_and_siblings():
+    calls = rows(
+        ("op", "", ("a",), "t1", "one", 0.1),
+        ("op", "", ("a",), "t1", "two", 0.2),
+        ("op", "n=8", ("c",), "t3", "", 0.1),
+        ("op", "n=9", ("c",), "t3", "", 0.1),
+    )
+    text = tr.notices(calls)
+    assert text.startswith("== shared")
+    assert "by one, two" in text and "\n\n== siblings" in text
+    assert tr.notices(rows(("op", "", ("a",), "t1", "", 0.1))) == ""
+
+
+def test_the_report_shows_repeated_time_as_a_share_of_traced_time(tmp_path):
+    calls = rows(("op", "", ("a",), "t", "", 0.1), ("op", "", ("a",), "t", "", 0.3))
+    text = tr.report(str(written(tmp_path / "t.jsonl", calls)))
+    assert "100.0 ms, 25.0% of traced time" in text
+
+
+def test_paused_records_nothing_and_hands_children_nothing(pytester, monkeypatch):
+    monkeypatch.setenv("REDUNDANCY_CHILDREN", "1")
+    tr.settings.cache_clear()
+    config = pytester.parseconfig()
+    trace = tr.start_run(config, str(pytester.path / "t.jsonl"))
+    try:
+        x = signal(71)
+        with tr.paused():
+            np.convolve(x, x[:4])
+            assert "REDUNDANCY_CHILD_OUTPUT" not in os.environ
+        assert os.environ["REDUNDANCY_CHILD_OUTPUT"]
+        np.convolve(x, x[:4])
+        assert [one.op for one in trace.calls] == ["numpy:convolve"]
+        assert tr.current() is trace
+    finally:
+        tr.pytest_unconfigure(config)
+    assert tr.current() is None
+    with tr.paused():
+        pass
+
+
+def test_a_dump_makes_the_directory_it_writes_into(tmp_path):
+    out = tmp_path / "deep" / "er" / "t.jsonl"
+    x = signal(72)
+    with tr.Trace(output=str(out)) as trace:
+        np.convolve(x, x[:4])
+    trace.dump()
+    assert len(tr.read(str(out))) == 1
+
+
+# -- the old name ------------------------------------------------------------------------------
+
+
+def test_the_old_module_name_is_the_package_module(monkeypatch):
+    monkeypatch.syspath_prepend(str(TOOLS))
+    monkeypatch.delitem(sys.modules, "trace_redundancy", raising=False)
+    import trace_redundancy  # pylint: disable=import-outside-toplevel,import-error
+
+    assert trace_redundancy is tr
+
+
+def test_the_old_script_prints_the_report(tmp_path):
+    calls = rows(("op", "", ("a",), "t", "", 0.1), ("op", "", ("a",), "t", "", 0.1))
+    path = written(tmp_path / "t.jsonl", calls)
+    done = subprocess.run(
+        [sys.executable, str(TOOLS / "trace_redundancy.py"), "report", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "== duplicates" in done.stdout and "op()" in done.stdout
+
+
+def test_the_old_plugin_name_traces_a_run(pytester, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(TOOLS))
+    monkeypatch.setenv("REDUNDANCY_CHILDREN", "0")
+    pytester.makepyfile(test_work=TEST_FILE)
+    done = pytester.runpytest_subprocess(
+        "-p", "trace_redundancy", "-p", "no:cacheprovider", "--no-pysayme"
+    )
+    done.assert_outcomes(passed=1)
+    calls = tr.read(str(pytester.path / ".pysayme" / "trace.jsonl"))
+    assert ("numpy:convolve", 2) in {
+        (one["op"], one["calls"]) for one in tr.analyse(calls)[0]
+    }
