@@ -375,7 +375,7 @@ Each is an identity case (scale 1, offset 0, no shift) that computes a full copy
 of returning its input. A traced run is what finds these: no source line is wrong, and
 only the values say the operation was the identity.
 
-### What the prototype taught
+### What the first iteration taught
 
 1. **Width findings need a range argument, not just tests.** More than half the `narrow:` findings (23 of 39)
    are index, count or grid arrays whose exactness comes from the test parameters, or are misattributed. Two
@@ -396,6 +396,80 @@ only the values say the operation was the identity.
 4. **Cost.** Memory profiling roughly doubles a trace's overhead, because every returned
    array is digested and its range read. The digest could be shared with the call
    recorder when the same array is also a primitive's input.
+
+### Second iteration: the next steps, rerun
+
+The three changes the first run called for are built.
+
+1. **A narrowing is gated only with a proof** (`memory._proof`). Anything else is listed
+   in a notice and never fails. The proofs:
+   - **structural**: a `complex128` that round-trips through `complex64` (the data's
+     format), or a complex array with no imaginary part in at least two tests;
+   - **fixed range**: an integer narrowing, to bool included, that holds across returns of
+     at least two sizes, with the largest magnitude at the largest size no greater than at
+     the smallest. An index or a count grows with its input; a symbol alphabet or a bin
+     number does not;
+   - **alphabet**: a `float64` to `float32` narrowing whose array holds at most 256 distinct
+     values, each recurring at least 8 times on average (counted on the first 65536
+     elements). A grid of distinct frequencies is exact only at the tests' rates and fails
+     the recurrence test.
+2. **Self-replicas are a notice beside the repeats.** A function that returns the same
+   values twice while both are alive computed them twice. They are listed as the storage
+   side of repeated computation, and `replica:` keys name two different functions only.
+3. **Replicas compare by value, with no digest.** A returned array is compared with the
+   live returned arrays of its dtype and shape (the newest 32), a 1024-element sample
+   first. This costs nothing when no array of the same shape is alive. It also compares a
+   held array as it is now, where a digest taken at its return went stale if it was
+   written afterwards.
+
+Building it also fixed a deadlock: profiling calls `np.unique`, a traced primitive, so
+`Trace.profile` now marks itself as inside a traced call.
+
+Rerun on the same 40 files: 1563 tests pass in 4 min 17 s (5 min 31 s before; the digest
+was most of the memory profiling's cost).
+
+| | First run | Second run |
+|---|---|---|
+| `narrow:` findings | 39 (16 true) | 13 (11 true, 1 likely, 1 misattributed) |
+| narrowings in the notice | 0 | 26 |
+| `replica:` findings | 47 (most same-function) | 14, all between two functions |
+| same-function replicas in the notice | 0 | 31 |
+
+The 13 `narrow:` findings left:
+
+| Finding | Proof | Up to | Verdict |
+|---|---|---|---|
+| `recording.span`, `recording.block` `complex128:complex64` | structural | 51.3 MB | true: one root cause, the default `dtype` of `span` |
+| `windows._scan[1]`, `windows._measure[1]`, `lora._more`, the `floors` reader, `complex128:complex64` | structural | 2.1 MB | true: the same root cause downstream |
+| `sequences.ocusync_hop_grid` `complex128:complex64` | structural | 8.3 kB | true: a table exact in single precision |
+| `wifi._subchannel[3]` `complex128:float32` | structural (5 tests) | 0.2 MB | likely true |
+| `synth._symbols_at` `float64:float32` | alphabet | 2.1 MB | true: modulation levels |
+| `lte._hypotheses` `float64:float32` | alphabet | 0.2 MB | true: ±1 SSS sequences |
+| `channels.selection` `float64:float32` | alphabet | 53.2 kB | true: a 0/1 indicator built with `.astype(float)` (bool or `float32` would do) |
+| `lora._flank_hits[1]` `int64:uint16` | fixed range | 18.5 MB | likely true: a bin number, bounded by the transform size, not by the input |
+| `backend.asarray` `float64:float32` | alphabet | 33.6 MB | misattributed: a forwarder handed a Python list, which `_given` cannot see |
+
+Every index and count array of the first run is now in the notice ("range grows with
+size"), and so is every frequency grid ("many distinct values"). Four true findings of
+the first run moved to the notice with them: `bt.header_null`, `bt._unanimous`,
+`sync.dsss_scramble` and `lora._nibbles`. Their tests return them at one size only,
+which is the price of asking for evidence. A test at a second size promotes them.
+
+The `replica:` findings are the first run's cross-function ones (`lora._searched ->
+recording._mapped` at 25.7 MB, `filterbank._turned -> filterbank._centred`,
+`matched.sliced -> transforms._run`, the `regen` identity stages), plus three more:
+- `moments.unit_power -> analysis._block`: normalising a block already at unit power
+  copies it.
+- `floors.chunk_least` and `leastcache.kept_least`: a cache that returns copies to protect
+  what it holds. That is deliberate, and an allowlist reason says so.
+- `transforms.ifftshift` and `wifi._subchannel`: reported in both directions.
+
+What remains:
+- The forwarder case: a width set by a list built in project code and passed through a
+  helper. Fixing it would mean recording `np.asarray` of a list at its project call site.
+- A pair of functions holding each other's values is reported under both keys.
+- A one-size test suite hides true integer narrowings. A notice line names them, so a
+  second test size is the fix.
 
 ## Rollout
 
