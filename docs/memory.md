@@ -1,6 +1,8 @@
 # Redundant and excessive memory: survey and design
 
-Status: research note and proposal. Nothing here is built yet.
+Status: research note, proposal and prototype. The static checks (proposal 1) and the
+traced width and replica checks (proposal 2) are built and were run on `tactira/sigmfalyzer`;
+see [Prototype](#prototype-on-tactirasigmfalyzer). Proposals 3 and 4 are not built.
 
 pysayme finds code that is written twice (static duplicates) and work that is done twice
 (the trace gate). This note covers a third kind of bloat: **memory that is held but does
@@ -281,6 +283,119 @@ budget.
 - TAFFO or FloatSmith on generated C. Both need C sources with annotations, and the
   precision probe asks the same question at a fraction of the cost.
 - Per-test memory budgets. pytest-memray already gates them.
+
+## Prototype on tactira/sigmfalyzer
+
+### What is built
+
+- `pysayme memory` (and `check --memory`, `memory = true`): `src/pysayme/memory.py`. It
+  checks `COPY`, `ROUNDTRIP` and `WIDEN`, plus `CHAIN` as `likely` (`--likely`): the
+  source cannot say how large an intermediate is. A `COPY` is reported only when neither
+  the copy nor anything it may alias (views, containers) is written, returned, stored or
+  handed to a non-numpy callee, and its source is never written. A `WIDEN` is reported
+  only when the mask is never written afterwards. `GROW` stays with `vectorize`.
+- `trace-memory = true` (`REDUNDANCY_MEMORY=1`), with `trace`: a `sys.monitoring`
+  `PY_RETURN` hook on project code profiles every returned array of at least 4096 bytes
+  (alone or in a returned tuple):
+  - `_fits` finds the narrowest exact dtype: smaller ints or bool for integers, `float32`
+    for a `float64` that round-trips (a 1024-element sample first), the real part's type
+    for a complex array with a zero imaginary part, `complex64` for a `complex128` that
+    round-trips.
+  - The narrowest is joined across every call with `numpy.promote_types`.
+  - A return whose dtype one of the function's array arguments already had is the
+    caller's width and is not profiled. Without this, every pass-through helper
+    (`asarray`, `fftshift`) took the blame for its input.
+  - Each returned array is digested and compared with the live returned arrays (held by
+    weak reference) that have the same digest. A match that shares no memory
+    (`np.may_share_memory`) is a replica.
+  - Records go into the trace files as `kind` lines (`trace.read_memory`), and
+    `memory.judge` turns them into `narrow:` and `replica:` keys. These sit beside
+    `repeat:` keys in `check_trace`, with the same allowlist, reasons and staleness. They
+    are judged only by a run that profiled memory.
+- Tests: `tests/test_memory.py` (26 cases).
+
+### Static results
+
+`pysayme memory` over the `sigmfalyzer` root (143 files) takes 3.7 s and finds nothing,
+even with `--likely`. Before the refinements below it reported four findings, all false:
+
+- A `float` mask that was then written as a float array, which is now excluded.
+- `CHAIN`s of scalars that provenance called arrays because `np.round` was involved.
+  Chains must now read an array parameter, or a name derived from one.
+- Two `CHAIN`s of small arrays.
+
+Its 14 `.copy()` calls on arrays are all snapshots that are written or leave the
+function. This is the acceptance bar `vectorize` set: a mature numpy codebase comes out
+clean. The static checks earn their place on agent-written code, not on code like this.
+
+### Traced results
+
+40 test files (1563 tests, `-m "not slow and not gpu and not decoder"`, `-n 4`) all pass
+under the trace with memory profiling, in 5 min 31 s. On a 4-file subset the run took
+25 s untraced, 33 s traced, and 58 s traced with memory profiling. The gate found 112
+`repeat:`, 39 `narrow:` and 47 `replica:` keys at 4096 bytes and over.
+
+**Widths (39).** The largest true finding has one root cause. `recording.span` defaults
+to `complex128`, but the capture data (ci16 or cf32 scaled) round-trips exactly through
+`complex64`:
+
+```
+sigmfalyzer/recording.py:block returns complex128 arrays whose values fit complex64 exactly in
+every traced call (3244 calls in 98 tests, up to 51.3 MB; 25.7 MB less as complex64)
+[narrow:sigmfalyzer/recording.py:block -> complex128:complex64]
+```
+
+Its consumers confirm it. `boxer.level.spectrogram_power` and `lora._searched` begin
+with `np.asarray(x, np.complex64)`, so each block is read wide and then narrowed again.
+`windows._measure`, `windows._scan`, `lora._more` and the `floors` reader report the same
+`complex128:complex64` from the same source.
+
+| Class | Count | Examples | Verdict |
+|---|---|---|---|
+| Data read or built wider than it is | 13 | `recording.span`/`block` (25.7 MB), `windows._scan[1]`, `windows._measure[1]`, `lora._more`, the `floors` reader; `bt.header_null` and `bt._unanimous` (bits in `int16`); `sync.dsss_scramble` (0/1 chips in `int64`); `synth._symbols_at` (symbol levels); `lora._nibbles`; `bt_header._tables[1]` and `sequences.ocusync_hop_grid` (tables) | true (the two tables likely) |
+| Complex arrays with a zero imaginary part | 3 | `wifi._subchannel[3]`, `transient.block_moments[0]`, `coherent._held` | likely true; check the inputs |
+| Index and count arrays whose range scales with the input | 15 | `matched._layout[0]` (39 MB as `int32`), `lora._flank_hits`, `batched._cut[0]`, `filterbank.response[0]`, `detect._component`, `reductions.moving`/`running`, `bits.from_bits`, `bits.popcount`, `boxer.coarse.batcher_pairs` | false: the tests' sizes bound them, not the code |
+| Float grids exact in `float32` because the test rates are | 7 | `pools.Grid.centres`, `channelizer.Plan.centres_hz`, `channels.selection`, `lte._hypotheses`, `receiver.spectrum[0]`, `floors.floor_shape[0]`, `transient.basis[2]` | false: another rate breaks exactness |
+| A forwarder handed a Python list | 1 | `backend.asarray` (16.8 MB) | misattributed: the width is set by whoever built the list, which `_given` cannot see |
+
+**Replicas (47).** Most are the same function returning the same bytes twice while both
+results are alive (`transforms.fftshift`, 95 times, up to 13.1 MB; `sync._unit`, 256
+times). That is the storage side of a `repeat:`, so those keys belong in one finding with
+the repeat. The replicas between two different functions are new information:
+
+| Replica | Up to | Cause |
+|---|---|---|
+| `lora._searched -> recording._mapped` | 25.7 MB | `span` divides by a scale of 1 into a new array, a byte-for-byte copy of the memmap |
+| `dsp.mixed -> recording.span` | 16.8 MB | mixing by a zero offset multiplies by a phasor of ones |
+| `matched.sliced -> transforms._run` | 4.0 MB | a slice with no shift and no resize gathers a copy of the spectrum |
+| `filterbank._turned -> filterbank._centred` | 2.1 MB | a turn by zero |
+| `regen.amplifier.amplified -> regen.amplifier.late`, `regen.core.spanned -> regen.core.wander` | 0.1 MB | an identity stage that copies |
+
+Each is an identity case (scale 1, offset 0, no shift) that computes a full copy instead
+of returning its input. A traced run is what finds these: no source line is wrong, and
+only the values say the operation was the identity.
+
+### What the prototype taught
+
+1. **Width findings need a range argument, not just tests.** More than half the `narrow:` findings (23 of 39)
+   are index, count or grid arrays whose exactness comes from the test parameters, or are misattributed. Two
+   changes would remove them:
+   - Narrow integers only when the range is plausibly a property of the code, for example
+     the same narrowest across tests with different input sizes. Equivalently, require
+     that the narrowest did not grow with `value.size` across calls.
+   - Never offer `float32` for a grid whose exactness depends on a rate. Offer it only for
+     data arrays: those that reached a primitive as signal input.
+
+   Alternatively gate only the `complex128:complex64`, `complex:float` and `int:bool`
+   classes, which were true in every case here, and report the rest as advice.
+2. **Self-replicas are repeats.** Fold `replica:f -> f` into the `repeat:` finding for the
+   same function, and keep `replica:` keys for two different producers. Those were all
+   true here, and all were the identity-case copy.
+3. **The `_given` rule is essential.** It stops pass-through helpers taking the blame for
+   widths and copies that came from their caller.
+4. **Cost.** Memory profiling roughly doubles a trace's overhead, because every returned
+   array is digested and its range read. The digest could be shared with the call
+   recorder when the same array is also a primitive's input.
 
 ## Rollout
 
