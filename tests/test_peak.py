@@ -6,7 +6,8 @@ import sys
 
 import pytest
 
-from pysayme import peak
+from pysayme import churn, peak, policy
+from pysayme.policy import Policy
 from pysayme.cli import _flags
 
 PROJECT = """
@@ -54,7 +55,11 @@ def _run(tmp_path, out, focus=None, test="tests"):
         cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
     )  # fmt: skip
     assert done.returncode == 0, done.stdout + done.stderr
-    return peak.read(out)
+    return peak.read(out) if focus else churn.load(out)
+
+
+def ranked(facts, top=0, **rules):
+    return policy.ranked(facts, Policy(top=top, **rules))
 
 
 @pytest.fixture(name="project")
@@ -67,7 +72,7 @@ def fixture_project(tmp_path):
 
 
 def test_the_survey_ranks_calls_by_what_they_hold_beyond_inputs_and_result(project):
-    rows = peak.ranked(_run(project, project / "s.jsonl"), 0)
+    rows = ranked(_run(project, project / "s.jsonl"))
     by = {r["func"]: r for r in rows}
     assert "proj.py:lean" not in by
     padded = by["proj.py:padded"]
@@ -85,7 +90,7 @@ def test_a_focus_names_the_dependency_line_that_held_the_peak(project):
     [focus] = got
     places = [(p, d) for p, d, _ in focus["live"]]
     assert any(p == "proj.py:5" and "numpy" in d for p, d in places), places
-    lines = peak.report(peak.ranked(_run(project, project / "s.jsonl"), 1)[0], focus)
+    lines = peak.report(ranked(_run(project, project / "s.jsonl"), 1)[0], focus)
     assert any("live at the peak: proj.py:5 -> numpy" in line for line in lines)
 
 
@@ -120,7 +125,7 @@ def test_an_exception_through_library_code_leaves_the_survey_running(tmp_path):
     (tmp_path / "tests" / "test_proj.py").write_text(
         "from proj import big\n\ndef test_big():\n    assert big(1 << 20) == 1 << 20\n"
     )
-    rows = peak.ranked(_run(tmp_path, tmp_path / "s.jsonl"), 0)
+    rows = ranked(_run(tmp_path, tmp_path / "s.jsonl"))
     assert [r["func"] for r in rows] == ["proj.py:big"]
 
 
@@ -204,12 +209,12 @@ def _project(tmp_path, source, tests):
 def test_calls_rank_by_what_they_held_for_their_size_or_in_bytes(tmp_path):
     project = _project(tmp_path, RANKING, RANKING_TESTS)
     records = _run(project, project / "s.jsonl")
-    by_ratio = [r["func"] for r in peak.ranked(records, 0)]
-    by_bytes = [r["func"] for r in peak.ranked(records, 0, by="bytes")]
+    by_ratio = [r["func"] for r in ranked(records)]
+    by_bytes = [r["func"] for r in ranked(records, by="bytes")]
     pair = ("proj.py:steep", "proj.py:heavy")
     assert [f for f in by_ratio if f in pair] == list(pair), by_ratio
     assert [f for f in by_bytes if f in pair] == list(pair[::-1]), by_bytes
-    steep = peak.fold(records)["proj.py:steep"]
+    steep = policy.fold(records)["proj.py:steep"]
     assert steep["ratio"] > 30
     assert any("x the larger" in line for line in peak.report(steep, None))
 
@@ -217,16 +222,14 @@ def test_calls_rank_by_what_they_held_for_their_size_or_in_bytes(tmp_path):
 def test_a_cost_only_the_first_call_at_a_size_pays_is_left_out(tmp_path):
     project = _project(tmp_path, RANKING, RANKING_TESTS)
     records = _run(project, project / "s.jsonl")
-    for by in peak.RANKS:
-        assert "proj.py:planned" not in {
-            r["func"] for r in peak.ranked(records, 0, by=by)
-        }
+    for by in policy.RANKS:
+        assert "proj.py:planned" not in {r["func"] for r in ranked(records, by=by)}
     # varied left nothing behind: its data, not a cost once
-    rows = {r["func"]: r for r in peak.once(records)}
+    rows = {r["func"]: r for r in policy.once(records)}
     assert set(rows) == {"proj.py:planned", "proj.py:imports"}
     row = rows["proj.py:planned"]
     assert row["once_bytes"] >= 8 << 20
-    assert "proj.py:varied" in {r["func"] for r in peak.ranked(records, 0)}
+    assert "proj.py:varied" in {r["func"] for r in ranked(records)}
     assert row["once_test"].endswith("test_planned")
 
 
@@ -287,12 +290,12 @@ def test_after():
 def test_tests_that_drive_tracemalloc_are_survived_and_named(tmp_path):
     project = _project(tmp_path, GUARDED, GUARDED_TESTS)
     records = _run(project, project / "s.jsonl")
-    folded = peak.fold(records, "bytes")
+    folded = policy.fold(records, Policy(by="bytes"))
     assert folded["proj.py:resets"]["excess"] >= 8 << 20  # the peak was folded first
     assert folded["proj.py:held"]["given"] == 0
     assert folded["proj.py:held"]["excess"] >= 16 << 20  # after the stop, traced again
     assert "over" not in folded.get("proj.py:stops", {})  # open at the stop: dropped
-    did = {r["test"].rpartition("::")[2]: r["did"] for r in peak.touched(records)}
+    did = {r["test"].rpartition("::")[2]: r["did"] for r in policy.touched(records)}
     assert did == {
         "test_resets": ["reset_peak (folded)"],
         "test_measures": ["start (already tracing)", "stop (kept tracing)"],

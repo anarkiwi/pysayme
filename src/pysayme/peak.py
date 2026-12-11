@@ -43,7 +43,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import trace
+from . import churn, trace
 from .sensitivity import _TOOL_IDS, _testing
 
 ENV = "PYSAYME_PEAK"
@@ -276,38 +276,21 @@ class Guard:
 
 # -- the survey ------------------------------------------------------------------------------
 
-#: Input sizes remembered per function, and first calls of one watched for a repeat.
-SIZES, FIRSTS = 1024, 64
-#: A first call is a one-time cost when a later call with as large an input held less than
-#: this share of its excess.
-ONCE = 0.5
-RANKS = ("ratio", "bytes")
-
-
-def _size(given, made) -> int:
-    """What a call's memory is relative to: the larger of its array inputs and result."""
-    return max(given, made, BLOCK)
-
 
 class Survey:
-    """Each project call's excess over the memory held at its start (main thread only).
-
-    Per function, two calls are kept: the one that held the most beyond its inputs and
-    result (``bytes``), and the one that held the most for their size (``ratio``). The
-    first call with each input size is held back until the end: when a later call with an
-    input at least as large held less than `ONCE` of it, and at least `ONCE` of the
-    difference was still held when the first call returned, the first one paid a one-time
-    cost (a cache filled, an FFT plan made, a module imported) and is left out, counted in
-    ``once``. A later call that held less for its data, leaving nothing behind, is no
-    evidence of one. A call that imported a module and left at least `ONCE` of its peak
-    allocated paid for the import: it is left out as well."""
+    """Each project call's excess over the memory held at its start (main thread only),
+    written as facts (`pysayme.churn`): per function and input size, histograms of every
+    call over the floor, and the call records `churn.CAPS` keeps, each with what a policy
+    needs to judge it (``first_at_size`` and the least excess a later call as large held,
+    ``imported``, ``kept``, ``within``). Nothing is ranked or left out here: that is a
+    policy's (`pysayme.policy`)."""
 
     def __init__(self, min_bytes=MIN_BYTES):
         self.names = _Names()
         self.min_bytes = min_bytes
         # [func, frame id, entry, inner, in, within, valid, modules at entry]
         self.stack: list = []
-        self.funcs: dict = {}
+        self.facts = churn.Recorder(min_bytes)
         self.scope = "-"
         self.tool = None
         self.guard = Guard(self)
@@ -373,68 +356,36 @@ class Survey:
             imported = len(sys.modules) > modules
             held = (inner - entry, current - entry, frame, imported)
             self._record(func, held, given, value, within)
+            # The record's own allocations, made while the call's locals are still alive,
+            # would raise the caller's high-water mark above the call's peak: they are
+            # charged to the call's, so a caller whose peak was this call's still says so.
+            grown = tracemalloc.get_traced_memory()[0] - current
+            parent = self.stack[-1] if self.stack else None
+            if parent is not None and parent[5] == func and grown > 0:
+                parent[3] = max(parent[3], inner + grown)
+            _reset_peak()
         return None
 
     def _record(self, func, held, given, value, within) -> None:
         """`held`: the excess, what was still held above the start at the return, the
         returning frame, and whether a module was imported during the call."""
         excess, after, frame, imported = held
-        got = self.funcs.get(func)
-        if got is not None:
-            for first in got["firsts"]:
-                if given >= first["given"]:
-                    first["later"] = min(first["later"], excess)
+        self.facts.later(func, given, excess)
         if excess < self.min_bytes:
             return
-        if got is None:
-            got = self.funcs[func] = {"calls": 0, "sizes": set(), "firsts": [],
-                                      "by": dict.fromkeys(RANKS), "once": []}  # fmt: skip
-        got["calls"] += 1
         made = _arrays(value)
-        over = excess - max(given, made)
-        call = {
-            "over": over, "excess": excess, "given": given, "made": made,
-            "ratio": over / _size(given, made), "within": within, "test": self.scope,
-            "kept": after - made - _dying(frame, value),
-        }  # fmt: skip
-        if imported and call["kept"] >= ONCE * excess:
-            got["once"].append([call["kept"], self.scope])  # an import's, kept for good
-            return
-        if given not in got["sizes"] and len(got["sizes"]) < SIZES:
-            got["sizes"].add(given)
-            if len(got["firsts"]) < FIRSTS:
-                got["firsts"].append(
-                    {"call": call, "given": given, "later": float("inf")}
-                )
-                return
-        self._offer(got, call)
-
-    def _offer(self, got, call) -> None:
-        by = got["by"]
-        if by["bytes"] is None or call["over"] > by["bytes"]["over"]:
-            by["bytes"] = call
-        if call["over"] >= self.min_bytes and (
-            by["ratio"] is None or call["ratio"] > by["ratio"]["ratio"]
-        ):
-            by["ratio"] = call
+        self.facts.add(
+            {"func": func, "test": self.scope, "excess": excess,
+             "over": excess - max(given, made), "given": given, "made": made,
+             "kept": after - made - _dying(frame, value), "within": within,
+             "imported": imported}
+        )  # fmt: skip
 
     def lines(self) -> list[dict]:
-        """One record a function: its kept calls, and the one-time costs left out."""
-        out = []
-        for func, got in self.funcs.items():
-            for first in got["firsts"]:
-                call = first["call"]
-                drop = call["excess"] - first["later"]
-                if drop > (1 - ONCE) * call["excess"] and call["kept"] >= ONCE * drop:
-                    got["once"].append([drop, call["test"]])
-                else:
-                    self._offer(got, call)
-            most = max(got["once"], default=[0, "-"])
-            out.append(
-                {"func": func, "calls": got["calls"], "by": got["by"],
-                 "once": len(got["once"]), "once_bytes": most[0], "once_test": most[1]}
-            )  # fmt: skip
-        return out + self.guard.lines()
+        """The facts records of this process: a ``run`` header, then the rest."""
+        from . import __version__  # pylint: disable=import-outside-toplevel
+
+        return self.facts.lines(__version__, self.guard.lines())
 
     def start(self) -> bool:
         self.tool = _tool("pysayme.peak")
@@ -630,6 +581,7 @@ class Focus:
         if held is not None and excess <= held["excess"]:
             return
         live: dict = {}
+        keys: dict = {}
         if self.snapshot is not None:
             for stat in self.snapshot.statistics("traceback"):
                 if stat.size < self.min_bytes:
@@ -649,6 +601,7 @@ class Focus:
                     else self.names.line(deep.filename, deep.lineno)
                 )
                 live[(place, within)] = live.get((place, within), 0) + stat.size
+                keys.setdefault(place, churn.line_key(own.filename, own.lineno, place))
         self.pools[self.key] = {
             "func": self.func,
             "excess": excess,
@@ -662,6 +615,8 @@ class Focus:
                 ([*k, v] for k, v in self.c_peaks.items()), key=lambda t: -t[2]
             )[:LINES],
         }
+        shown = {place for place, _, _ in self.pools[self.key]["live"]}
+        self.pools[self.key]["keys"] = {p: k for p, k in keys.items() if p in shown}
         self.snapshot = None
 
     def start(self) -> bool:
@@ -751,85 +706,11 @@ def read(path) -> list[dict]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
-def fold(records, by: str = "ratio") -> dict:
-    """`func -> the call kept for ranking `by` (``ratio`` or ``bytes``)` across the
-    survey's workers, with the function's calls and the one-time costs left out."""
-    key = "over" if by == "bytes" else "ratio"
-    out: dict = {}
-    for r in records:
-        if "func" not in r:
-            continue
-        got = out.setdefault(
-            r["func"],
-            {"func": r["func"], "calls": 0, "once": 0, "once_bytes": 0, "once_test": "-",
-             "call": None},
-        )  # fmt: skip
-        got["calls"] += r["calls"]
-        got["once"] += r.get("once", 0)
-        if r.get("once_bytes", 0) > got["once_bytes"]:
-            got["once_bytes"], got["once_test"] = r["once_bytes"], r["once_test"]
-        call = r.get("by", {}).get(by)
-        if call is not None and (got["call"] is None or call[key] > got["call"][key]):
-            got["call"] = call
-    return {
-        func: {**got.pop("call"), **got} if got["call"] else got
-        for func, got in out.items()
-    }
-
-
-def touched(records) -> list[dict]:
-    """The tests that started, stopped, cleared or reset ``tracemalloc`` themselves."""
-    return [r for r in records if r.get("kind") == "tracemalloc"]
-
-
-def once(records, min_bytes: int = MIN_BYTES) -> list[dict]:
-    """The functions whose first call at an input size held at least `min_bytes` more than
-    a later one as large: one-time costs, left out of the ranking. The largest first."""
-    rows = [
-        r for r in fold(records).values() if r["once"] and r["once_bytes"] >= min_bytes
-    ]
-    return sorted(rows, key=lambda r: (-r["once_bytes"], r["func"]))
-
-
 def _python(function) -> bool:
     """Whether a callable runs Python code of its own: a function, a method, or a C
     wrapper of one (``functools.lru_cache``, ``functools.wraps``)."""
     inner = getattr(function, "__func__", function)
     return hasattr(inner, "__code__") or hasattr(inner, "__wrapped__")
-
-
-def _deepest(func, folded) -> str:
-    """The function a call's peak was reached inside, following ``within`` down."""
-    seen = {func}
-    while True:
-        within = (folded.get(func) or {}).get("within")
-        if not within or within in seen or within not in folded:
-            return func
-        seen.add(within)
-        func = within
-
-
-def ranked(
-    records, top: int, min_bytes: int = MIN_BYTES, by: str = "ratio"
-) -> list[dict]:
-    """The calls that held the most beyond their inputs and results, at least `min_bytes`
-    over: for their size (``over`` over the larger of the inputs and result) by default,
-    in bytes with `by` ``bytes``. A call whose peak was reached inside a callee is that
-    callee's peak: it is listed under the callee (``callers``), not ranked apart. One-time
-    costs (`Survey`) are left out."""
-    folded = {f: r for f, r in fold(records, by).items() if "over" in r}
-    callers: dict = {}
-    for func, row in folded.items():
-        if row.get("within"):
-            callers.setdefault(_deepest(func, folded), []).append(func)
-    rows = [
-        {**r, "callers": sorted(callers.get(r["func"], ()))}
-        for r in folded.values()
-        if r["over"] >= min_bytes and not r.get("within")
-    ]
-    key = "over" if by == "bytes" else "ratio"
-    rows.sort(key=lambda r: (-r[key], r["func"]))
-    return rows[:top] if top else rows
 
 
 def mb(n):

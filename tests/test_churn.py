@@ -1,0 +1,133 @@
+"""Memory facts (`pysayme.churn`) and the default policy over them (`pysayme.policy`)."""
+
+import json
+import math
+
+import pytest
+
+from pysayme import churn, policy
+from pysayme.cli import main
+from pysayme.policy import Policy
+
+from test_peak import RANKING, RANKING_TESTS, _project, _run
+
+
+def test_histograms_merge_exactly_and_answer_percentiles():
+    a, b, whole = churn.Histogram(), churn.Histogram(), churn.Histogram()
+    for at, value in enumerate([0, 3, 1000, -50, 1 << 20, 7, 7, 1 << 30]):
+        (a if at % 2 else b).add(value, f"t{at}")
+        whole.add(value, f"t{at}")
+    merged = churn.Histogram.from_json(json.loads(json.dumps(a.to_json())))
+    merged.merge(b)
+    assert merged.to_json() == whole.to_json()
+    assert (merged.count, merged.total) == (
+        8,
+        sum([0, 3, 1000, -50, 1 << 20, 7, 7, 1 << 30]),
+    )
+    assert (merged.low, merged.high, merged.high_test) == (-50, 1 << 30, "t7")
+    assert merged.percentile(100) == 1 << 30 and merged.percentile(0) == -50
+    median = merged.percentile(50)
+    assert 7 <= median <= 7 * math.sqrt(2)  # the upper edge of 7's bin
+    assert churn.Histogram().percentile(50) is None
+
+
+def test_a_bin_holds_values_within_a_factor_of_root_two():
+    for value in (1, 2, 3, 1000, 1 << 20):
+        at = churn._bin(value)
+        assert churn._edge(at - 1) <= value < churn._edge(at) * 1.0000001
+
+
+def _record(rec, func, given, excess, **kw):
+    call = {"func": func, "test": kw.pop("test", "t"), "excess": excess,
+            "over": excess - given, "given": given, "made": 0,
+            "kept": kw.pop("kept", 0), "within": None,
+            "imported": kw.pop("imported", False)}  # fmt: skip
+    rec.later(func, given, excess)
+    rec.add(call)
+
+
+def test_the_reader_merges_workers_and_files(tmp_path):
+    one, two = churn.Recorder(10), churn.Recorder(10)
+    _record(one, "m.py:f", 100, 1000)
+    _record(one, "m.py:f", 100, 500)
+    _record(two, "m.py:f", 100, 2000)
+    path = tmp_path / "a.jsonl"
+    with open(path, "w", encoding="utf-8") as out:  # two workers append to one file
+        for rec in (one, two):
+            out.writelines(json.dumps(r) + "\n" for r in rec.lines("x"))
+    other = tmp_path / "b.jsonl"
+    other.write_text(
+        "\n".join(json.dumps(r) for r in churn.Recorder(10).lines("x")) + "\n"
+    )
+    facts = churn.load([path, other])
+    assert len(facts.headers) == 3
+    assert facts.funcs["m.py:f"]["calls"] == 3
+    assert facts.histogram("m.py:f", "excess").high == 2000
+    firsts = [c for c in facts.events("m.py:f") if c["first_at_size"]]
+    assert [(c["worker"], c["later"]) for c in firsts] == [(0, 500), (1, None)]
+    [row] = facts.functions("excess", 100)
+    assert row["value"] == 2000 and row["amplification"] is None
+
+
+def test_the_header_says_what_the_backend_measures(tmp_path):
+    project = _project(tmp_path, RANKING, RANKING_TESTS)
+    facts = _run(project, project / "s.jsonl")
+    [head] = facts.headers
+    assert head["schema"] == churn.SCHEMA and head["backend"] == "tracemalloc"
+    assert head["floor"] == 1 << 20 and head["caps"] == churn.CAPS
+    assert head["exactness"]["peak"] == "exact"
+    assert head["exactness"]["volume"] == "absent"
+    assert {"python", "numpy"} <= set(head["versions"])
+    assert facts.functions("excess")  # histograms for every function over the floor
+
+
+def test_scaling_is_the_slope_across_input_sizes():
+    rec = churn.Recorder(1)
+    for n in (1 << 10, 1 << 12, 1 << 14):
+        _record(rec, "m.py:square", n, n * n)
+    facts = churn.Facts()
+    for record in rec.lines("x"):
+        facts.add(record, 0)
+    assert facts.scaling("m.py:square") == pytest.approx(2.0, abs=0.05)
+
+
+def test_a_policy_file_overrides_the_defaults(tmp_path):
+    rules = tmp_path / "policy.toml"
+    rules.write_text('by = "bytes"\ninclude-first-calls = true\ntop = 3\n')
+    got = policy.read_policy(rules)
+    assert got == Policy(by="bytes", include_first_calls=True, top=3)
+    assert got.but(top=5, by=None).top == 5 and got.but(by=None).by == "bytes"
+    rules.write_text("min_bytes = 1\n")
+    with pytest.raises(ValueError, match="unknown policy keys"):
+        policy.read_policy(rules)
+
+
+def test_including_first_calls_puts_a_one_time_cost_back(tmp_path):
+    project = _project(tmp_path, RANKING, RANKING_TESTS)
+    facts = _run(project, project / "s.jsonl")
+    plain = {r["func"] for r in policy.ranked(facts, Policy(top=0))}
+    assert "proj.py:planned" not in plain
+    first = {
+        r["func"] for r in policy.ranked(facts, Policy(top=0, include_first_calls=True))
+    }
+    assert "proj.py:planned" in first
+    # its peak is the imported module's own code: folded, not ranked apart
+    assert "over" not in policy.fold(facts)["proj.py:imports"]
+    assert "over" in policy.fold(facts, Policy(include_imports=True))["proj.py:imports"]
+
+
+def test_churn_report_judges_a_saved_facts_file(tmp_path, capsys):
+    project = _project(tmp_path, RANKING, RANKING_TESTS)
+    path = project / "s.jsonl"
+    facts = _run(project, path)
+    assert main(["churn", "report", str(path), "--top", "2"]) == 0
+    out = capsys.readouterr().out
+    first, second = (r["func"] for r in policy.ranked(facts, Policy(top=2)))
+    assert out.index(first + ":") < out.index(second + ":")
+    assert "one-time costs, left out of the ranking" in out and "proj.py:planned" in out
+    rules = tmp_path / "p.toml"
+    rules.write_text("include-first-calls = true\ninclude-imports = true\ntop = 0\n")
+    assert main(["churn", "report", str(path), "--policy", str(rules)]) == 0
+    out = capsys.readouterr().out
+    assert "proj.py:planned:" in out and "one-time costs" not in out
+    assert main(["churn", "report", str(tmp_path / "none.jsonl")]) == 2
