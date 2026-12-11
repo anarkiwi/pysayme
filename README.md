@@ -78,6 +78,7 @@ pysayme advise --kind PARALLEL JIT        # only some kinds of advice
 pysayme advise --profile out.prof         # rank by time measured with cProfile
 pysayme memory                            # fail on arrays held that need not be (prototype)
 pysayme sensitivity -- -n 4 tests         # rerun tests with returned arrays perturbed (prototype)
+pysayme peak --floor -- -n 4 tests        # rank calls by peak memory, name the lines (advice)
 ```
 
 `vectorize` is a gate: findings use the allowlist like duplicates do (`check --vectorize`,
@@ -86,16 +87,23 @@ valuable first, the loops where a manual change pays (vectorize, spread independ
 iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 [docs/vectorize.md](docs/vectorize.md).
 
-`memory` (a prototype; `check --memory`) fails on copies of arrays that are only read,
-arrays sent through a Python list and back, and bool masks stored as `int64` or `float64`.
+`memory` (a prototype; `check --memory`) fails on:
+- copies of arrays that are only read;
+- copies of arrays just made, which nothing else holds (`FRESH`);
+- arrays sent through a Python list and back;
+- bool masks stored as `int64` or `float64`.
 With `trace-memory = true`, a traced run also profiles every array a project function
 returns: it fails on one stored wider than every traced value needs (`narrow:`), and on one
 holding the same bytes as a live array another call returned (`replica:`), and on one
-whose every slice along an axis is equal (`broadcast:`). `sensitivity` reruns each test in
+whose every slice along an axis is equal (`broadcast:`), and on a view that alone keeps a
+buffer at least four times its size alive (`retain:`). `sensitivity` reruns each test in
 forked children with an array a project function returned perturbed as it returns. It
 fails on an array nothing downstream reads (`void:`) and on a half never read
 (`partial:`). It also advises where rounding through `float32` changes no decision
-downstream (`precision:`). See [docs/memory.md](docs/memory.md).
+downstream (`precision:`). `peak` is advice. It ranks project calls by the memory they
+held beyond their inputs and result, then reruns each top call's test to name the lines
+that held the peak, inside dependencies too. With `--floor` it also says whether each
+function would lower through XLA. See [docs/memory.md](docs/memory.md).
 
 ## Configuration
 
