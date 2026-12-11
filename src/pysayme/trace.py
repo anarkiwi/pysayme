@@ -167,8 +167,11 @@ MEMORY_BYTES = 4096
 MEMORY_LIVE = 4096
 #: Live returned arrays of one signature a new one is compared with, newest first.
 CANDIDATES = 32
-#: How many times larger than a returned view its base must be to be a retention candidate.
-RETAIN_RATIO = 4
+#: How many times larger than the returned views of it a buffer must be for a ``retain:``
+#: finding (``trace-retain-ratio``, the default), and to be recorded at all.
+RETAIN_RATIO, RETAIN_FLOOR = 4, 2
+#: The smallest buffer watched: what watching costs, not the gate.
+RETAIN_BUFFER = 4096
 #: Project returns between the checks of whether a candidate view alone keeps its base.
 RETAIN_CHECK = 64
 #: Candidate views held (by weak reference) at once; members of a returned container
@@ -994,16 +997,13 @@ class Trace:
         self._live[signature] = live[-CANDIDATES:]
 
     def retain(self, func: str, views: list) -> None:
-        """Note the returned views whose buffer is at least `RETAIN_RATIO` times their size
-        (and `MEMORY_BYTES` more) as retention candidates, each once however many project
+        """Note the returned views whose buffer is at least `RETAIN_FLOOR` times their size
+        (and `RETAIN_BUFFER` bytes) as retention candidates, each once however many project
         functions pass it on: it is the first (innermost) function's."""
         with self._lock:
             for where, view in views:
                 size = _root_bytes(view)
-                if (
-                    size < RETAIN_RATIO * view.nbytes
-                    or size - view.nbytes < MEMORY_BYTES
-                ):
+                if size < max(RETAIN_FLOOR * view.nbytes, RETAIN_BUFFER):
                     continue
                 held = self._pending.get(id(view))
                 if held is not None and held[0]() is view:
@@ -1011,7 +1011,7 @@ class Trace:
                 got = self.retained.setdefault(
                     (func, where),
                     {"calls": 0, "view": 0, "root": 0, "held": 0, "drag": 0,
-                     "scopes": set()},
+                     "ratio": 0.0, "scopes": set()},
                 )  # fmt: skip
                 got["calls"] += 1
                 if size > got["root"]:
@@ -1023,7 +1023,8 @@ class Trace:
         """Confirm the candidate views still alive that alone keep their base alive: every
         reference to the base is one of those views'. Any other holder (a name, a
         container, a view that is no candidate) leaves it unconfirmed, for now. A
-        confirmation adds the buffer's bytes to the candidate's ``drag``."""
+        confirmation adds the buffer's bytes to the candidate's ``drag``, and keeps the
+        largest buffer-to-views ratio confirmed (``ratio``), which the gate compares."""
         with self._lock:
             groups: dict = collections.defaultdict(list)
             alive = {}
@@ -1043,13 +1044,15 @@ class Trace:
                 # The views together: many windows of one buffer may cover it.
                 size = _root_bytes(members[0][0])
                 kept = sum(view.nbytes for view, _ in members)
-                if size < RETAIN_RATIO * kept or size - kept < MEMORY_BYTES:
+                if size < RETAIN_FLOOR * kept:
                     continue
+                ratio = size / max(kept, 1)
                 for where in {where for _, where in members}:
                     got = self.retained.get(where)
                     if got is not None:
                         got["held"] += 1
                         got["drag"] += size - kept
+                        got["ratio"] = max(got["ratio"], ratio)
                         got["scopes"].add(self._scope)
             del groups
 

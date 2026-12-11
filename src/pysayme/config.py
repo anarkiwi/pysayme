@@ -13,7 +13,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 from . import extract, match, vectorize
-from .trace import MIN_BYTES, OUTPUT
+from .trace import MIN_BYTES, OUTPUT, RETAIN_RATIO
 
 SELF = "pysayme"
 TOOL_DISTS = (
@@ -97,6 +97,7 @@ class Config:
     trace_children: bool = True
     trace_output: str = OUTPUT
     trace_min_bytes: int = MIN_BYTES
+    trace_retain_ratio: float = RETAIN_RATIO
     trace_tests: bool = False
     trace_pytest_args: list = field(default_factory=list)
 

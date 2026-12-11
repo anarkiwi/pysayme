@@ -337,7 +337,11 @@ def check_trace(cfg, calls, records=()):
     )
     if records:
         more, seen, notes = memory.judge(
-            records, cfg.trace_min_bytes, cfg.wide, cfg.trace_tests
+            records,
+            cfg.trace_min_bytes,
+            cfg.wide,
+            cfg.trace_tests,
+            cfg.trace_retain_ratio,
         )
         found.update(more)
         occurred = set(occurred) | seen

@@ -50,7 +50,6 @@ BROADCAST = "broadcast:"
 RETAIN = "retain:"
 #: Returns a broadcast must hold at, each with the axis longer than one.
 BROADCAST_CALLS = 2
-RETAIN_RATIO_TEXT = f"{RETAIN_RATIO}x"
 #: Named single-use elementwise intermediates one function must hold to be reported.
 CHAIN_MIN = 2
 #: Provenance passes beyond `vectorize`'s three, until the kinds stop changing.
@@ -92,6 +91,34 @@ FRESH_NP = frozenset(
 )
 #: numpy functions that convert only when they must: a view of an array already right.
 MAYBE_NP = frozenset(("asarray", "ascontiguousarray", "asfortranarray", "asanyarray"))
+#: numpy and scipy functions that return a tuple of arrays: unpacked, each name is an
+#: array (the positions that are, when not every one is).
+TUPLED = {
+    **dict.fromkeys(
+        """linalg.svd linalg.qr linalg.eig linalg.eigh meshgrid histogram histogram2d
+        divmod modf frexp nonzero indices tril_indices triu_indices diag_indices
+        broadcast_arrays split array_split hsplit vsplit dsplit""".split()
+    ),
+    "linalg.lstsq": (0, 1, 3),
+    "histogramdd": (0,),
+}
+SCIPY_TUPLED = {
+    **dict.fromkeys(
+        """signal.welch signal.periodogram signal.csd signal.coherence signal.stft
+        signal.istft signal.spectrogram signal.freqz signal.freqs signal.sosfreqz
+        signal.group_delay linalg.svd linalg.qr linalg.eig linalg.eigh linalg.lu
+        linalg.lu_factor""".split()
+    ),
+    "signal.find_peaks": (0,),
+}
+#: Of `TUPLED`, the ones whose arrays are views of their arguments.
+TUPLED_VIEWS = frozenset(
+    "split array_split hsplit vsplit dsplit broadcast_arrays".split()
+)
+#: Filter designs that return ``(b, a)`` unless an ``output=`` asks for another form.
+DESIGNS = frozenset(
+    "butter cheby1 cheby2 ellip bessel iirfilter iirnotch iirpeak iirdesign".split()
+)
 HOW = {
     "FRESH": "the copied array is new and held by nothing else: drop the copy and use "
     "it directly",
@@ -126,6 +153,84 @@ class Finding(NamedTuple):
             f"{self.path}:{self.line} {self.qualname} {self.kind}: `{self.source}`"
             f"{extra}; {HOW[self.kind]} [{self.key()}]"
         )
+
+
+def _unpacked(sc, target, value):
+    """`(name, part, kind)` of each name a tuple assignment binds, `part` the expression
+    its array comes from where the value spells it, else the whole value; `kind` `ARRAY`
+    when the value says so, else None. A starred target, or a value whose length is not
+    known, binds nothing known."""
+    if not isinstance(target, (ast.Tuple, ast.List)):
+        return []
+    elts = target.elts
+    if any(not isinstance(e, ast.Name) for e in elts):
+        return []
+    if isinstance(value, (ast.Tuple, ast.List)):
+        if len(value.elts) != len(elts) or any(
+            isinstance(v, ast.Starred) for v in value.elts
+        ):
+            return []
+        return [(e.id, v, sc.kind(v)) for e, v in zip(elts, value.elts)]
+    if not isinstance(value, ast.Call):
+        return [(e.id, value, None) for e in elts]
+    full = sc.res(value.func) or ""
+    head, _, tail = full.partition(".")
+    kws = {kw.arg for kw in value.keywords}
+    table = TUPLED if head == "numpy" else SCIPY_TUPLED if head == "scipy" else {}
+    if tail in table:
+        at = table[tail]
+    elif (
+        head == "numpy"
+        and tail == "unique"
+        and kws & {"return_index", "return_inverse", "return_counts"}
+    ):
+        at = None
+    elif head == "numpy" and tail == "where" and len(value.args) == 1:
+        at = None
+    elif (
+        head == "scipy"
+        and tail.startswith("signal.")
+        and (tail.removeprefix("signal.") in DESIGNS and "output" not in kws)
+    ):
+        at = None
+    elif head == "scipy" and tail == "signal.lfilter" and "zi" in kws:
+        at = None
+    else:
+        return [(e.id, value, None) for e in elts]
+    return [
+        (e.id, value, ARRAY if at is None or i in at else None)
+        for i, e in enumerate(elts)
+    ]
+
+
+class _MemScope(_Scope):
+    """`vectorize`'s provenance, and the names a tuple assignment binds:
+    ``u, s, vh = np.linalg.svd(m)``, ``f, p = welch(x)``, ``a, b = x * 2, y + 1``."""
+
+    def _pass(self):
+        super()._pass()
+        kinds = defaultdict(set)
+        single = set()
+        for n in _own(self.body):
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        single.add(t.id)
+                    for name, _, kind in _unpacked(self, t, n.value):
+                        kinds[name].add(kind)
+            elif isinstance(n, (ast.AugAssign, ast.For, ast.AnnAssign)):
+                single.update(_names(n.target))
+            elif isinstance(n, (ast.With, ast.AsyncWith)):
+                for item in n.items:
+                    if item.optional_vars is not None:
+                        single.update(_names(item.optional_vars))
+        for name, got in kinds.items():
+            if got != {ARRAY}:
+                self.env.pop(name, None)
+            elif name not in single:
+                self.env[name] = ARRAY
+            elif self.env.get(name) != ARRAY:
+                self.env.pop(name, None)
 
 
 def _names(node):
@@ -192,12 +297,28 @@ class _Uses:
             if other != name:
                 self.aliases[name].add(other)
 
+    def _unpack(self, target, value):
+        """`a, b = value`: each name may be the array of the part it is bound from; the
+        parts of ``np.split`` and ``np.broadcast_arrays`` are views of their arguments.
+        """
+        for name, part, _ in _unpacked(self.sc, target, value):
+            if isinstance(part, ast.Call):
+                full = self.sc.res(part.func) or ""
+                if full.removeprefix("numpy.") in TUPLED_VIEWS:
+                    for a in part.args:
+                        self.alias(name, a)
+                continue
+            self.alias(name, part)
+
     def resolve(self):
-        """Spread writes and escapes from each name to the names it may alias."""
+        """Spread writes and escapes from each name to the names it may alias, and writes
+        back: a view's values change when the array it views is written."""
         for _ in range(4):
             for name, others in self.aliases.items():
                 if name in self.written:
                     self.written |= others
+                elif self.written & others:
+                    self.written.add(name)
                 if name in self.escapes:
                     self.escapes |= others
 
@@ -220,6 +341,7 @@ class _Uses:
                     if isinstance(t, (ast.Tuple, ast.List)):
                         for e in t.elts:
                             self._store(e)
+                        self._unpack(t, n.value)
         elif isinstance(n, ast.AugAssign):
             name = _base(n.target)
             if name:
@@ -531,7 +653,7 @@ def scan(source, rel, cfg):
             continue
         a = fn.args
         params = a.posonlyargs + a.args + a.kwonlyargs
-        sc = _Scope(aliases, {}, cfg, params, fn.body)
+        sc = _MemScope(aliases, {}, cfg, params, fn.body)
         for _ in range(SETTLE):  # a long chain of names takes a pass a link
             held = dict(sc.env)
             sc._pass()  # pylint: disable=protected-access
@@ -639,7 +761,7 @@ def _fold_narrow(records):
     return narrow
 
 
-def judge(records, min_bytes, wide=None, tests=False):
+def judge(records, min_bytes, wide=None, tests=False, retain_ratio=RETAIN_RATIO):
     """`({key: message}, occurred, notices)` of a traced run's memory records
     (`trace.read_memory`).
 
@@ -653,7 +775,9 @@ def judge(records, min_bytes, wide=None, tests=False):
       twice: that is the storage side of a repeat, and is a notice.
 
     A finding holds at least `min_bytes`; `occurred` is every narrowing and replica key at
-    any size and tier, so an allowlist entry does not go stale when its tier changes.
+    any size and tier, so an allowlist entry does not go stale when its tier changes. A
+    ``retain:`` finding is gated on its buffer being at least `retain_ratio` times the
+    views that keep it, whatever its size.
     Arrays returned by test code are left out unless `tests`.
     """
     found, occurred, unproved, constant = {}, set(), [], []
@@ -711,22 +835,29 @@ def judge(records, min_bytes, wide=None, tests=False):
                 f"{len(got['scopes'])} tests, up to {_mb(got['bytes'])} held twice): return "
                 f"the input, a view, or the array already held [{key}]"
             )
-    loose = _retained(records, found, occurred, min_bytes, wide, tests)
-    return found, occurred, _notices(unproved, twice, min_bytes, constant, loose)
+    loose = _retained(records, found, occurred, retain_ratio, wide, tests)
+    return (
+        found,
+        occurred,
+        _notices(unproved, twice, min_bytes, constant, loose, retain_ratio),
+    )
 
 
-def _retained(records, found, occurred, min_bytes, wide, tests):
-    """Add the ``retain:`` findings; the candidates never confirmed, for the notice."""
+def _retained(records, found, occurred, ratio, wide, tests):
+    """Add the ``retain:`` findings, those confirmed with a buffer at least `ratio` times
+    the views that alone kept it; the candidates never confirmed, for the notice."""
     folded = {}
     for r in (r for r in records if r.get("kind") == "retain"):
         if not tests and _testing(r["func"], wide):
             continue
         got = folded.setdefault(
             (r["func"], r["where"]),
-            {"calls": 0, "view": 0, "root": 0, "held": 0, "drag": 0, "scopes": set()},
-        )
+            {"calls": 0, "view": 0, "root": 0, "held": 0, "drag": 0, "ratio": 0.0,
+             "scopes": set()},
+        )  # fmt: skip
         for k in ("calls", "held", "drag"):
             got[k] += r[k]
+        got["ratio"] = max(got["ratio"], r.get("ratio", 0.0))
         if r["root"] > got["root"]:
             got["root"], got["view"] = r["root"], r["view"]
         got["scopes"].update(r["scopes"])
@@ -735,15 +866,16 @@ def _retained(records, found, occurred, min_bytes, wide, tests):
         extra = got["root"] - got["view"]
         key = f"{RETAIN}{func}{where}"
         if not got["held"]:
-            if extra >= min_bytes:
+            if got["root"] >= ratio * max(got["view"], 1):
                 loose.append((extra, f"{func}{where}", got))
             continue
         occurred.add(key)
-        if extra < min_bytes:
+        if got["ratio"] < ratio:
             continue
         found[key] = (
             f"{func}{where} returns a view of {_mb(got['view'])} that alone keeps a "
-            f"{_mb(got['root'])} buffer alive: nothing else held the buffer at "
+            f"{_mb(got['root'])} buffer alive, {got['ratio']:.0f}x the views of it "
+            "returned: nothing else held the buffer at "
             f"{got['held']} checks in {len(got['scopes'])} tests ({got['calls']} returns). "
             "Copy the part kept (.copy()) so the rest can be freed, or return the indices "
             f"[{key}]"
@@ -774,12 +906,12 @@ def _broadcast(where, got):
     )
 
 
-def _notices(unproved, twice, min_bytes, constant=(), loose=()):
+def _notices(unproved, twice, min_bytes, constant=(), loose=(), ratio=RETAIN_RATIO):
     lines = []
     if loose:
         lines.append(
             f"{len(loose)} functions returned views of a buffer at least "
-            f"{RETAIN_RATIO_TEXT} their size that something else still held at every "
+            f"{ratio:g}x their size that something else still held at every "
             "check (the largest first):"
         )
         lines += [

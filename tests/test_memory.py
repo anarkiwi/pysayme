@@ -81,6 +81,78 @@ def test_a_copy_of_a_name_not_known_to_be_an_array_is_not_reported():
     assert kinds("def f(x):\n    y = x.copy()\n    return len(y)\n") == []
 
 
+# -- tuple unpacking -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bind",
+    [
+        "u, s, vh = np.linalg.svd(m)",
+        "_, s, _ = np.linalg.svd(m)",
+        "q, s = np.linalg.qr(m)",
+        "s, edges = np.histogram(m)",
+        "s, other = m * 2, m + 1",
+        "counts, s = np.unique(m, return_counts=True)",
+    ],
+)
+def test_names_bound_by_tuple_unpacking_are_arrays(bind):
+    found = scan(f"""
+        def f(m: np.ndarray):
+            {bind}
+            t = s.copy()
+            return float(t.sum())
+        """)
+    assert [f.kind for f in found] == ["COPY"], bind
+
+
+@pytest.mark.parametrize(
+    "bind",
+    [
+        "s, rest = np.unique(m)",  # one array: its first two elements
+        "s, *rest = np.linalg.svd(m)",
+        "s, n = np.linalg.lstsq(m, m)[:2]",
+        "s, b = m",  # rows, or elements: the source cannot say
+    ],
+)
+def test_unpacking_whose_parts_are_not_known_arrays_binds_nothing(bind):
+    assert kinds(f"""
+        def f(m: np.ndarray):
+            {bind}
+            t = s.copy()
+            return float(t.sum())
+        """) == []
+
+
+def test_a_fresh_copy_of_unpacked_arrays_is_reported():
+    found = scan("""
+        import scipy.signal
+        def f(x: np.ndarray):
+            freqs, power = scipy.signal.welch(x)
+            return np.copy(power * 2.0), freqs
+        """)
+    assert [f.kind for f in found] == ["FRESH"]
+
+
+def test_a_split_part_is_a_view_of_what_was_split():
+    assert kinds("""
+        def f(x: np.ndarray):
+            a, b = np.split(x, 2)
+            t = a.copy()
+            x[0] = 9.0
+            return float(t.sum())
+        """) == []
+
+
+def test_a_view_changes_when_its_base_is_written():
+    assert kinds("""
+        def f(x: np.ndarray):
+            v = x[1:]
+            t = v.copy()
+            x[1] = 9.0
+            return float(t.sum())
+        """) == []
+
+
 # -- ROUNDTRIP, WIDEN, CHAIN ---------------------------------------------------------------
 
 
@@ -252,6 +324,12 @@ def fixture_traced(monkeypatch, tmp_path):
             def windows(n):
                 big = np.zeros(1 << 16)
                 return [big[at : at + 4096] for at in range(0, 1 << 16, 4096)]
+
+            def small_head(n):
+                return np.zeros(512)[:8]
+
+            def third(n):
+                return np.zeros(3 << 12)[: 1 << 12]
             """))
     spec = importlib.util.spec_from_file_location("proj_memory", source)
     module = importlib.util.module_from_spec(spec)
@@ -514,6 +592,20 @@ def test_a_view_that_alone_keeps_a_large_buffer_alive_is_retention(traced):
     assert "3 returns" not in found["retain:proj.py:head"]  # passed_on's is head's
     assert occurred >= set(found)
     assert "proj.py:shared: 128 B" not in notes and "proj.py:shared:" in notes
+
+
+def test_retention_is_gated_on_the_ratio_not_the_bytes(traced):
+    with tr.Trace() as trace:
+        kept = [traced.small_head(1), traced.third(2)]
+        trace.check_retained()
+        assert kept
+    records = trace._memory_lines()
+    found, _, notes = memory.judge(records, 1 << 20)  # min_bytes plays no part
+    assert set(found) == {"retain:proj.py:small_head"}
+    assert "64x the views" in found["retain:proj.py:small_head"]
+    assert "third" not in notes  # confirmed, under the ratio: neither
+    found, _, _ = memory.judge(records, 1 << 20, retain_ratio=2)
+    assert set(found) == {"retain:proj.py:small_head", "retain:proj.py:third"}
 
 
 def test_views_are_found_inside_containers_and_objects():
