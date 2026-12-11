@@ -92,6 +92,7 @@ import time
 import tomllib
 import types
 import warnings
+import weakref
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -160,6 +161,14 @@ OUTPUT = ".pysayme/trace.jsonl"
 MIN_BYTES = 4096
 #: The prefix of a repeat's allowlist key.
 REPEAT = "repeat:"
+#: The fewest bytes a returned array must hold for ``trace-memory`` to profile it.
+MEMORY_BYTES = 4096
+#: Distinct live digests held before the dead ones are swept.
+MEMORY_LIVE = 4096
+#: Elements checked first when a float array is tested for an exact narrower form.
+SAMPLE = 1024
+#: Integer dtypes tried, narrowest first, for an integer array's values.
+_NARROW_INTS = (np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32)
 #: Frames a call site names, innermost first.
 DEPTH = 3
 #: Project frames a call keeps, innermost first: enough to reach the test function.
@@ -253,6 +262,7 @@ def settings() -> dict:
         return tuple(one for one in found if one)
 
     children = os.environ.get("REDUNDANCY_CHILDREN")
+    memory = os.environ.get("REDUNDANCY_MEMORY")
     output = os.environ.get("REDUNDANCY_TRACE") or os.path.join(
         base, table.get("trace-output", OUTPUT)
     )
@@ -266,6 +276,7 @@ def settings() -> dict:
             table.get("trace-children", True) if children is None else children != "0"
         ),
         "base": base,
+        "memory": table.get("trace-memory", False) if memory is None else memory != "0",
     }
 
 
@@ -498,6 +509,109 @@ def _started(code, _offset):
     return None
 
 
+def _fits(value: np.ndarray) -> str:  # pylint: disable=too-many-return-statements
+    """The narrowest dtype (as `dtype.str`) that holds every value of `value` exactly: a
+    smaller integer type (or bool) for integers, ``float32`` for a ``float64`` that
+    round-trips through it, the real part's for a complex array whose imaginary part is
+    zero, ``complex64`` for a ``complex128`` that round-trips. Floats are never offered an
+    integer type: that would change what division and overflow do."""
+    kind = value.dtype.kind
+    if value.size == 0:
+        return value.dtype.str
+    if kind in "iu":
+        low, high = int(value.min()), int(value.max())
+        if low >= 0 and high <= 1:
+            return np.dtype(np.bool_).str
+        for one in _NARROW_INTS:
+            info = np.iinfo(one)
+            if info.min <= low and high <= info.max:
+                found = np.dtype(one)
+                return found.str if found.itemsize < value.itemsize else value.dtype.str
+        return value.dtype.str
+    if kind == "f" and value.itemsize > 4:
+        return "<f4" if _exact(value, np.float32) else value.dtype.str
+    if kind == "c":
+        if not value.imag.any():
+            return _fits(np.ascontiguousarray(value.real))
+        if value.itemsize > 8 and _exact(value, np.complex64):
+            return np.dtype(np.complex64).str
+    return value.dtype.str
+
+
+def _exact(value: np.ndarray, narrow) -> bool:
+    """Whether `value` round-trips through dtype `narrow` unchanged, a sample first."""
+    flat = value.reshape(-1)
+    for part in (flat[:SAMPLE], flat):
+        with np.errstate(all="ignore"):
+            back = part.astype(narrow).astype(value.dtype)
+        if not np.array_equal(back, part, equal_nan=True):
+            return False
+    return True
+
+
+def _given(frame, code) -> set:
+    """The dtypes (as `dtype.str`) of the arrays a returning frame was given: its arguments,
+    and the arrays in a list, tuple or dict argument. A return of one of these dtypes is
+    the width the function was handed, not one it chose."""
+    names = code.co_varnames[
+        : code.co_argcount
+        + code.co_kwonlyargcount
+        + bool(code.co_flags & inspect.CO_VARARGS)  # pylint: disable=no-member
+        + bool(code.co_flags & inspect.CO_VARKEYWORDS)  # pylint: disable=no-member
+    ]
+    seen = set()
+    for name in names:
+        value = frame.f_locals.get(name)
+        parts = (
+            value.values()
+            if isinstance(value, dict)
+            else (value if isinstance(value, (list, tuple)) else (value,))
+        )
+        seen.update(one.dtype.str for one in parts if isinstance(one, np.ndarray))
+    return seen
+
+
+def _returned(code, _offset, value):
+    """``PY_RETURN`` (with ``trace-memory``): profile the arrays a project function returns,
+    alone or in a tuple: their narrowest exact dtype and whether a live array already holds
+    their bytes. A library's code stops reporting after its first return."""
+    try:
+        project = _PROJECT_FILES.get(code.co_filename)
+        if project is None:
+            project = _PROJECT_FILES[code.co_filename] = _project(code.co_filename)
+        if not project:
+            return sys.monitoring.DISABLE
+        trace = _top()
+        if trace is None or trace.depth():
+            return None
+        if isinstance(value, np.ndarray):
+            held = [(-1, value)]
+        elif type(value) is tuple:  # pylint: disable=unidiomatic-typecheck
+            held = [
+                (at, one) for at, one in enumerate(value) if isinstance(one, np.ndarray)
+            ]
+        else:
+            return None
+        held = [
+            (at, one)
+            for at, one in held
+            if one.nbytes >= MEMORY_BYTES and not one.dtype.hasobject
+        ]
+        if held:
+            given = _given(sys._getframe(1), code)
+            func = (
+                f"{_relative(code.co_filename, settings()['base'])}:{code.co_qualname}"
+            )
+            trace._local.depth = 1
+            try:
+                trace.profile(func, held, given)
+            finally:
+                trace._local.depth = 0
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+    return None
+
+
 def _monitor() -> bool:
     """Number invocations from now on; whether a ``sys.monitoring`` tool id was free."""
     global _INVOKED  # pylint: disable=global-statement
@@ -512,7 +626,11 @@ def _monitor() -> bool:
         _INVOKED = threading.local()
         _PROJECT_FILES.clear()
         monitoring.register_callback(tool, monitoring.events.PY_START, _started)
-        monitoring.set_events(tool, monitoring.events.PY_START)
+        events = monitoring.events.PY_START
+        if settings()["memory"]:
+            monitoring.register_callback(tool, monitoring.events.PY_RETURN, _returned)
+            events |= monitoring.events.PY_RETURN
+        monitoring.set_events(tool, events)
         # Code a disabled event left silent under an earlier trace reports again.
         monitoring.restart_events()
         _MONITOR["tool"] = tool
@@ -528,6 +646,7 @@ def _unmonitor() -> None:
     monitoring = sys.monitoring
     monitoring.set_events(tool, 0)
     monitoring.register_callback(tool, monitoring.events.PY_START, None)
+    monitoring.register_callback(tool, monitoring.events.PY_RETURN, None)
     monitoring.free_tool_id(tool)
     _MONITOR["tool"] = None
 
@@ -597,6 +716,12 @@ class Trace:
     flush: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _flushed: float = field(default_factory=time.monotonic)
+    #: With ``trace-memory``: `(func, index, dtype) -> profile` of the arrays project
+    #: functions returned, and `(func, held) -> count` of the replicas among them.
+    memory: dict = field(default_factory=dict)
+    replicas: dict = field(default_factory=dict)
+    #: digest -> `[(weakref, func)]` of the live returned arrays holding those bytes.
+    _live: dict = field(default_factory=dict)
 
     @property
     def scope(self) -> str:
@@ -657,6 +782,73 @@ class Trace:
         except Exception:  # pylint: disable=broad-exception-caught
             self.errors += 1
 
+    def profile(self, func: str, held: list, given: set = frozenset()) -> None:
+        """Record the `(index, array)` pairs project function `func` returned. The width
+        of an array of a dtype among `given` (`_given`) is its caller's: it is not
+        profiled, but its bytes are still compared with the live arrays."""
+        with self._lock:
+            self._profile(func, held, given)
+
+    def _profile(self, func: str, held: list, given) -> None:
+        for at, value in held:
+            kind = value.dtype.str
+            if kind not in given:
+                self._narrow(func, at, kind, value)
+            self._replica(func, value)
+        if len(self._live) > 4 * MEMORY_LIVE:
+            self._live = {
+                key: refs
+                for key, refs in self._live.items()
+                if any(ref() is not None for ref, _ in refs)
+            }
+
+    def _narrow(self, func: str, at: int, kind: str, value: np.ndarray) -> None:
+        got = self.memory.setdefault(
+            (func, at, kind),
+            {"fits": _fits(value), "calls": 0, "bytes": 0, "scopes": set()},
+        )
+        if got["calls"]:
+            got["fits"] = np.promote_types(got["fits"], _fits(value)).str
+        got["calls"] += 1
+        got["bytes"] = max(got["bytes"], value.nbytes)
+        got["scopes"].add(self._scope)
+
+    def _replica(self, func: str, value: np.ndarray) -> None:
+        digest = _digest(value)
+        if digest.startswith("C:"):
+            return
+        live = [
+            (ref, one) for ref, one in self._live.get(digest, ()) if ref() is not None
+        ]
+        for ref, _ in live:
+            other = ref()
+            if other is value or np.may_share_memory(other, value):
+                self._live[digest] = live
+                return
+        if live:
+            got = self.replicas.setdefault(
+                (func, live[0][1]), {"count": 0, "bytes": 0, "scopes": set()}
+            )
+            got["count"] += 1
+            got["bytes"] = max(got["bytes"], value.nbytes)
+            got["scopes"].add(self._scope)
+        live.append((weakref.ref(value), func))
+        self._live[digest] = live
+
+    def _memory_lines(self) -> list[dict]:
+        """The memory records held, as `read_memory` reads them, and forget them."""
+        out = [
+            {"kind": "narrow", "func": func, "index": at, "dtype": kind,
+             **{**got, "scopes": sorted(got["scopes"])}}
+            for (func, at, kind), got in self.memory.items()
+        ] + [
+            {"kind": "replica", "func": func, "held": held,
+             **{**got, "scopes": sorted(got["scopes"])}}
+            for (func, held), got in self.replicas.items()
+        ]  # fmt: skip
+        self.memory, self.replicas = {}, {}
+        return out
+
     def patch_all(self, load: bool = True) -> list[str]:
         """Wrap every primitive and every function the settings name whose module is
         imported, and with `load` import the ones the settings name; the names the settings
@@ -687,6 +879,7 @@ class Trace:
                     "REDUNDANCY_SCOPE",
                     "REDUNDANCY_TAG",
                     "REDUNDANCY_BASE",
+                    "REDUNDANCY_MEMORY",
                     "PYTHONPATH",
                     *(f"REDUNDANCY_{key.upper()}" for key in _LISTS),
                 )
@@ -698,6 +891,7 @@ class Trace:
             os.environ["REDUNDANCY_SCOPE"] = self._scope
             os.environ["REDUNDANCY_TAG"] = self._tag
             os.environ["REDUNDANCY_BASE"] = settings()["base"]
+            os.environ["REDUNDANCY_MEMORY"] = "1" if settings()["memory"] else "0"
             ahead = os.environ.get("PYTHONPATH")
             os.environ["PYTHONPATH"] = _CHILD + (os.pathsep + ahead if ahead else "")
         _warn_compiled()
@@ -721,11 +915,13 @@ class Trace:
         with self._lock:
             held, self.calls = self.calls, []
             self._flushed = time.monotonic()
-        if held:
+            memory = self._memory_lines()
+        if held or memory:
             where = path or self.output
             os.makedirs(os.path.dirname(os.path.abspath(where)), exist_ok=True)
             with open(where, "a", encoding="utf-8") as out:
                 out.writelines(json.dumps(one.__dict__) + "\n" for one in held)
+                out.writelines(json.dumps(one) + "\n" for one in memory)
 
 
 def _top() -> Trace | None:
@@ -1374,17 +1570,27 @@ def _written(path: str) -> list[str]:
     return sorted(set(glob.glob(path)) | set(_companions(path)))
 
 
-def read(path: str) -> list[dict]:
-    """The calls of a trace file and of the files beside it a worker or child wrote; a
-    pattern in `path` names its files."""
+def _lines(path: str) -> list[dict]:
     names = _written(path)
     if not names:
         raise FileNotFoundError(path)
-    calls = []
+    rows = []
     for name in names:
         with open(name, encoding="utf-8") as lines:
-            calls += [json.loads(line) for line in lines if line.strip()]
-    return calls
+            rows += [json.loads(line) for line in lines if line.strip()]
+    return rows
+
+
+def read(path: str) -> list[dict]:
+    """The calls of a trace file and of the files beside it a worker or child wrote; a
+    pattern in `path` names its files."""
+    return [row for row in _lines(path) if "kind" not in row]
+
+
+def read_memory(path: str) -> list[dict]:
+    """The ``trace-memory`` records (``kind`` ``narrow`` or ``replica``) of the files `read`
+    reads."""
+    return [row for row in _lines(path) if "kind" in row]
 
 
 def _listed(rows: list[dict]) -> list[dict]:

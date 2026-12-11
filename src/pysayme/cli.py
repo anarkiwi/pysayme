@@ -11,10 +11,10 @@ import sys
 import tempfile
 import time
 
-from . import __version__, advise, gate, semantic, sources, vectorize
+from . import __version__, advise, gate, memory, semantic, sources, vectorize
 from .config import load_config
 
-COMMANDS = ("check", "rank", "vectorize", "advise")
+COMMANDS = ("check", "rank", "vectorize", "advise", "memory")
 
 
 def _common(p):
@@ -64,6 +64,12 @@ def parser():
         help="also report pure-Python loops that numpy would do faster",
     )
     c.add_argument(
+        "--memory",
+        action="store_true",
+        default=None,
+        help="also report arrays held that need not be (copies, round trips, masks)",
+    )
+    c.add_argument(
         "--trace",
         action="store_true",
         default=None,
@@ -95,6 +101,12 @@ def parser():
     v.add_argument("--likely", action="store_true", help="include unproved matches")
     v.add_argument("--min-trip", type=int, help="smallest literal loop length reported")
     v.add_argument("--all", action="store_true", help="include allowlisted matches")
+    m = sub.add_parser("memory", help="report arrays held that need not be")
+    _common(m)
+    m.add_argument(
+        "--likely", action="store_true", help="include named intermediates (CHAIN)"
+    )
+    m.add_argument("--all", action="store_true", help="include allowlisted matches")
     r = sub.add_parser("rank", help="rank library look-alikes of project functions")
     _common(r)
     r.add_argument("--depth", type=int, default=2, help="library call depth")
@@ -121,6 +133,21 @@ def _advise(a):
     if not found:
         print("pysayme: nothing worth refactoring at this score")
     return 0
+
+
+def _memory(a):
+    cfg = load_config(a.config, roots=a.roots or None, memory=True)
+    files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
+    found = {k: str(f) for k, f in memory.find(files, cfg, a.likely).items()}
+    allow = {k: v for k, v in cfg.allow.items() if k.startswith(memory.MEM)}
+    result = gate.check(cfg, found)
+    result.stale = [k for k in result.stale if k in allow]
+    for line in sorted((result.found if a.all else result.new).values()):
+        print(line)
+    problems = str(result.problems())
+    if problems:
+        print(problems)
+    return 0 if not result.new and not result.stale else 1
 
 
 def _vectorize(a):
@@ -265,13 +292,15 @@ def main(argv=None):
         argv.insert(0, "check")
     a = parser().parse_args(argv)
     over = {k: getattr(a, k, None) for k in ("dists", "jobs", "copy", "inlined")}
-    flags = ("private", "cache", "self_join", "behaviour", "vectorize")
+    flags = ("private", "cache", "self_join", "behaviour", "vectorize", "memory")
     over.update({k: getattr(a, k, None) for k in flags})
     over["introspect"] = a.introspect
     if a.command == "vectorize":
         return _vectorize(a)
     if a.command == "advise":
         return _advise(a)
+    if a.command == "memory":
+        return _memory(a)
     cfg = load_config(a.config, roots=a.roots or None, **over)
     if not cfg.dists:
         print("pysayme: no dependencies to check against", file=sys.stderr)

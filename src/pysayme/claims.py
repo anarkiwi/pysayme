@@ -16,6 +16,10 @@ from . import config, extract, sources
 from .behaviour import importable
 from .trace import REPEAT
 
+#: Prefixes of the keys a traced run judges: repeats, and with ``trace-memory`` narrowings
+#: and replicas.
+TRACED = (REPEAT, "narrow:", "replica:")
+
 CLAIMS = ("downstream", "optional-extra", "parity", "reference")
 KEYS = frozenset(("reason", "claim", "until"))
 _FLOORS = (">=", "==", "~=", "===", ">")
@@ -24,7 +28,7 @@ _FLOORS = (">=", "==", "~=", "===", ">")
 def repeat(key):
     """Whether allowlist `key` names computation a traced run repeated
     (``repeat:path:qualname -> op``) rather than duplicated code."""
-    return key.startswith(REPEAT)
+    return key.startswith(TRACED)
 
 
 def reason(entry):
@@ -59,7 +63,8 @@ def malformed(entry, key=""):
 def _claimed(claim, key):
     """Why `claim` cannot be made of `key`, or None."""
     if repeat(key):
-        return f"claim {claim!r} cannot apply to a {REPEAT} key; give only a reason"
+        prefix = key.partition(":")[0] + ":"
+        return f"claim {claim!r} cannot apply to a {prefix} key; give only a reason"
     if claim not in CLAIMS:
         return f"unknown claim {claim!r}; use one of {', '.join(CLAIMS)}"
     return None

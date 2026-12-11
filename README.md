@@ -76,6 +76,7 @@ pysayme vectorize                         # fail on loops over ndarrays numpy wo
 pysayme advise --top 20                   # rank loops worth refactoring; never fails
 pysayme advise --kind PARALLEL JIT        # only some kinds of advice
 pysayme advise --profile out.prof         # rank by time measured with cProfile
+pysayme memory                            # fail on arrays held that need not be (prototype)
 ```
 
 `vectorize` is a gate: findings use the allowlist like duplicates do (`check --vectorize`,
@@ -83,6 +84,13 @@ pysayme advise --profile out.prof         # rank by time measured with cProfile
 valuable first, the loops where a manual change pays (vectorize, spread independent
 iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 [docs/vectorize.md](docs/vectorize.md).
+
+`memory` (a prototype; `check --memory`) fails on copies of arrays that are only read,
+arrays sent through a Python list and back, and bool masks stored as `int64` or `float64`.
+With `trace-memory = true`, a traced run also profiles every array a project function
+returns: it fails on one stored wider than every traced value needs (`narrow:`), and on one
+holding the same bytes as a live array another call returned (`replica:`). See
+[docs/memory.md](docs/memory.md).
 
 ## Configuration
 
@@ -113,7 +121,9 @@ iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 | `edge-probes` | `false` | with `behaviour`, also require a match to hold on integer wrap points, large magnitudes and odd lengths; slower |
 | `introspect` | `true` | import dependencies' public modules in a child process to find their public names (`--no-introspect`) |
 | `trace` | `false` | trace the test run and fail on a call repeated on identical input bytes (`--pysayme-trace`, `check --trace`) |
-| `trace-min-bytes` | `4096` | smallest input a repeat must have to fail |
+| `trace-min-bytes` | `4096` | smallest input a repeat must have to fail, and smallest array a `narrow:` or `replica:` finding holds |
+| `memory` | `false` | also report arrays held that need not be (`--memory`; prototype) |
+| `trace-memory` | `false` | with `trace`, also profile the arrays project functions return (`REDUNDANCY_MEMORY`; prototype) |
 | `trace-tests` | `false` | also fail on test-driven repeats: those whose shared function is under `test-paths` |
 | `trace-pure`, `trace-primitives` | `[]` | more `module:function` to record, beside the built-in numpy and scipy primitives |
 | `trace-forwarders` | `[]` | file names of modules that only forward to a primitive; keys name their caller |

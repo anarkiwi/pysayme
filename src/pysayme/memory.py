@@ -1,0 +1,507 @@
+"""Memory mode: arrays held that need not be (see docs/memory.md).
+
+Static checks, per function, project code only, on `vectorize`'s array provenance:
+
+- ``COPY``: a copy of an array (``.copy()``, ``np.copy``, ``np.array``) bound to a local
+  name that is only read, whose source is never written either, and that does not leave the
+  function. A copy that is written, returned, stored or handed to a callee that may write it
+  is a snapshot and is never reported.
+- ``ROUNDTRIP``: an array turned into a Python list and back (``np.array(a.tolist())``).
+- ``CHAIN``: a full-size elementwise intermediate bound to a name that is read once, as an
+  operand of the next elementwise expression. numpy reuses an unnamed temporary in place
+  (temporary elision); a name holds it alive, so each one costs a whole array. Reported
+  when one function holds at least ``CHAIN_MIN`` of them.
+- ``WIDEN``: a bool mask stored as ``int64`` or ``float64`` (``(a > 0).astype(float)``,
+  ``np.where(c, 1, 0)``), 8 bytes for one bit; numpy arithmetic takes the bool array.
+
+The quadratic accumulation (``np.concatenate`` in a loop) is `vectorize`'s ``GROW``.
+
+The traced checks (``narrow:`` and ``replica:``) are in `pysayme.trace`, recorded while a
+trace runs with ``trace-memory``, and judged by `judge`.
+
+Each finding is keyed ``mem:path:qualname -> KIND``, so the allowlist, its reasons and its
+shrink-only rule apply unchanged.
+"""
+
+# pylint: disable=too-many-branches,too-many-return-statements,too-many-boolean-expressions
+
+from __future__ import annotations
+
+import ast
+from collections import Counter, defaultdict
+from fnmatch import fnmatch
+from typing import NamedTuple
+
+import numpy as np
+
+from .vecexpr import ARRAY, LIKELY, LISTED, PROVED, _aliases, _own, _text
+from .vectorize import _Scope, _decorated, _defs
+
+MEM = "mem:"
+NARROW = "narrow:"
+REPLICA = "replica:"
+#: Named single-use elementwise intermediates one function must hold to be reported.
+CHAIN_MIN = 2
+#: Provenance passes beyond `vectorize`'s three, until the kinds stop changing.
+SETTLE = 12
+COPIERS = frozenset(("numpy.copy", "numpy.array"))
+#: Methods that write the array they are called on.
+WRITERS = frozenset(
+    """fill sort resize put itemset setfield partition byteswap setflags __setitem__
+    __iadd__ __isub__ __imul__""".split()
+)
+#: numpy functions that write an argument (the first, unless an ``out=`` names another).
+NP_WRITERS = frozenset(
+    """copyto put place putmask fill_diagonal random.shuffle add.at subtract.at
+    multiply.at""".split()
+)
+ELEMENTWISE = (
+    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
+    ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift,
+)  # fmt: skip
+WIDE = frozenset(
+    ("int", "float", "numpy.int64", "numpy.float64", "numpy.int_", "numpy.double")
+)
+HOW = {
+    "COPY": "the copy is only read and its source is never written: use the array itself "
+    "(a view, or np.asarray)",
+    "ROUNDTRIP": "the array goes to a Python list and back: use it (or .astype) directly",
+    "CHAIN": "each named intermediate is read once by the next elementwise step, so it "
+    "holds a whole array numpy would otherwise reuse in place: write the steps as one "
+    "expression, or update one array in place (c -= m; c *= c)",
+    "WIDEN": "a bool mask stored 8 bytes an element: keep the bool array; numpy "
+    "arithmetic and reductions take it as 0 and 1",
+}
+
+
+class Finding(NamedTuple):
+    """One statement that holds memory it need not."""
+
+    path: str
+    line: int
+    qualname: str
+    kind: str
+    source: str
+    detail: str = ""
+    tier: str = PROVED
+
+    def key(self):
+        return f"{MEM}{self.path}:{self.qualname} -> {self.kind}"
+
+    def __str__(self):
+        extra = f" ({self.detail})" if self.detail else ""
+        return (
+            f"{self.path}:{self.line} {self.qualname} {self.kind}: `{self.source}`"
+            f"{extra}; {HOW[self.kind]} [{self.key()}]"
+        )
+
+
+def _names(node):
+    return [n.id for n in ast.walk(node) if isinstance(n, ast.Name)]
+
+
+VIEWS = frozenset(
+    "reshape view ravel squeeze transpose swapaxes T real imag flat diagonal".split()
+)
+
+
+def _aliased(node):
+    """The local names whose array `node` may be, or be a view of: ``x``, ``x[1:]``,
+    ``x.T``, ``(x, y)``, ``x.reshape(...)``; not a new array computed from them."""
+    if isinstance(node, (ast.Name, ast.Subscript, ast.Attribute)):
+        base = _base(node)
+        return [base] if base else []
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return [n for e in node.elts for n in _aliased(e)]
+    if isinstance(node, ast.Starred):
+        return _aliased(node.value)
+    if isinstance(node, ast.IfExp):
+        return _aliased(node.body) + _aliased(node.orelse)
+    if isinstance(node, ast.Dict):
+        return [n for v in node.values for n in _aliased(v)]
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in VIEWS
+    ):
+        return _aliased(node.func.value)
+    if isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)):
+        return _names(node)
+    return []
+
+
+def _base(node):
+    """The local name an expression reads its array from (``x[a:b]`` and ``x.T`` read
+    ``x``), or None."""
+    while isinstance(node, (ast.Subscript, ast.Attribute)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+class _Uses:
+    """How each local name of one function is used: written, escaping, read."""
+
+    def __init__(self, body, sc):
+        self.sc = sc
+        self.written, self.escapes = set(), set()
+        self.loads = Counter()
+        self.binops = defaultdict(
+            list
+        )  # name -> the BinOp/UnaryOp nodes it is an operand of
+        self.aliases = defaultdict(set)  # name -> the names whose arrays it may be
+        for n in _own(body):
+            self._visit(n)
+        self.resolve()
+
+    def alias(self, name, value):
+        """`name = value`: what is written through `name`, or leaves through it, is
+        written or leaves for each array `value` may be."""
+        for other in _aliased(value):
+            if other != name:
+                self.aliases[name].add(other)
+
+    def resolve(self):
+        """Spread writes and escapes from each name to the names it may alias."""
+        for _ in range(4):
+            for name, others in self.aliases.items():
+                if name in self.written:
+                    self.written |= others
+                if name in self.escapes:
+                    self.escapes |= others
+
+    def _store(self, target):
+        name = _base(target)
+        if name and not isinstance(target, ast.Name):
+            self.written.add(name)
+
+    def _visit(self, n):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+            self.loads[n.id] += 1
+        elif isinstance(n, (ast.Assign, ast.AnnAssign)):
+            for t in getattr(n, "targets", [getattr(n, "target", None)]):
+                if t is not None:
+                    self._store(t)
+                    if isinstance(t, (ast.Attribute, ast.Subscript)):
+                        self.escapes.update(_aliased(n.value))
+                    elif isinstance(t, ast.Name):
+                        self.alias(t.id, n.value)
+                    if isinstance(t, (ast.Tuple, ast.List)):
+                        for e in t.elts:
+                            self._store(e)
+        elif isinstance(n, ast.AugAssign):
+            name = _base(n.target)
+            if name:
+                self.written.add(name)
+        elif isinstance(n, (ast.Return, ast.Yield, ast.YieldFrom)):
+            if n.value is not None:
+                self.escapes.update(_aliased(n.value))
+        elif isinstance(n, (ast.BinOp, ast.UnaryOp)):
+            for part in (n.left, n.right) if isinstance(n, ast.BinOp) else (n.operand,):
+                if isinstance(part, ast.Name):
+                    self.binops[part.id].append(n)
+        elif isinstance(n, ast.Call):
+            self._call(n)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            self.escapes.update(n.names)
+        elif isinstance(n, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
+            # A closure may write or keep what it captures.
+            self.escapes.update(_names(n))
+
+    def _call(self, n):
+        func = n.func
+        full = self.sc.res(func) or ""
+        if isinstance(func, ast.Attribute) and func.attr in WRITERS:
+            name = _base(func.value)
+            if name:
+                self.written.add(name)
+        for kw in n.keywords:
+            if kw.arg == "out":
+                self.written.update(_names(kw.value))
+        np_call = full.split(".")[0] in self.sc.roots
+        if np_call:
+            tail = full.split(".", 1)[-1]
+            if tail in NP_WRITERS and n.args:
+                self.written.update(_names(n.args[0]))
+            return
+        method_of_array = isinstance(func, ast.Attribute) and self.sc.kind(
+            func.value
+        ) in (ARRAY,)
+        if method_of_array or full in ("len", "print", "isinstance", "float", "int"):
+            return
+        # Any other callee may write or keep an array it is given.
+        for a in list(n.args) + [kw.value for kw in n.keywords]:
+            if isinstance(a, ast.Starred):
+                a = a.value
+            self.escapes.update(_aliased(a))
+
+
+class _Finder:
+    def __init__(self, sc, body, params, rel, qual):
+        self.sc, self.body, self.rel, self.qual = sc, list(body), rel, qual
+        self.params = {p.arg for p in params}
+        self.uses = _Uses(self.body, sc)
+        self.out = []
+        self._strict = None
+
+    def add(self, node, kind, detail="", tier=PROVED):
+        self.out.append(
+            Finding(self.rel, node.lineno, self.qual, kind, _text(node), detail, tier)
+        )
+
+    def run(self):
+        chain = []
+        for n in _own(self.body):
+            if isinstance(n, ast.Assign):
+                self._assign(n, chain)
+            if isinstance(n, ast.Call):
+                self._roundtrip(n)
+        if len(chain) >= CHAIN_MIN:
+            first, *_ = chain
+            names = ", ".join(t for t, _ in chain)
+            self.add(first[1], "CHAIN", f"{len(chain)} intermediates: {names}", LIKELY)
+        return self.out
+
+    def _copy_source(self, v):
+        """The array expression `v` copies, or None."""
+        if not isinstance(v, ast.Call):
+            return None
+        if (
+            isinstance(v.func, ast.Attribute)
+            and v.func.attr == "copy"
+            and not v.args
+            and self.sc.kind(v.func.value) == ARRAY
+        ):
+            return v.func.value
+        full = self.sc.res(v.func) or ""
+        if full in COPIERS and len(v.args) == 1 and self.sc.kind(v.args[0]) == ARRAY:
+            kws = {kw.arg for kw in v.keywords}
+            if kws <= {"copy"} and not any(
+                kw.arg == "copy"
+                and isinstance(kw.value, ast.Constant)
+                and not kw.value.value
+                for kw in v.keywords
+            ):
+                return v.args[0]
+        if (
+            isinstance(v.func, ast.Attribute)
+            and v.func.attr == "astype"
+            and len(v.args) == 1
+            and isinstance(v.args[0], ast.Attribute)
+            and v.args[0].attr == "dtype"
+            and ast.dump(v.args[0].value) == ast.dump(v.func.value)
+            and not v.keywords
+        ):
+            return v.func.value
+        return None
+
+    def _assign(self, n, chain):
+        if len(n.targets) != 1 or not isinstance(n.targets[0], ast.Name):
+            return
+        name, v = n.targets[0].id, n.value
+        src = self._copy_source(v)
+        if src is not None:
+            base = _base(src)
+            u = self.uses
+            clean = name not in u.written and name not in u.escapes
+            if base is not None:
+                clean = clean and base not in u.written
+            if clean and u.loads[name]:
+                self.add(n, "COPY", f"`{name}` is only read")
+            return
+        if self._widen(v) and name not in self.uses.written:
+            self.add(n, "WIDEN")
+            return
+        if self._chained(name, v):
+            chain.append((name, n))
+
+    def _chained(self, name, v):
+        """Whether `name = v` is an elementwise intermediate read once, as a direct operand
+        of an elementwise expression: one numpy would elide if it were not named."""
+        if name in self.params or self.sc.env.get(name) != ARRAY:
+            return False
+        if not (isinstance(v, ast.BinOp) and isinstance(v.op, ELEMENTWISE)):
+            return False
+        if self.sc.kind(v) != ARRAY or not self._sized(v):
+            return False
+        u = self.uses
+        if u.loads[name] != 1 or name in u.written or name in u.escapes:
+            return False
+        users = u.binops.get(name, [])
+        return len(users) == 1 and (
+            not isinstance(users[0], ast.BinOp) or isinstance(users[0].op, ELEMENTWISE)
+        )
+
+    def _sized(self, e):
+        """Whether `e` reads an array that is not built from scalars alone: an array
+        parameter, or a name `_sized` holds of. ``np.round(4.0 * t)`` of a scalar is a
+        scalar whatever provenance says."""
+        if self._strict is None:
+            self._strict = {p for p in self.params if self.sc.env.get(p) == ARRAY}
+            for _ in range(3):
+                for n in _own(self.body):
+                    if (
+                        isinstance(n, ast.Assign)
+                        and len(n.targets) == 1
+                        and isinstance(n.targets[0], ast.Name)
+                        and self.sc.env.get(n.targets[0].id) == ARRAY
+                        and set(_names(n.value)) & self._strict
+                    ):
+                        self._strict.add(n.targets[0].id)
+        return bool(set(_names(e)) & self._strict)
+
+    def _widen(self, v):
+        if not isinstance(v, ast.Call):
+            return False
+        func = v.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "astype"
+            and len(v.args) == 1
+            and isinstance(func.value, ast.Compare)
+            and self.sc.kind(func.value) == ARRAY
+        ):
+            return (self.sc.res(v.args[0]) or "") in WIDE
+        full = self.sc.res(func) or ""
+        if full == "numpy.where" and len(v.args) == 3 and not v.keywords:
+            a, b = v.args[1], v.args[2]
+            consts = all(isinstance(x, ast.Constant) for x in (a, b))
+            return (
+                consts
+                and {a.value, b.value} == {0, 1}
+                and self.sc.kind(v.args[0]) == ARRAY
+                and not all(isinstance(x.value, bool) for x in (a, b))
+            )
+        return False
+
+    def _roundtrip(self, n):
+        full = self.sc.res(n.func) or ""
+        if full not in ("numpy.array", "numpy.asarray") or len(n.args) != 1:
+            return
+        arg = n.args[0]
+        if self.sc.kind(arg) == LISTED:
+            self.add(n, "ROUNDTRIP")
+        elif isinstance(arg, ast.ListComp) and len(arg.generators) == 1:
+            gen = arg.generators[0]
+            if (
+                not gen.ifs
+                and isinstance(gen.target, ast.Name)
+                and isinstance(arg.elt, ast.Name)
+                and arg.elt.id == gen.target.id
+                and self.sc.kind(gen.iter) == ARRAY
+            ):
+                self.add(n, "ROUNDTRIP")
+
+
+def scan(source, rel, cfg):
+    """Findings in one file's `source`."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    aliases = _aliases(tree)
+    if not any(v.split(".")[0] in cfg.array_libs for v in aliases.values()):
+        return []
+    out = []
+    for qual, fn in _defs(tree.body):
+        if _decorated(fn, aliases):
+            continue
+        a = fn.args
+        params = a.posonlyargs + a.args + a.kwonlyargs
+        sc = _Scope(aliases, {}, cfg, params, fn.body)
+        for _ in range(SETTLE):  # a long chain of names takes a pass a link
+            held = dict(sc.env)
+            sc._pass()  # pylint: disable=protected-access
+            if sc.env == held:
+                break
+        out += _Finder(sc, fn.body, params, rel, qual).run()
+    return out
+
+
+def find(files, cfg, likely=False):
+    """{allowlist key: Finding} of every (path, rel, _) in `files`; one finding per key,
+    the first in the file. ``CHAIN`` is `LIKELY` (the source cannot say how large the
+    arrays are) and is left out unless `likely`."""
+    out = {}
+    for path, rel, _ in files:
+        if any(fnmatch(rel, p) for p in cfg.vectorize_exclude):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for f in scan(text, rel, cfg):
+            if f.tier == PROVED or likely:
+                out.setdefault(f.key(), f)
+    return out
+
+
+# -- the traced checks ----------------------------------------------------------------------
+
+
+def _mb(n):
+    return f"{n / 1e6:.1f} MB" if n >= 1e5 else f"{n / 1e3:.1f} kB"
+
+
+def _testing(func, wide):
+    return wide is not None and wide(func.rpartition(":")[0])
+
+
+def judge(records, min_bytes, wide=None, tests=False):
+    """`({key: message}, occurred)` of a traced run's memory records (`trace.read_memory`).
+
+    - ``narrow:path:qualname[i] -> stored:narrowest``: a project function's return value (its
+      i-th member, if it returns a tuple) held at a width that every traced call's values
+      fit in a narrower dtype exactly. The narrowest is the join (`numpy.promote_types`) of
+      every call's.
+    - ``replica:path:qualname -> path:qualname``: an array a function returned that holds
+      the same bytes as a live array another (or the same) function returned earlier, and
+      shares no memory with it: two copies held at once.
+
+    A finding holds at least `min_bytes`; `occurred` is every key at any size. Arrays
+    returned by test code are left out unless `tests`.
+    """
+    narrow = {}
+    for r in (r for r in records if r.get("kind") == "narrow"):
+        k = (r["func"], r["index"], r["dtype"])
+        got = narrow.setdefault(
+            k, {"fits": r["fits"], "calls": 0, "bytes": 0, "scopes": set()}
+        )
+        got["fits"] = np.promote_types(got["fits"], r["fits"]).str
+        got["calls"] += r["calls"]
+        got["bytes"] = max(got["bytes"], r["bytes"])
+        got["scopes"].update(r["scopes"])
+    found, occurred = {}, set()
+    for (func, index, dtype), got in sorted(narrow.items()):
+        stored, fits = np.dtype(dtype), np.dtype(got["fits"])
+        if fits.itemsize >= stored.itemsize or (not tests and _testing(func, wide)):
+            continue
+        where = f"{func}[{index}]" if index >= 0 else func
+        key = f"{NARROW}{where} -> {stored.name}:{fits.name}"
+        occurred.add(key)
+        if got["bytes"] >= min_bytes:
+            saved = got["bytes"] - got["bytes"] // stored.itemsize * fits.itemsize
+            found[key] = (
+                f"{where} returns {stored.name} arrays whose values fit {fits.name} exactly "
+                f"in every traced call ({got['calls']} calls in {len(got['scopes'])} tests, "
+                f"up to {_mb(got['bytes'])}; {_mb(saved)} less as {fits.name}) [{key}]"
+            )
+    replicas = {}
+    for r in (r for r in records if r.get("kind") == "replica"):
+        if not tests and (_testing(r["func"], wide) or _testing(r["held"], wide)):
+            continue
+        key = f"{REPLICA}{r['func']} -> {r['held']}"
+        got = replicas.setdefault(key, {"count": 0, "bytes": 0, "scopes": set()})
+        got["count"] += r["count"]
+        got["bytes"] = max(got["bytes"], r["bytes"])
+        got["scopes"].update(r["scopes"])
+    for key, got in sorted(replicas.items()):
+        occurred.add(key)
+        if got["bytes"] >= min_bytes:
+            new, _, held = key.removeprefix(REPLICA).partition(" -> ")
+            found[key] = (
+                f"{new} returns an array holding the same bytes as a live one {held} "
+                f"returned, sharing no memory with it ({got['count']} times in "
+                f"{len(got['scopes'])} tests, up to {_mb(got['bytes'])} held twice): return "
+                f"the same array or a view, or let the first go [{key}]"
+            )
+    return found, occurred

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from packaging.utils import canonicalize_name
 from tqdm import tqdm
 
-from . import behaviour, claims, extract, sources, trace, vectorize
+from . import behaviour, claims, extract, memory, sources, trace, vectorize
 from .match import allow_key, find, find_constants, find_self
 
 HOW = """\
@@ -180,6 +180,9 @@ def scan(cfg):
     if cfg.vectorize:
         for f in vectorize.find(files, cfg).values():
             out.setdefault(f.key(), str(f))
+    if cfg.memory:
+        for f in memory.find(files, cfg).values():
+            out.setdefault(f.key(), str(f))
     return out, owners
 
 
@@ -324,7 +327,7 @@ def check(cfg, found=None, owners=None):
     )
 
 
-def check_trace(cfg, calls):
+def check_trace(cfg, calls, records=()):
     """Result of a traced run's `calls`: repeats on at least ``trace-min-bytes`` of
     input (`trace.judge`), test-driven ones only with ``trace-tests``, against the
     ``repeat:`` allowlist entries. An entry is stale when its key repeated nowhere in
@@ -332,7 +335,18 @@ def check_trace(cfg, calls):
     found, occurred, info = trace.judge(
         calls, cfg.trace_min_bytes, cfg.wide, cfg.trace_tests
     )
-    allow = {k: v for k, v in cfg.allow.items() if claims.repeat(k)}
+    if records:
+        more, seen = memory.judge(
+            records, cfg.trace_min_bytes, cfg.wide, cfg.trace_tests
+        )
+        found.update(more)
+        occurred = set(occurred) | seen
+    # Narrowings and replicas are judged only by a run that profiled memory.
+    allow = {
+        k: v
+        for k, v in cfg.allow.items()
+        if claims.repeat(k) and (records or k.startswith(trace.REPEAT))
+    }
     return _verdict(
         cfg,
         allow,

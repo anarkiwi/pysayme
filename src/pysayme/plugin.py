@@ -177,10 +177,11 @@ class TraceGate:
             running.dump()
         try:
             calls = trace.read(trace.settings()["output"])
+            records = trace.read_memory(trace.settings()["output"])
         except FileNotFoundError:
-            calls = []
+            calls, records = [], []
         cfg = _config.load_config(self.pyproject, discover=False)
-        self.result = gate.check_trace(cfg, calls)
+        self.result = gate.check_trace(cfg, calls, records)
         say(
             f"traced {len(calls)} calls: {len(self.result.new)} new repeats, "
             f"{len(self.result.found)} found in {time.monotonic() - self.start:.1f}s"

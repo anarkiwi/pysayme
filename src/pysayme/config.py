@@ -86,6 +86,8 @@ class Config:
     vectorize_min_trip: int = 64
     vectorize_confidence: str = "proved"
     vectorize_exclude: list = field(default_factory=lambda: list(vectorize.EXCLUDE))
+    memory: bool = False
+    trace_memory: bool = False
     array_libs: list = field(default_factory=lambda: ["numpy", "scipy"])
     trace: bool = False
     trace_pure: list = field(default_factory=list)

@@ -41,6 +41,7 @@ SETTINGS = (
     "NO_JIT",
     "BASE",
     "CHILD_OUTPUT",
+    "MEMORY",
 )
 
 
@@ -498,6 +499,7 @@ def test_settings_default_to_nothing_named(fresh):
         "output": str(fresh / ".pysayme" / "trace.jsonl"),
         "children": True,
         "base": str(fresh),
+        "memory": False,
     }
 
 
@@ -524,6 +526,7 @@ def test_settings_come_from_pyproject_and_the_environment_overrides_them(
         "output": str(fresh / "sub" / "out" / "from-file.jsonl"),
         "children": False,
         "base": str(fresh / "sub"),
+        "memory": False,
     }
     monkeypatch.setenv("REDUNDANCY_PURE", "a:b,c:d")
     monkeypatch.setenv("REDUNDANCY_TRACE", "from-env.jsonl")
