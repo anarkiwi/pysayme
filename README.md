@@ -77,6 +77,7 @@ pysayme advise --top 20                   # rank loops worth refactoring; never 
 pysayme advise --kind PARALLEL JIT        # only some kinds of advice
 pysayme advise --profile out.prof         # rank by time measured with cProfile
 pysayme memory                            # fail on arrays held that need not be (prototype)
+pysayme sensitivity -- -n 4 tests         # rerun tests with returned arrays perturbed (prototype)
 ```
 
 `vectorize` is a gate: findings use the allowlist like duplicates do (`check --vectorize`,
@@ -89,8 +90,12 @@ iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 arrays sent through a Python list and back, and bool masks stored as `int64` or `float64`.
 With `trace-memory = true`, a traced run also profiles every array a project function
 returns: it fails on one stored wider than every traced value needs (`narrow:`), and on one
-holding the same bytes as a live array another call returned (`replica:`). See
-[docs/memory.md](docs/memory.md).
+holding the same bytes as a live array another call returned (`replica:`), and on one
+whose every slice along an axis is equal (`broadcast:`). `sensitivity` reruns each test in
+forked children with an array a project function returned perturbed as it returns. It
+fails on an array nothing downstream reads (`void:`) and on a half never read
+(`partial:`). It also advises where rounding through `float32` changes no decision
+downstream (`precision:`). See [docs/memory.md](docs/memory.md).
 
 ## Configuration
 
