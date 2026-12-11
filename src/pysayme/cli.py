@@ -70,6 +70,13 @@ def _runners(sub):
     k.add_argument(
         "--min-bytes", type=int, default=peak.MIN_BYTES, help="smallest excess ranked"
     )
+    k.add_argument(
+        "--by",
+        choices=peak.RANKS,
+        default="ratio",
+        help="rank by what a call held beyond its inputs and result for their size "
+        "(ratio, the default) or in bytes",
+    )
     k.add_argument("--no-focus", action="store_true", help="rank only, run no focus")
     k.add_argument(
         "--floor",
@@ -268,7 +275,8 @@ def _peak(a):
         }
         env.pop(peak.FOCUS, None)
         subprocess.run(base + list(a.pytest_args), env=env, check=False)
-        rows = peak.ranked(peak.read(survey), a.top, a.min_bytes)
+        records = peak.read(survey)
+        rows = peak.ranked(records, a.top, a.min_bytes, a.by)
         flags = _flags(a.pytest_args)
         listed = {row["func"] for row in rows}
         lowers = {}
@@ -280,7 +288,12 @@ def _peak(a):
             inside = row.get("within") in listed  # that call's focus says it
             if not a.no_focus and not inside and row.get("test", "-") != "-":
                 out = os.path.join(tmp, f"focus{at}.jsonl")
-                run_env = {**env, peak.ENV: out, peak.FOCUS: row["func"]}
+                run_env = {
+                    **env,
+                    peak.ENV: out,
+                    peak.FOCUS: row["func"],
+                    peak.GIVEN: str(row["given"]),
+                }
                 subprocess.run(
                     base + flags + ["-q", row["test"]],
                     env=run_env,
@@ -293,6 +306,7 @@ def _peak(a):
             if row["func"] in lowers:
                 why = lowers[row["func"]]
                 print(f"    XLA floor: {'lowers' if not why else 'refused: ' + why}")
+    _peak_notes(records, a.min_bytes)
     if lowers:
         good = sum(1 for why in lowers.values() if not why)
         print(
@@ -301,6 +315,30 @@ def _peak(a):
     if not rows:
         print(f"pysayme: no call held {a.min_bytes} bytes beyond its inputs and result")
     return 0
+
+
+def _peak_notes(records, min_bytes):
+    """The one-time costs left out, and the tests that drove tracemalloc themselves."""
+    once = peak.once(records, min_bytes)
+    if once:
+        print(
+            f"\npysayme: {len(once)} functions' first calls at an input size held more "
+            "than a later call as large (a cache filled, a plan made, an import): "
+            "one-time costs, left out of the ranking:"
+        )
+        for row in once[: peak.LINES]:
+            print(
+                f"  {row['func']}: up to {peak.mb(row['once_bytes'])} "
+                f"({row['once_test']})"
+            )
+    tests = peak.touched(records)
+    if tests:
+        print(
+            f"\npysayme: {len(tests)} tests drove tracemalloc themselves; a stop or "
+            "clear left their calls open at the time out:"
+        )
+        for r in tests[: peak.LINES]:
+            print(f"  {r['test']}: {', '.join(r['did'])}")
 
 
 def _vectorize(a):

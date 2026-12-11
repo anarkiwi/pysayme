@@ -352,9 +352,8 @@ def _root_bytes(view: np.ndarray) -> int:
     return 0
 
 
-def _views(
-    value, where: str = "", depth: int = 0, out=None
-) -> list:  # pylint: disable=too-many-branches
+# pylint: disable-next=too-many-branches
+def _views(value, where: str = "", depth: int = 0, out=None) -> list:
     """`(where, array)` of the arrays in a returned value that are views of another
     buffer: the value itself (``""``), a member (``[i]``, ``["key"]``) or an attribute
     (``.name``), `RETAIN_DEPTH` levels down."""

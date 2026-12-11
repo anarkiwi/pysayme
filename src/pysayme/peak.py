@@ -6,15 +6,22 @@ Two passes over the test suite, both with ``tracemalloc`` (numpy reports its buf
    and keeps, per call, the most memory held above what was held at its start (its
    ``excess``), with the bytes of its array arguments and of the arrays it returned. A
    nested call keeps its own peak: ``reset_peak`` at each entry, and the parent folds the
-   peak it had reached and each child's into its own. Per function the call with the most
-   ``over`` (``excess - max(in, out)``, what it held beyond its inputs and its result) is
-   kept, with the test it ran in and the callee the peak was reached inside, if any.
+   peak it had reached and each child's into its own. ``over`` is ``excess - max(in,
+   out)``, what a call held beyond its inputs and its result; ``ratio`` is ``over`` for
+   their size (the larger of the two). Per function the call with the highest ratio and
+   the one with the most ``over`` are kept, with the test each ran in and the callee the
+   peak was reached inside, if any. A first call at an input size that a later call as
+   large held under half of paid a one-time cost (a cache, a plan, an import): it is left
+   out, and counted. A test that starts, stops, clears or resets ``tracemalloc`` itself is
+   survived where it can be (`Guard`) and named.
 2. **Focus** (``PYSAYME_PEAK_FOCUS=<func>``), one test at a time: while the function runs,
    every call is watched. At each new high-water mark a snapshot (25 frames) is taken; the
    last one, near the peak, gives the live blocks the call made, by the project line and
    the line inside the dependency that allocated them. The peak inside each C call
    (memory a numpy or LAPACK routine allocates and frees before it returns) is charged to
    the Python line that made the call, the dependency's own line when a library made it.
+   With ``PYSAYME_PEAK_GIVEN``, the survey's input size, a call of that size that repeats
+   one already made in the test is reported before a first call.
 
 The survey runs apart from ``trace``: digesting arrays for the repeat check allocates,
 and would be counted in every peak.
@@ -38,6 +45,8 @@ from .sensitivity import _TOOL_IDS, _testing
 
 ENV = "PYSAYME_PEAK"
 FOCUS = ENV + "_FOCUS"
+#: The input size, in bytes, of the call the survey ranked: a focus prefers one that size.
+GIVEN = ENV + "_GIVEN"
 #: Smallest excess, in bytes, a call is recorded with; smallest block or C peak reported.
 MIN_BYTES = 1 << 20
 BLOCK = 1 << 16
@@ -120,19 +129,115 @@ def _free(tool) -> None:
     monitoring.free_tool_id(tool)
 
 
+# -- tracemalloc, shared with the tests ----------------------------------------------------
+
+#: The module's own functions, bound before a test can replace or wrap them.
+_start, _stop = tracemalloc.start, tracemalloc.stop
+_clear, _reset_peak = tracemalloc.clear_traces, tracemalloc.reset_peak
+_is_tracing = tracemalloc.is_tracing
+
+
+class Guard:
+    """``tracemalloc`` while a watch traces, for the tests that use it themselves.
+
+    - ``start()`` while tracing does nothing (as in CPython), and the matching ``stop()``
+      keeps tracing: the test measured, and the watch goes on.
+    - ``reset_peak()`` first folds the peak into the watch's open calls.
+    - A ``stop()`` of tracing the test did not start, or ``clear_traces()``, ends it: the
+      watch drops the calls open at the time, and tracing restarts at the next test.
+
+    Each is noted against the test (`touched`), so a report can say which tests' numbers
+    are partial. A stop the guard did not see (a name bound before it was installed) is
+    found at the next project call and noted as ``stopped``."""
+
+    NAMES = ("start", "stop", "clear_traces", "reset_peak")
+
+    def __init__(self, watch):
+        self.watch = watch
+        self.nested = 0
+        self.touched: dict = {}
+        self.held: dict = {}
+
+    def note(self, what: str) -> None:
+        self.touched.setdefault(self.watch.scope, set()).add(what)
+
+    def start(self, nframe: int = 1):
+        if _is_tracing():
+            self.nested += 1
+            self.note("start (already tracing)")
+            return None
+        return _start(nframe)
+
+    def stop(self):
+        if self.nested:
+            self.nested -= 1
+            self.note("stop (kept tracing)")
+            return None
+        self.note("stop")
+        self.watch.lost()
+        return _stop()
+
+    def clear_traces(self):
+        self.note("clear_traces")
+        self.watch.lost()
+        return _clear()
+
+    def reset_peak(self):
+        self.note("reset_peak (folded)")
+        self.watch.fold()
+        return _reset_peak()
+
+    def install(self) -> None:
+        for name in self.NAMES:
+            self.held[name] = getattr(tracemalloc, name)
+            setattr(tracemalloc, name, getattr(self, name))
+
+    def uninstall(self) -> None:
+        for name, was in self.held.items():
+            setattr(tracemalloc, name, was)
+        self.held = {}
+
+    def lines(self) -> list[dict]:
+        return [
+            {"kind": "tracemalloc", "test": test, "did": sorted(did)}
+            for test, did in sorted(self.touched.items())
+        ]
+
+
 # -- the survey ------------------------------------------------------------------------------
+
+#: Input sizes remembered per function, and first calls of one watched for a repeat.
+SIZES, FIRSTS = 1024, 64
+#: A first call is a one-time cost when a later call with as large an input held less than
+#: this share of its excess.
+ONCE = 0.5
+RANKS = ("ratio", "bytes")
+
+
+def _size(given, made) -> int:
+    """What a call's memory is relative to: the larger of its array inputs and result."""
+    return max(given, made, BLOCK)
 
 
 class Survey:
-    """Each project call's excess over the memory held at its start (main thread only)."""
+    """Each project call's excess over the memory held at its start (main thread only).
+
+    Per function, two calls are kept: the one that held the most beyond its inputs and
+    result (``bytes``), and the one that held the most for their size (``ratio``). The
+    first call with each input size is held back until the end: when a later call with an
+    input at least as large held less than `ONCE` of it, the first one paid a one-time cost
+    (a cache filled, an FFT plan made, a module imported) and is left out, counted in
+    ``once``."""
 
     def __init__(self, min_bytes=MIN_BYTES):
         self.names = _Names()
         self.min_bytes = min_bytes
-        self.stack: list = []  # [func, frame id, entry, inner peak, in bytes, within]
-        self.records: dict = {}
+        self.stack: list = []  # [func, frame id, entry, inner, in, within, valid]
+        self.funcs: dict = {}
         self.scope = "-"
         self.tool = None
+        self.guard = Guard(self)
+        self.tracing = True
 
     def _func(self, code) -> str:
         if code.co_flags & _GENERATOR:
@@ -140,21 +245,37 @@ class Survey:
         rel = self.names.project(code.co_filename)
         return f"{rel}:{code.co_qualname}" if rel else ""
 
+    def lost(self) -> None:
+        """Tracing stopped or its traces were cleared: no open call can be measured."""
+        for entry in self.stack:
+            entry[6] = False
+
+    def fold(self) -> None:
+        """Before a test resets the peak: the innermost open call keeps it."""
+        peak = tracemalloc.get_traced_memory()[1]
+        if self.stack and peak > self.stack[-1][3]:
+            self.stack[-1][3], self.stack[-1][5] = peak, None
+
     def started(self, code, _offset):
         if _ident() != _MAIN:
             return None
         func = self._func(code)
         if not func:
             return sys.monitoring.DISABLE
+        tracing = _is_tracing()
+        if not tracing and self.tracing:
+            self.guard.note("stopped")
+            self.lost()
+        self.tracing = tracing
         frame = sys._getframe(1)
         current, peak = tracemalloc.get_traced_memory()
         if self.stack and peak > self.stack[-1][3]:
             self.stack[-1][3], self.stack[-1][5] = peak, None  # the parent's own
-        tracemalloc.reset_peak()
+        _reset_peak()
         names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
         f_locals = frame.f_locals
         given = sum(_arrays(f_locals.get(n)) for n in names)
-        self.stack.append([func, id(frame), current, current, given, None])
+        self.stack.append([func, id(frame), current, current, given, None, tracing])
         return None
 
     def returned(self, code, _offset, value):
@@ -168,37 +289,76 @@ class Survey:
             self.stack.pop()  # a frame left without an event: forget it
         if not self.stack:
             return None
-        _, _, entry, inner, given, within = self.stack.pop()
+        _, _, entry, inner, given, within, valid = self.stack.pop()
         peak = tracemalloc.get_traced_memory()[1]
         if peak > inner:
             inner, within = peak, None
         if self.stack and inner > self.stack[-1][3]:
             self.stack[-1][3], self.stack[-1][5] = inner, func
-        excess = inner - entry
-        if excess >= self.min_bytes:
-            made = _arrays(value)
-            over = excess - max(given, made)
-            got = self.records.get(func)
-            if got is None:
-                got = self.records[func] = {"calls": 0, "over": -1}
-            got["calls"] += 1
-            if over > got["over"]:
-                got.update(
-                    over=over, excess=excess, given=given, made=made,
-                    within=within, test=self.scope,
-                )  # fmt: skip
+        if valid and _is_tracing():
+            self._record(func, inner - entry, given, value, within)
         return None
 
-    def unwound(self, code, offset, _exc):
-        # PY_UNWIND cannot be disabled: CPython would raise and drop the callback.
-        self.returned(code, offset, None)
+    def _record(self, func, excess, given, value, within) -> None:
+        got = self.funcs.get(func)
+        if got is not None:
+            for first in got["firsts"]:
+                if given >= first["given"]:
+                    first["later"] = min(first["later"], excess)
+        if excess < self.min_bytes:
+            return
+        if got is None:
+            got = self.funcs[func] = {"calls": 0, "sizes": set(), "firsts": [],
+                                      "by": dict.fromkeys(RANKS), "once": []}  # fmt: skip
+        got["calls"] += 1
+        made = _arrays(value)
+        over = excess - max(given, made)
+        call = {
+            "over": over, "excess": excess, "given": given, "made": made,
+            "ratio": over / _size(given, made), "within": within, "test": self.scope,
+        }  # fmt: skip
+        if given not in got["sizes"] and len(got["sizes"]) < SIZES:
+            got["sizes"].add(given)
+            if len(got["firsts"]) < FIRSTS:
+                got["firsts"].append(
+                    {"call": call, "given": given, "later": float("inf")}
+                )
+                return
+        self._offer(got, call)
+
+    def _offer(self, got, call) -> None:
+        by = got["by"]
+        if by["bytes"] is None or call["over"] > by["bytes"]["over"]:
+            by["bytes"] = call
+        if call["over"] >= self.min_bytes and (
+            by["ratio"] is None or call["ratio"] > by["ratio"]["ratio"]
+        ):
+            by["ratio"] = call
+
+    def lines(self) -> list[dict]:
+        """One record a function: its kept calls, and the one-time costs left out."""
+        out = []
+        for func, got in self.funcs.items():
+            for first in got["firsts"]:
+                call = first["call"]
+                if first["later"] < ONCE * call["excess"]:
+                    got["once"].append([call["excess"] - first["later"], call["test"]])
+                else:
+                    self._offer(got, call)
+            most = max(got["once"], default=[0, "-"])
+            out.append(
+                {"func": func, "calls": got["calls"], "by": got["by"],
+                 "once": len(got["once"]), "once_bytes": most[0], "once_test": most[1]}
+            )  # fmt: skip
+        return out + self.guard.lines()
 
     def start(self) -> bool:
         self.tool = _tool("pysayme.peak")
         if self.tool is None:
             return False
-        if not tracemalloc.is_tracing():
-            tracemalloc.start(1)
+        if not _is_tracing():
+            _start(1)
+        self.guard.install()
         monitoring = sys.monitoring
         events = monitoring.events
         monitoring.register_callback(self.tool, events.PY_START, self.started)
@@ -210,7 +370,19 @@ class Survey:
         monitoring.restart_events()
         return True
 
+    def unwound(self, code, offset, _exc):
+        # PY_UNWIND cannot be disabled: CPython would raise and drop the callback.
+        self.returned(code, offset, None)
+
+    def resume(self) -> None:
+        """Between tests: tracing a test stopped starts again."""
+        self.guard.nested = 0
+        if not _is_tracing():
+            _start(1)
+        self.tracing = True
+
     def stop(self) -> None:
+        self.guard.uninstall()
         if self.tool is not None:
             _free(self.tool)
             self.tool = None
@@ -223,21 +395,43 @@ class Focus:
     """Every call made while `func` runs: the live blocks at its high-water mark and the
     peaks inside C calls, by line."""
 
-    def __init__(self, func: str, min_bytes=BLOCK):
+    def __init__(self, func: str, min_bytes=BLOCK, given: int | None = None):
         self.func = func
         self.names = _Names()
         self.min_bytes = min_bytes
+        self.given = given  # the input size the survey ranked, if it said
         self.depth = 0
         self.code = None
-        self.best: dict | None = None
+        self.sizes: set = set()
+        #: The largest call by (input size the survey's, not the first at its size).
+        self.pools: dict = {}
         self.outer = self.inner = None
+        self.scope = "-"
+        self.guard = Guard(self)
         self._reset()
+
+    @property
+    def best(self) -> dict | None:
+        """The call to report: one of the survey's input size if any ran, and a repeat at
+        its size (no one-time cost) before a first call."""
+        return self.pools[max(self.pools)] if self.pools else None
 
     def _reset(self):
         self.entry = self.high = self.next = self.peak = 0
         self.snapshot = None
         self.calls: list = []  # [entry, inner peak, line, name, nested peak]
         self.c_peaks: dict = {}
+        self.valid = True
+        self.key = (False, False)
+
+    def lost(self) -> None:
+        self.valid = False
+
+    def fold(self) -> None:
+        peak = tracemalloc.get_traced_memory()[1]
+        self.peak = max(self.peak, peak)
+        if self.calls and peak > self.calls[-1][1]:
+            self.calls[-1][1] = peak
 
     # tool A: the focus function's own entry and exit
     def started(self, code, _offset):
@@ -250,8 +444,14 @@ class Focus:
         if self.depth == 1:
             self.code = code
             self._reset()
+            names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+            f_locals = sys._getframe(1).f_locals
+            given = sum(_arrays(f_locals.get(n)) for n in names)
+            self.key = (given == self.given, given in self.sizes)
+            self.sizes.add(given)
+            self.valid = _is_tracing()
             self.entry, _ = tracemalloc.get_traced_memory()
-            tracemalloc.reset_peak()
+            _reset_peak()
             self.high = self.entry
             self.next = self.entry + BLOCK
             events = sys.monitoring.events
@@ -302,7 +502,7 @@ class Focus:
         self.peak = max(self.peak, peak)
         if self.calls and peak > self.calls[-1][1]:
             self.calls[-1][1] = peak
-        tracemalloc.reset_peak()
+        _reset_peak()
         name = getattr(function, "__qualname__", None) or type(function).__name__
         self.calls.append([current, current, self._caller(), name, 0])
         return None
@@ -341,7 +541,11 @@ class Focus:
 
     def _close(self):
         excess = self.peak - self.entry
-        if self.best is not None and excess <= self.best["excess"]:
+        held = self.pools.get(self.key)
+        if not self.valid or not _is_tracing():
+            self.snapshot = None
+            return
+        if held is not None and excess <= held["excess"]:
             return
         live: dict = {}
         if self.snapshot is not None:
@@ -361,9 +565,11 @@ class Focus:
                     else self.names.line(deep.filename, deep.lineno)
                 )
                 live[(place, within)] = live.get((place, within), 0) + stat.size
-        self.best = {
+        self.pools[self.key] = {
             "func": self.func,
             "excess": excess,
+            "repeat": self.key[1],
+            "touched": sorted(self.guard.touched.get(self.scope, ())),
             "high": self.high - self.entry,
             "live": sorted(([*k, v] for k, v in live.items()), key=lambda t: -t[2])[
                 :LINES
@@ -378,9 +584,10 @@ class Focus:
         self.outer, self.inner = _tool("pysayme.peak"), _tool("pysayme.peak-focus")
         if self.outer is None or self.inner is None:
             return False
-        if tracemalloc.is_tracing():
-            tracemalloc.stop()
-        tracemalloc.start(FRAMES)
+        if _is_tracing():
+            _stop()
+        _start(FRAMES)
+        self.guard.install()
         monitoring = sys.monitoring
         events = monitoring.events
         register = monitoring.register_callback
@@ -397,7 +604,13 @@ class Focus:
         monitoring.restart_events()
         return True
 
+    def resume(self) -> None:
+        self.guard.nested = 0
+        if not _is_tracing():
+            _start(FRAMES)
+
     def stop(self) -> None:
+        self.guard.uninstall()
         for tool in (self.outer, self.inner):
             if tool is not None:
                 _free(tool)
@@ -410,23 +623,24 @@ class Focus:
 class Plugin:
     """The survey (records by function) or a focus, written at the session's end."""
 
-    def __init__(self, path: str, focus: str | None, min_bytes: int):
+    def __init__(self, path: str, focus: str | None, min_bytes: int, given=None):
         self.path = path
-        self.watch = Focus(focus) if focus else Survey(min_bytes)
+        self.watch = Focus(focus, given=given) if focus else Survey(min_bytes)
 
     def pytest_sessionstart(self, session):  # pylint: disable=unused-argument
         self.watch.start()
 
     def pytest_runtest_setup(self, item):
-        if isinstance(self.watch, Survey):
-            self.watch.scope = item.nodeid
+        self.watch.resume()
+        self.watch.scope = item.nodeid
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         self.watch.stop()
         if isinstance(self.watch, Survey):
-            lines = [{"func": f, **got} for f, got in self.watch.records.items()]
+            lines = self.watch.lines()
         else:
-            lines = [self.watch.best] if self.watch.best else []
+            best = self.watch.best
+            lines = [best] if best else []
         with open(self.path, "a", encoding="utf-8") as out:
             out.writelines(json.dumps(one) + "\n" for one in lines)
 
@@ -435,7 +649,10 @@ def pytest_configure(config):
     path = os.environ.get(ENV)
     if path:
         min_bytes = int(os.environ.get(ENV + "_MIN_BYTES", MIN_BYTES))
-        plugin = Plugin(path, os.environ.get(FOCUS), min_bytes)
+        given = os.environ.get(GIVEN)
+        plugin = Plugin(
+            path, os.environ.get(FOCUS), min_bytes, int(given) if given else None
+        )
         config.pluginmanager.register(plugin, "pysayme-peak")
 
 
@@ -450,17 +667,44 @@ def read(path) -> list[dict]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
-def fold(records) -> dict:
-    """`func -> the call with the most over` across the survey's workers."""
+def fold(records, by: str = "ratio") -> dict:
+    """`func -> the call kept for ranking `by` (``ratio`` or ``bytes``)` across the
+    survey's workers, with the function's calls and the one-time costs left out."""
+    key = "over" if by == "bytes" else "ratio"
     out: dict = {}
     for r in records:
-        got = out.get(r["func"])
-        if got is None or r["over"] > got["over"]:
-            calls = r["calls"] + (got["calls"] if got else 0)
-            out[r["func"]] = {**r, "calls": calls}
-        else:
-            got["calls"] += r["calls"]
-    return out
+        if "func" not in r:
+            continue
+        got = out.setdefault(
+            r["func"],
+            {"func": r["func"], "calls": 0, "once": 0, "once_bytes": 0, "once_test": "-",
+             "call": None},
+        )  # fmt: skip
+        got["calls"] += r["calls"]
+        got["once"] += r.get("once", 0)
+        if r.get("once_bytes", 0) > got["once_bytes"]:
+            got["once_bytes"], got["once_test"] = r["once_bytes"], r["once_test"]
+        call = r.get("by", {}).get(by)
+        if call is not None and (got["call"] is None or call[key] > got["call"][key]):
+            got["call"] = call
+    return {
+        func: {**got.pop("call"), **got} if got["call"] else got
+        for func, got in out.items()
+    }
+
+
+def touched(records) -> list[dict]:
+    """The tests that started, stopped, cleared or reset ``tracemalloc`` themselves."""
+    return [r for r in records if r.get("kind") == "tracemalloc"]
+
+
+def once(records, min_bytes: int = MIN_BYTES) -> list[dict]:
+    """The functions whose first call at an input size held at least `min_bytes` more than
+    a later one as large: one-time costs, left out of the ranking. The largest first."""
+    rows = [
+        r for r in fold(records).values() if r["once"] and r["once_bytes"] >= min_bytes
+    ]
+    return sorted(rows, key=lambda r: (-r["once_bytes"], r["func"]))
 
 
 def _python(function) -> bool:
@@ -481,11 +725,15 @@ def _deepest(func, folded) -> str:
         func = within
 
 
-def ranked(records, top: int, min_bytes: int = MIN_BYTES) -> list[dict]:
-    """The calls that held the most beyond their inputs and results, the largest first,
-    at least `min_bytes` over. A call whose peak was reached inside a callee is that
-    callee's peak: it is listed under the callee (``callers``), not ranked apart."""
-    folded = fold(records)
+def ranked(
+    records, top: int, min_bytes: int = MIN_BYTES, by: str = "ratio"
+) -> list[dict]:
+    """The calls that held the most beyond their inputs and results, at least `min_bytes`
+    over: for their size (``over`` over the larger of the inputs and result) by default,
+    in bytes with `by` ``bytes``. A call whose peak was reached inside a callee is that
+    callee's peak: it is listed under the callee (``callers``), not ranked apart. One-time
+    costs (`Survey`) are left out."""
+    folded = {f: r for f, r in fold(records, by).items() if "over" in r}
     callers: dict = {}
     for func, row in folded.items():
         if row.get("within"):
@@ -495,11 +743,12 @@ def ranked(records, top: int, min_bytes: int = MIN_BYTES) -> list[dict]:
         for r in folded.values()
         if r["over"] >= min_bytes and not r.get("within")
     ]
-    rows.sort(key=lambda r: (-r["over"], r["func"]))
+    key = "over" if by == "bytes" else "ratio"
+    rows.sort(key=lambda r: (-r[key], r["func"]))
     return rows[:top] if top else rows
 
 
-def _mb(n):
+def mb(n):
     return f"{n / 1e6:.1f} MB" if abs(n) >= 1e5 else f"{n / 1e3:.0f} kB"
 
 
@@ -507,11 +756,18 @@ def report(row: dict, focus: dict | None) -> list[str]:
     """The lines of one ranked call, with its focus if it ran."""
     within = f", reached inside {row['within']}" if row.get("within") else ""
     out = [
-        f"{row['func']}: held {_mb(row['excess'])} above its start, {_mb(row['over'])} "
-        f"beyond its inputs ({_mb(row['given'])}) and result ({_mb(row['made'])}){within} "
-        f"({row['calls']} call{'s' if row['calls'] != 1 else ''} over the floor; this "
-        f"one in {row['test']})"
+        f"{row['func']}: held {mb(row['excess'])} above its start, {mb(row['over'])} "
+        f"beyond its inputs ({mb(row['given'])}) and result ({mb(row['made'])}), "
+        f"{row['ratio']:.1f}x the larger{within} ({row['calls']} "
+        f"call{'s' if row['calls'] != 1 else ''} over the floor; this one in "
+        f"{row['test']})"
     ]
+    if row.get("once"):
+        out.append(
+            f"    left out: {row['once']} one-time cost{'s' if row['once'] != 1 else ''} "
+            f"(a first call at its input size, up to {mb(row['once_bytes'])} more than "
+            "a later one as large)"
+        )
     if row.get("callers"):
         names = ", ".join(row["callers"][:LINES])
         more = len(row["callers"]) - LINES
@@ -519,9 +775,18 @@ def report(row: dict, focus: dict | None) -> list[str]:
             f"    also the peak of: {names}" + (f" (+{more})" if more > 0 else "")
         )
     if focus:
+        if not focus.get("repeat", True):
+            out.append(
+                "    focus: the test made no second call at this size; one-time costs "
+                "may be in it"
+            )
+        if focus.get("touched"):
+            out.append(
+                f"    focus test touched tracemalloc: {', '.join(focus['touched'])}"
+            )
         for place, deep, size in focus["live"]:
             via = f" -> {deep}" if deep else ""
-            out.append(f"    live at the peak: {place}{via}: {_mb(size)}")
+            out.append(f"    live at the peak: {place}{via}: {mb(size)}")
         for line, name, size in focus["c_peaks"]:
-            out.append(f"    peak inside {name}, called at {line}: +{_mb(size)}")
+            out.append(f"    peak inside {name}, called at {line}: +{mb(size)}")
     return out

@@ -133,3 +133,143 @@ def test_a_cached_python_function_is_no_c_call():
 
     assert peak._python(cached)
     assert not peak._python(len)
+
+
+RANKING = """
+import numpy as np
+
+_PLANS = {}
+
+def steep(x):
+    wide = np.zeros(x.size * 64)
+    return float(wide.sum() + x.sum())
+
+def heavy(x):
+    wide = x * 2.0
+    wider = wide * 3.0
+    return float(wider.sum())
+
+def planned(x):
+    if x.size not in _PLANS:
+        _PLANS[x.size] = np.ones(1 << 20)  # 8 MB, once a size
+        scratch = np.ones(1 << 20)
+        del scratch
+    return float(x.sum())
+"""
+
+RANKING_TESTS = """
+import numpy as np
+from proj import heavy, planned, steep
+
+def test_steep():
+    assert steep(np.ones(1 << 13)) == 1 << 13
+
+def test_heavy():
+    assert heavy(np.ones(1 << 21)) > 0
+
+def test_planned():
+    for _ in range(3):
+        assert planned(np.ones(1 << 10)) == 1 << 10
+"""
+
+
+def _project(tmp_path, source, tests):
+    (tmp_path / "pyproject.toml").write_text("[tool.pysayme]\n")
+    (tmp_path / "proj.py").write_text(source)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_proj.py").write_text(tests)
+    return tmp_path
+
+
+def test_calls_rank_by_what_they_held_for_their_size_or_in_bytes(tmp_path):
+    project = _project(tmp_path, RANKING, RANKING_TESTS)
+    records = _run(project, project / "s.jsonl")
+    by_ratio = [r["func"] for r in peak.ranked(records, 0)]
+    by_bytes = [r["func"] for r in peak.ranked(records, 0, by="bytes")]
+    assert by_ratio[:2] == ["proj.py:steep", "proj.py:heavy"], by_ratio
+    assert by_bytes[:2] == ["proj.py:heavy", "proj.py:steep"], by_bytes
+    steep = peak.ranked(records, 1)[0]
+    assert steep["ratio"] > 30
+    assert any("x the larger" in line for line in peak.report(steep, None))
+
+
+def test_a_cost_only_the_first_call_at_a_size_pays_is_left_out(tmp_path):
+    project = _project(tmp_path, RANKING, RANKING_TESTS)
+    records = _run(project, project / "s.jsonl")
+    for by in peak.RANKS:
+        assert "proj.py:planned" not in {
+            r["func"] for r in peak.ranked(records, 0, by=by)
+        }
+    [row] = peak.once(records)
+    assert row["func"] == "proj.py:planned" and row["once_bytes"] >= 8 << 20
+    assert row["once_test"].endswith("test_planned")
+
+
+def test_a_focus_reports_a_repeat_at_the_size_over_the_first_call(tmp_path):
+    project = _project(tmp_path, RANKING, RANKING_TESTS)
+    got = _run(
+        project,
+        project / "f.jsonl",
+        "proj.py:planned",
+        "tests/test_proj.py::test_planned",
+    )
+    [focus] = got
+    assert focus["repeat"] and focus["excess"] < 1 << 20, focus
+
+
+GUARDED = """
+import tracemalloc
+import numpy as np
+
+def resets(n):
+    a = np.ones(n)
+    del a
+    tracemalloc.reset_peak()
+    return 0
+
+def stops(n):
+    a = np.ones(n)
+    tracemalloc.stop()
+    return float(a.sum())
+
+def held(n):
+    a = np.ones(n)
+    return float(a.sum())
+"""
+
+GUARDED_TESTS = """
+import tracemalloc
+from proj import held, resets, stops
+
+def test_resets():
+    assert resets(1 << 20) == 0
+
+def test_measures():
+    tracemalloc.start()
+    assert held(1 << 20) > 0
+    tracemalloc.stop()
+    assert tracemalloc.is_tracing()
+
+def test_stops():
+    assert stops(1 << 20) > 0
+    assert not tracemalloc.is_tracing()
+
+def test_after():
+    assert held(1 << 21) > 0
+"""
+
+
+def test_tests_that_drive_tracemalloc_are_survived_and_named(tmp_path):
+    project = _project(tmp_path, GUARDED, GUARDED_TESTS)
+    records = _run(project, project / "s.jsonl")
+    folded = peak.fold(records, "bytes")
+    assert folded["proj.py:resets"]["excess"] >= 8 << 20  # the peak was folded first
+    assert folded["proj.py:held"]["given"] == 0
+    assert folded["proj.py:held"]["excess"] >= 16 << 20  # after the stop, traced again
+    assert "over" not in folded.get("proj.py:stops", {})  # open at the stop: dropped
+    did = {r["test"].rpartition("::")[2]: r["did"] for r in peak.touched(records)}
+    assert did == {
+        "test_resets": ["reset_peak (folded)"],
+        "test_measures": ["start (already tracing)", "stop (kept tracing)"],
+        "test_stops": ["stop"],
+    }
