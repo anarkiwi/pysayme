@@ -163,8 +163,12 @@ MIN_BYTES = 4096
 REPEAT = "repeat:"
 #: The fewest bytes a returned array must hold for ``trace-memory`` to profile it.
 MEMORY_BYTES = 4096
-#: Distinct live digests held before the dead ones are swept.
+#: Distinct live (dtype, shape) signatures held before the dead ones are swept.
 MEMORY_LIVE = 4096
+#: Live returned arrays of one signature a new one is compared with, newest first.
+CANDIDATES = 32
+#: Elements of a float array whose distinct values are counted, and the most counted.
+DISTINCT_SAMPLE, DISTINCT_MAX = 1 << 16, 256
 #: Elements checked first when a float array is tested for an exact narrower form.
 SAMPLE = 1024
 #: Integer dtypes tried, narrowest first, for an integer array's values.
@@ -549,6 +553,15 @@ def _exact(value: np.ndarray, narrow) -> bool:
     return True
 
 
+def _equal(one: np.ndarray, other: np.ndarray) -> bool:
+    """Whether two arrays of one dtype and shape hold the same values, a sample first."""
+    left, right = one.reshape(-1), other.reshape(-1)
+    for at in (SAMPLE, left.size):
+        if not np.array_equal(left[:at], right[:at], equal_nan=left.dtype.kind in "fc"):
+            return False
+    return True
+
+
 def _given(frame, code) -> set:
     """The dtypes (as `dtype.str`) of the arrays a returning frame was given: its arguments,
     and the arrays in a list, tuple or dict argument. A return of one of these dtypes is
@@ -795,7 +808,7 @@ class Trace:
             if kind not in given:
                 self._narrow(func, at, kind, value)
             self._replica(func, value)
-        if len(self._live) > 4 * MEMORY_LIVE:
+        if len(self._live) > MEMORY_LIVE:
             self._live = {
                 key: refs
                 for key, refs in self._live.items()
@@ -803,37 +816,60 @@ class Trace:
             }
 
     def _narrow(self, func: str, at: int, kind: str, value: np.ndarray) -> None:
+        """Profile one returned array: its narrowest exact dtype (joined over calls), and
+        what says whether that width is the code's or the tests': for an integer array the
+        largest magnitude at each size it was returned at, for a float array the number of
+        distinct values when it fits ``float32``."""
+        fits = _fits(value)
         got = self.memory.setdefault(
             (func, at, kind),
-            {"fits": _fits(value), "calls": 0, "bytes": 0, "scopes": set()},
-        )
+            {"fits": fits, "calls": 0, "bytes": 0, "scopes": set(), "sizes": {},
+             "distinct": 0},
+        )  # fmt: skip
         if got["calls"]:
-            got["fits"] = np.promote_types(got["fits"], _fits(value)).str
+            got["fits"] = np.promote_types(got["fits"], fits).str
         got["calls"] += 1
         got["bytes"] = max(got["bytes"], value.nbytes)
         got["scopes"].add(self._scope)
+        if value.dtype.kind in "iu" and value.size:
+            size = str(value.size)
+            peak = max(abs(int(value.min())), abs(int(value.max())))
+            sizes = got["sizes"]
+            if size in sizes or len(sizes) < CANDIDATES:
+                sizes[size] = max(sizes.get(size, 0), peak)
+        elif value.dtype.kind == "f" and np.dtype(fits).itemsize < value.itemsize:
+            sample = value.reshape(-1)[:DISTINCT_SAMPLE]
+            count = min(np.unique(sample).size, DISTINCT_MAX + 1)
+            got["distinct"] = max(got["distinct"], count)
 
     def _replica(self, func: str, value: np.ndarray) -> None:
-        digest = _digest(value)
-        if digest.startswith("C:"):
-            return
+        """Compare a returned array with the live returned arrays of its dtype and shape,
+        newest first, by value now: one equal to it that shares no memory with it is a
+        replica. Nothing is digested, and a held array written since it was returned is
+        compared as it is now."""
+        signature = (value.dtype.str, value.shape)
         live = [
-            (ref, one) for ref, one in self._live.get(digest, ()) if ref() is not None
+            (ref, one)
+            for ref, one in self._live.get(signature, ())
+            if ref() is not None
         ]
-        for ref, _ in live:
+        match = None
+        for ref, held in reversed(live):
             other = ref()
             if other is value or np.may_share_memory(other, value):
-                self._live[digest] = live
+                self._live[signature] = live
                 return
-        if live:
+            if match is None and _equal(other, value):
+                match = held
+        if match is not None and not _constant(value.reshape(-1)):
             got = self.replicas.setdefault(
-                (func, live[0][1]), {"count": 0, "bytes": 0, "scopes": set()}
+                (func, match), {"count": 0, "bytes": 0, "scopes": set()}
             )
             got["count"] += 1
             got["bytes"] = max(got["bytes"], value.nbytes)
             got["scopes"].add(self._scope)
         live.append((weakref.ref(value), func))
-        self._live[digest] = live
+        self._live[signature] = live[-CANDIDATES:]
 
     def _memory_lines(self) -> list[dict]:
         """The memory records held, as `read_memory` reads them, and forget them."""

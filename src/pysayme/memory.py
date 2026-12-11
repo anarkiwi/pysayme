@@ -35,6 +35,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .vecexpr import ARRAY, LIKELY, LISTED, PROVED, _aliases, _own, _text
+from .trace import DISTINCT_MAX
 from .vectorize import _Scope, _decorated, _defs
 
 MEM = "mem:"
@@ -446,51 +447,108 @@ def _testing(func, wide):
     return wide is not None and wide(func.rpartition(":")[0])
 
 
-def judge(records, min_bytes, wide=None, tests=False):
-    """`({key: message}, occurred)` of a traced run's memory records (`trace.read_memory`).
+#: Narrowings exact by construction rather than by the tests' parameters: gated alone.
+STRUCTURAL = "structural"
+#: An integer range that did not grow across returns of different sizes.
+FIXED = "fixed range"
+#: A float array of few distinct values (an alphabet, levels) that round-trips.
+ALPHABET = "alphabet"
 
-    - ``narrow:path:qualname[i] -> stored:narrowest``: a project function's return value (its
-      i-th member, if it returns a tuple) held at a width that every traced call's values
-      fit in a narrower dtype exactly. The narrowest is the join (`numpy.promote_types`) of
-      every call's.
-    - ``replica:path:qualname -> path:qualname``: an array a function returned that holds
-      the same bytes as a live array another (or the same) function returned earlier, and
-      shares no memory with it: two copies held at once.
 
-    A finding holds at least `min_bytes`; `occurred` is every key at any size. Arrays
-    returned by test code are left out unless `tests`.
+def _proof(stored, fits, got):
+    """`(why, None)` when a narrowing is gated, `(None, why not)` when it is a notice.
+
+    A ``complex128`` that round-trips through ``complex64``, a complex array with no
+    imaginary part, and integers that are all 0 or 1 are exact by construction. Any other
+    integer narrowing must hold across returns of at least two sizes without its largest
+    magnitude growing with the size (an index or a count grows); any other float one must
+    hold few distinct values (a grid of many values is exact only at the tests' rates).
     """
+    if stored.kind == "c" and (fits.kind == "f" or fits == np.complex64):
+        return STRUCTURAL, None
+    if stored.kind in "iu" and fits == np.bool_:
+        return STRUCTURAL, None
+    if stored.kind in "iu":
+        sizes = sorted((int(k), v) for k, v in got.get("sizes", {}).items())
+        if len(sizes) < 2:
+            return None, "seen at one size"
+        if sizes[-1][1] > sizes[0][1]:
+            return None, "range grows with size"
+        return FIXED, None
+    if stored.kind == "f":
+        distinct = got.get("distinct", 0)
+        if distinct and distinct <= DISTINCT_MAX:
+            return ALPHABET, None
+        return None, "many distinct values"
+    return None, "unproved"
+
+
+def _fold_narrow(records):
     narrow = {}
     for r in (r for r in records if r.get("kind") == "narrow"):
         k = (r["func"], r["index"], r["dtype"])
         got = narrow.setdefault(
-            k, {"fits": r["fits"], "calls": 0, "bytes": 0, "scopes": set()}
-        )
+            k,
+            {"fits": r["fits"], "calls": 0, "bytes": 0, "scopes": set(), "sizes": {},
+             "distinct": 0},
+        )  # fmt: skip
         got["fits"] = np.promote_types(got["fits"], r["fits"]).str
         got["calls"] += r["calls"]
         got["bytes"] = max(got["bytes"], r["bytes"])
         got["scopes"].update(r["scopes"])
-    found, occurred = {}, set()
-    for (func, index, dtype), got in sorted(narrow.items()):
+        got["distinct"] = max(got["distinct"], r.get("distinct", 0))
+        for size, peak in r.get("sizes", {}).items():
+            got["sizes"][size] = max(got["sizes"].get(size, 0), peak)
+    return narrow
+
+
+def judge(records, min_bytes, wide=None, tests=False):
+    """`({key: message}, occurred, notices)` of a traced run's memory records
+    (`trace.read_memory`).
+
+    - ``narrow:path:qualname[i] -> stored:narrowest``: a project function's return value (its
+      i-th member, if it returns a tuple) held wider than every traced call's values need,
+      the narrowest being the join (`numpy.promote_types`) of every call's. Gated only when
+      `_proof` holds; the rest are counted in the notices.
+    - ``replica:path:qualname -> path:qualname``: an array one function returned that holds
+      the same values as a live array another function returned, sharing no memory with
+      it. A function that returns the same values twice while both are alive computed them
+      twice: that is the storage side of a repeat, and is a notice.
+
+    A finding holds at least `min_bytes`; `occurred` is every narrowing and replica key at
+    any size and tier, so an allowlist entry does not go stale when its tier changes.
+    Arrays returned by test code are left out unless `tests`.
+    """
+    found, occurred, unproved = {}, set(), []
+    for (func, index, dtype), got in sorted(_fold_narrow(records).items()):
         stored, fits = np.dtype(dtype), np.dtype(got["fits"])
         if fits.itemsize >= stored.itemsize or (not tests and _testing(func, wide)):
             continue
         where = f"{func}[{index}]" if index >= 0 else func
         key = f"{NARROW}{where} -> {stored.name}:{fits.name}"
         occurred.add(key)
-        if got["bytes"] >= min_bytes:
-            saved = got["bytes"] - got["bytes"] // stored.itemsize * fits.itemsize
-            found[key] = (
-                f"{where} returns {stored.name} arrays whose values fit {fits.name} exactly "
-                f"in every traced call ({got['calls']} calls in {len(got['scopes'])} tests, "
-                f"up to {_mb(got['bytes'])}; {_mb(saved)} less as {fits.name}) [{key}]"
-            )
-    replicas = {}
+        if got["bytes"] < min_bytes:
+            continue
+        saved = got["bytes"] - got["bytes"] // stored.itemsize * fits.itemsize
+        why, why_not = _proof(stored, fits, got)
+        if why is None:
+            unproved.append((saved, where, f"{stored.name}:{fits.name}", why_not))
+            continue
+        found[key] = (
+            f"{where} returns {stored.name} arrays whose values fit {fits.name} exactly "
+            f"in every traced call ({why}; {got['calls']} calls in "
+            f"{len(got['scopes'])} tests, up to {_mb(got['bytes'])}; {_mb(saved)} less "
+            f"as {fits.name}) [{key}]"
+        )
+    replicas, twice = {}, {}
     for r in (r for r in records if r.get("kind") == "replica"):
         if not tests and (_testing(r["func"], wide) or _testing(r["held"], wide)):
             continue
-        key = f"{REPLICA}{r['func']} -> {r['held']}"
-        got = replicas.setdefault(key, {"count": 0, "bytes": 0, "scopes": set()})
+        same = r["func"] == r["held"]
+        key = r["func"] if same else f"{REPLICA}{r['func']} -> {r['held']}"
+        got = (twice if same else replicas).setdefault(
+            key, {"count": 0, "bytes": 0, "scopes": set()}
+        )
         got["count"] += r["count"]
         got["bytes"] = max(got["bytes"], r["bytes"])
         got["scopes"].update(r["scopes"])
@@ -499,9 +557,40 @@ def judge(records, min_bytes, wide=None, tests=False):
         if got["bytes"] >= min_bytes:
             new, _, held = key.removeprefix(REPLICA).partition(" -> ")
             found[key] = (
-                f"{new} returns an array holding the same bytes as a live one {held} "
+                f"{new} returns an array holding the same values as a live one {held} "
                 f"returned, sharing no memory with it ({got['count']} times in "
                 f"{len(got['scopes'])} tests, up to {_mb(got['bytes'])} held twice): return "
-                f"the same array or a view, or let the first go [{key}]"
+                f"the input, a view, or the array already held [{key}]"
             )
-    return found, occurred
+    return found, occurred, _notices(unproved, twice, min_bytes)
+
+
+def _notices(unproved, twice, min_bytes):
+    lines = []
+    if unproved:
+        lines.append(
+            f"{len(unproved)} narrowings left out: exact in every traced call, but the "
+            "width may be the tests' (the largest first):"
+        )
+        lines += [
+            f"  {where} {change}: {why_not} ({_mb(saved)})"
+            for saved, where, change, why_not in sorted(unproved, reverse=True)[:NOTICE]
+        ]
+    big = sorted(
+        ((g["bytes"], f, g) for f, g in twice.items() if g["bytes"] >= min_bytes),
+        key=lambda t: (-t[0], t[1]),
+    )
+    if big:
+        lines.append(
+            f"{len(big)} functions returned the same values twice while both were alive: "
+            "the storage side of repeated computation (see the repeat findings):"
+        )
+        lines += [
+            f"  {f}: {g['count']} times in {len(g['scopes'])} tests, up to {_mb(b)}"
+            for b, f, g in big[:NOTICE]
+        ]
+    return "\n".join(lines)
+
+
+#: Rows a memory notice lists.
+NOTICE = 10

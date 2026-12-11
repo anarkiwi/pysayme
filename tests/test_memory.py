@@ -195,8 +195,24 @@ def fixture_traced(monkeypatch, tmp_path):
     source.write_text(textwrap.dedent("""
             import numpy as np
 
-            def labels(n):
-                return np.random.default_rng(n).integers(0, 200, 4096)
+            def labels(n, size=4096):
+                return np.random.default_rng(n).integers(0, 200, size)
+
+            def indices(size):
+                return np.arange(size)
+
+            def levels(n):
+                return np.random.default_rng(n).choice([-3.0, -1.0, 1.0, 3.0], 4096)
+
+            def grid(n):
+                return np.arange(4096) * 0.25 + n
+
+            def samples(n):
+                x = np.random.default_rng(n).standard_normal(1024) + 1j
+                return x.astype(np.complex64).astype(np.complex128)
+
+            def doubled(x):
+                return x * 2
 
             def signal(n):
                 return np.random.default_rng(n).standard_normal(4096)
@@ -224,25 +240,70 @@ def judged(trace):
     return memory.judge(trace._memory_lines(), 4096)
 
 
-def test_a_traced_run_finds_returns_held_wider_than_their_values(traced):
+def test_a_fixed_integer_range_across_sizes_is_a_finding(traced):
     with tr.Trace() as trace:
         traced.labels(1)
+        traced.labels(2, 8192)
         traced.signal(2)
-        traced.both(3)
-    found, occurred = judged(trace)
-    assert set(found) == {
-        "narrow:proj.py:labels -> int64:uint8",
-        "narrow:proj.py:both[0] -> int64:uint8",
-    }
-    assert occurred == set(found)
-    assert "less as uint8" in found["narrow:proj.py:labels -> int64:uint8"]
+        traced.both(3)  # one size only: a notice
+    found, occurred, notes = judged(trace)
+    assert set(found) == {"narrow:proj.py:labels -> int64:uint8"}
+    assert "fixed range" in found["narrow:proj.py:labels -> int64:uint8"]
+    assert occurred == set(found) | {"narrow:proj.py:both[0] -> int64:uint8"}
+    assert "proj.py:both[0] int64:uint8: seen at one size" in notes
+
+
+def test_an_index_range_that_grows_with_size_is_a_notice(traced):
+    with tr.Trace() as trace:
+        traced.indices(1024)
+        traced.indices(4096)
+    found, _, notes = judged(trace)
+    assert found == {}
+    assert "proj.py:indices int64:uint16: range grows with size" in notes
+
+
+def test_float_levels_are_a_finding_and_a_grid_of_many_values_a_notice(traced):
+    with tr.Trace() as trace:
+        traced.levels(1)
+        traced.grid(1)
+    found, _, notes = judged(trace)
+    assert set(found) == {"narrow:proj.py:levels -> float64:float32"}
+    assert "alphabet" in found["narrow:proj.py:levels -> float64:float32"]
+    assert "proj.py:grid float64:float32: many distinct values" in notes
+
+
+def test_complex_that_round_trips_is_structural_from_one_call(traced):
+    with tr.Trace() as trace:
+        traced.samples(1)
+    found, _, _ = judged(trace)
+    assert set(found) == {"narrow:proj.py:samples -> complex128:complex64"}
+    assert "structural" in found["narrow:proj.py:samples -> complex128:complex64"]
 
 
 def test_the_narrowest_is_the_join_of_every_call(traced):
     with tr.Trace() as trace:
         traced.labels(1)
         trace.profile("proj.py:labels", [(-1, np.arange(4096) - 2000)])
-    assert set(judged(trace)[0]) == {"narrow:proj.py:labels -> int64:int16"}
+    assert "proj.py:labels int64:int16" in judged(trace)[2]
+
+
+def test_the_same_values_returned_twice_by_one_function_are_a_notice(traced):
+    with tr.Trace() as trace:
+        x = traced.signal(5)
+        a, b = traced.doubled(x), traced.doubled(x)
+    found, occurred, notes = judged(trace)
+    assert found == {} and occurred == set()
+    assert "proj.py:doubled: 1 times in 1 tests" in notes
+    del a, b
+
+
+def test_a_held_array_written_since_it_was_returned_is_compared_as_it_is(traced):
+    with tr.Trace() as trace:
+        x = traced.signal(5)
+        x += 1.0  # no longer what signal returned
+        y = traced.snapshot(np.random.default_rng(5).standard_normal(4096))
+    assert not judged(trace)[0]
+    del x, y
 
 
 def test_a_live_copy_is_a_replica_and_a_view_or_the_same_array_is_not(traced):
@@ -251,7 +312,7 @@ def test_a_live_copy_is_a_replica_and_a_view_or_the_same_array_is_not(traced):
         y = traced.snapshot(x)
         traced.view(x)
         traced.cached(x)
-    found, _ = judged(trace)
+    found, _, _ = judged(trace)
     assert set(found) == {"replica:proj.py:snapshot -> proj.py:signal"}
     del x, y
 

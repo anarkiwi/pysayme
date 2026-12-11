@@ -336,11 +336,12 @@ def check_trace(cfg, calls, records=()):
         calls, cfg.trace_min_bytes, cfg.wide, cfg.trace_tests
     )
     if records:
-        more, seen = memory.judge(
+        more, seen, notes = memory.judge(
             records, cfg.trace_min_bytes, cfg.wide, cfg.trace_tests
         )
         found.update(more)
         occurred = set(occurred) | seen
+        info = "\n\n".join(part for part in (info, notes) if part)
     # Narrowings and replicas are judged only by a run that profiled memory.
     allow = {
         k: v
