@@ -322,6 +322,44 @@ def _constant(flat: np.ndarray) -> bool:
     return True
 
 
+def _repeated(value: np.ndarray, axis: int) -> bool:
+    """Whether every slice of `value` along `axis` equals its first (NaN equal to NaN):
+    the array is a materialized broadcast along that axis. The second slice is compared
+    first, so most arrays are rejected after one slice."""
+    first = np.take(value, [0], axis=axis)
+    nan = value.dtype.kind in "fc"
+    if not np.array_equal(np.take(value, [1], axis=axis), first, equal_nan=nan):
+        return False
+    with np.errstate(invalid="ignore"):
+        same = value == first
+        if nan:
+            same |= np.isnan(value) & np.isnan(first)
+    return bool(same.all())
+
+
+def _structure(got: dict, value: np.ndarray) -> None:
+    """Count, into a narrowing record, the returns whose every element is equal
+    (``constant``) and, per axis of an array of two or more dimensions, the returns at which
+    the axis is longer than one (``seen``) and those at which every slice along it is equal
+    (``held``)."""
+    if not value.size:
+        return
+    flat = value.reshape(-1)
+    if value.dtype.kind in "fc" and np.isnan(flat[0]):
+        return
+    if _constant(flat):
+        got["constant"] = got.get("constant", 0) + 1
+        return
+    if value.ndim < 2:
+        return
+    axes = got.setdefault("axes", {})
+    for axis, length in enumerate(value.shape):
+        if length > 1:
+            counts = axes.setdefault(str(axis), [0, 0])
+            counts[0] += 1
+            counts[1] += _repeated(value, axis)
+
+
 def _digest(value: np.ndarray) -> str:
     """A content digest of an array: dtype, shape and bytes, ``C:`` first if it is constant."""
     held = np.ascontiguousarray(value)
@@ -837,6 +875,7 @@ class Trace:
         got["calls"] += 1
         got["bytes"] = max(got["bytes"], value.nbytes)
         got["scopes"].add(self._scope)
+        _structure(got, value)
         if value.dtype.kind in "iu" and value.size:
             size = str(value.size)
             peak = max(abs(int(value.min())), abs(int(value.max())))

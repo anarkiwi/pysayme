@@ -367,3 +367,20 @@ def test_a_width_the_function_was_handed_is_its_callers(traced):
         traced.view(x)  # returns a slice of what it was given: x's width, not view's
         traced.snapshot(x)
     assert judged(trace)[0] == {}
+
+
+@pytest.mark.usefixtures("traced")
+def test_a_materialized_broadcast_is_a_finding_and_a_constant_a_notice():
+    rng = np.random.default_rng(0)
+    with tr.Trace() as trace:
+        for n in (1, 2):
+            row = rng.standard_normal(512)
+            trace.profile("proj.py:tiled", [(-1, np.tile(row, (8, 1)))])
+            trace.profile("proj.py:varied", [(-1, rng.standard_normal((8, 512)))])
+            trace.profile("proj.py:filled", [(-1, np.full(4096, float(n)))])
+        trace.profile("proj.py:once", [(-1, np.tile(row, (8, 1)))])
+    found, occurred, notes = judged(trace)
+    key = "broadcast:proj.py:tiled -> axis 0"
+    assert key in found and "np.broadcast_to" in found[key]
+    assert not any("varied" in k or "once" in k for k in occurred)
+    assert "proj.py:filled: 2 calls" in notes

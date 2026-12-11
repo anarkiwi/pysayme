@@ -41,6 +41,9 @@ from .vectorize import _Scope, _decorated, _defs
 MEM = "mem:"
 NARROW = "narrow:"
 REPLICA = "replica:"
+BROADCAST = "broadcast:"
+#: Returns a broadcast must hold at, each with the axis longer than one.
+BROADCAST_CALLS = 2
 #: Named single-use elementwise intermediates one function must hold to be reported.
 CHAIN_MIN = 2
 #: Provenance passes beyond `vectorize`'s three, until the kinds stop changing.
@@ -506,6 +509,11 @@ def _fold_narrow(records):
         got["distinct"] = max(got["distinct"], r.get("distinct", 0))
         if "reuse" in r:
             got["reuse"] = min(got.get("reuse", r["reuse"]), r["reuse"])
+        got["constant"] = got.get("constant", 0) + r.get("constant", 0)
+        for axis, (seen, held) in r.get("axes", {}).items():
+            counts = got.setdefault("axes", {}).setdefault(axis, [0, 0])
+            counts[0] += seen
+            counts[1] += held
         for size, peak in r.get("sizes", {}).items():
             got["sizes"][size] = max(got["sizes"].get(size, 0), peak)
     return narrow
@@ -528,8 +536,20 @@ def judge(records, min_bytes, wide=None, tests=False):
     any size and tier, so an allowlist entry does not go stale when its tier changes.
     Arrays returned by test code are left out unless `tests`.
     """
-    found, occurred, unproved = {}, set(), []
-    for (func, index, dtype), got in sorted(_fold_narrow(records).items()):
+    found, occurred, unproved, constant = {}, set(), [], []
+    folded = _fold_narrow(records)
+    for (func, index, dtype), got in sorted(folded.items()):
+        if not tests and _testing(func, wide):
+            continue
+        where = f"{func}[{index}]" if index >= 0 else func
+        key, message = _broadcast(where, got)
+        if key:
+            occurred.add(key)
+            if got["bytes"] >= min_bytes:
+                found[key] = message
+        if got.get("constant", 0) == got["calls"] and got["bytes"] >= min_bytes:
+            constant.append((got["bytes"], where, got))
+    for (func, index, dtype), got in sorted(folded.items()):
         stored, fits = np.dtype(dtype), np.dtype(got["fits"])
         if fits.itemsize >= stored.itemsize or (not tests and _testing(func, wide)):
             continue
@@ -571,11 +591,44 @@ def judge(records, min_bytes, wide=None, tests=False):
                 f"{len(got['scopes'])} tests, up to {_mb(got['bytes'])} held twice): return "
                 f"the input, a view, or the array already held [{key}]"
             )
-    return found, occurred, _notices(unproved, twice, min_bytes)
+    return found, occurred, _notices(unproved, twice, min_bytes, constant)
 
 
-def _notices(unproved, twice, min_bytes):
+def _broadcast(where, got):
+    """`(key, message)` when a returned array is a materialized broadcast: along some axis
+    every slice equals the first at each of at least `BROADCAST_CALLS` returns that had the
+    axis longer than one, and not along every axis (that is a constant: a notice). Else
+    `(None, None)`."""
+    axes = got.get("axes", {})
+    held = sorted(
+        int(a) for a, (seen, same) in axes.items()
+        if BROADCAST_CALLS <= seen == same
+    )  # fmt: skip
+    if not held or len(held) == len(axes):
+        return None, None
+    names = ",".join(map(str, held))
+    key = f"{BROADCAST}{where} -> axis {names}"
+    calls = min(axes[str(a)][0] for a in held)
+    return key, (
+        f"{where} returns arrays whose every slice along axis {names} is equal, in each "
+        f"of {calls} returns in {len(got['scopes'])} tests (up to {_mb(got['bytes'])}): "
+        "keep one slice and np.broadcast_to it, or let the consumer broadcast "
+        f"[{key}]"
+    )
+
+
+def _notices(unproved, twice, min_bytes, constant=()):
     lines = []
+    if constant:
+        lines.append(
+            f"{len(constant)} functions returned only constant arrays (a scalar, or a "
+            "buffer the caller fills?):"
+        )
+        lines += [
+            f"  {where}: {got['calls']} calls in {len(got['scopes'])} tests, up to "
+            f"{_mb(b)}"
+            for b, where, got in sorted(constant, key=lambda t: (-t[0], t[1]))[:NOTICE]
+        ]
     if unproved:
         lines.append(
             f"{len(unproved)} narrowings left out: exact in every traced call, but the "

@@ -11,10 +11,19 @@ import sys
 import tempfile
 import time
 
-from . import __version__, advise, gate, memory, semantic, sources, vectorize
+from . import (
+    __version__,
+    advise,
+    gate,
+    memory,
+    semantic,
+    sensitivity,
+    sources,
+    vectorize,
+)
 from .config import load_config
 
-COMMANDS = ("check", "rank", "vectorize", "advise", "memory")
+COMMANDS = ("check", "rank", "vectorize", "advise", "memory", "sensitivity")
 
 
 def _common(p):
@@ -107,6 +116,19 @@ def parser():
         "--likely", action="store_true", help="include named intermediates (CHAIN)"
     )
     m.add_argument("--all", action="store_true", help="include allowlisted matches")
+    s = sub.add_parser(
+        "sensitivity",
+        help="rerun each test with returned arrays perturbed: report the ones (or "
+        "halves, or float64 precision) nothing downstream depends on",
+    )
+    s.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
+    s.set_defaults(introspect=None, roots=None)
+    s.add_argument(
+        "--min-bytes", type=int, default=sensitivity.MIN_BYTES, help="smallest array"
+    )
+    s.add_argument("--records", help="write the probe records here (kept)")
+    s.add_argument("--all", action="store_true", help="include allowlisted matches")
+    s.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
     r = sub.add_parser("rank", help="rank library look-alikes of project functions")
     _common(r)
     r.add_argument("--depth", type=int, default=2, help="library call depth")
@@ -148,6 +170,33 @@ def _memory(a):
     if problems:
         print(problems)
     return 0 if not result.new and not result.stale else 1
+
+
+def _sensitivity(a):
+    cfg = load_config(a.config, roots=a.roots or None)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = a.records or os.path.join(tmp, "sensitivity.jsonl")
+        if os.path.exists(path):
+            os.unlink(path)
+        env = {
+            **os.environ,
+            sensitivity.ENV: os.path.abspath(path),
+            sensitivity.ENV + "_MIN_BYTES": str(a.min_bytes),
+            "OPENBLAS_NUM_THREADS": os.environ.get("OPENBLAS_NUM_THREADS", "1"),
+        }
+        command = [sys.executable, "-m", "pytest", "-p", "pysayme.sensitivity"]
+        subprocess.run(command + list(a.pytest_args), env=env, check=False)
+        records = sensitivity.read(path)
+    found, notes = sensitivity.judge(records, a.min_bytes)
+    allow = {k: v for k, v in cfg.allow.items() if k.startswith(sensitivity.KEYS)}
+    new = {k: v for k, v in found.items() if a.all or k not in allow}
+    for line in sorted(new.values()):
+        print(line)
+    if notes:
+        print(notes)
+    probed = sum(1 for r in records if not r.get("unstable"))
+    print(f"pysayme: {probed} arrays probed, {len(found)} findings")
+    return 0 if not any(k not in allow for k in found) else 1
 
 
 def _vectorize(a):
@@ -295,12 +344,14 @@ def main(argv=None):
     flags = ("private", "cache", "self_join", "behaviour", "vectorize", "memory")
     over.update({k: getattr(a, k, None) for k in flags})
     over["introspect"] = a.introspect
-    if a.command == "vectorize":
-        return _vectorize(a)
-    if a.command == "advise":
-        return _advise(a)
-    if a.command == "memory":
-        return _memory(a)
+    alone = {
+        "vectorize": _vectorize,
+        "advise": _advise,
+        "memory": _memory,
+        "sensitivity": _sensitivity,
+    }
+    if a.command in alone:
+        return alone[a.command](a)
     cfg = load_config(a.config, roots=a.roots or None, **over)
     if not cfg.dists:
         print("pysayme: no dependencies to check against", file=sys.stderr)
