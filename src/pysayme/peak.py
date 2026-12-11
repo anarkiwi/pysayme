@@ -13,9 +13,10 @@ Two passes over the test suite, both with ``tracemalloc`` (numpy reports its buf
    peak was reached inside, if any. Inputs count the arrays of any array-API library, in
    containers and in objects' fields (``self``) too. A first call at an input size that a
    later call as large held under half of, and that left at least half the difference
-   allocated when it returned, paid a one-time cost (a cache, a plan, an import): it is
-   left out, and counted. A test that starts, stops, clears or resets ``tracemalloc`` itself is
-   survived where it can be (`Guard`) and named.
+   allocated when it returned, paid a one-time cost (a cache, a plan): it is left out, and
+   counted. So is a call that imported a module and left at least half its peak behind.
+   A test that starts, stops, clears or resets ``tracemalloc`` itself is survived where
+   it can be (`Guard`) and named.
 2. **Focus** (``PYSAYME_PEAK_FOCUS=<func>``), one test at a time: while the function runs,
    every call is watched. At each new high-water mark a snapshot (25 frames) is taken; the
    last one, near the peak, gives the live blocks the call made, by the project line and
@@ -298,12 +299,14 @@ class Survey:
     difference was still held when the first call returned, the first one paid a one-time
     cost (a cache filled, an FFT plan made, a module imported) and is left out, counted in
     ``once``. A later call that held less for its data, leaving nothing behind, is no
-    evidence of one."""
+    evidence of one. A call that imported a module and left at least `ONCE` of its peak
+    allocated paid for the import: it is left out as well."""
 
     def __init__(self, min_bytes=MIN_BYTES):
         self.names = _Names()
         self.min_bytes = min_bytes
-        self.stack: list = []  # [func, frame id, entry, inner, in, within, valid]
+        # [func, frame id, entry, inner, in, within, valid, modules at entry]
+        self.stack: list = []
         self.funcs: dict = {}
         self.scope = "-"
         self.tool = None
@@ -344,7 +347,9 @@ class Survey:
         if self.stack and peak > self.stack[-1][3]:
             self.stack[-1][3], self.stack[-1][5] = peak, None  # the parent's own
         _reset_peak()
-        self.stack.append([func, id(frame), current, current, given, None, tracing])
+        self.stack.append(
+            [func, id(frame), current, current, given, None, tracing, len(sys.modules)]
+        )
         return None
 
     def returned(self, code, _offset, value):
@@ -358,22 +363,22 @@ class Survey:
             self.stack.pop()  # a frame left without an event: forget it
         if not self.stack:
             return None
-        _, _, entry, inner, given, within, valid = self.stack.pop()
+        _, _, entry, inner, given, within, valid, modules = self.stack.pop()
         current, peak = tracemalloc.get_traced_memory()
         if peak > inner:
             inner, within = peak, None
         if self.stack and inner > self.stack[-1][3]:
             self.stack[-1][3], self.stack[-1][5] = inner, func
         if valid and _is_tracing():
-            self._record(
-                func, (inner - entry, current - entry, frame), given, value, within
-            )
+            imported = len(sys.modules) > modules
+            held = (inner - entry, current - entry, frame, imported)
+            self._record(func, held, given, value, within)
         return None
 
     def _record(self, func, held, given, value, within) -> None:
-        """`held`: the excess, what was still held above the start at the return, and the
-        returning frame."""
-        excess, after, frame = held
+        """`held`: the excess, what was still held above the start at the return, the
+        returning frame, and whether a module was imported during the call."""
+        excess, after, frame, imported = held
         got = self.funcs.get(func)
         if got is not None:
             for first in got["firsts"]:
@@ -392,6 +397,9 @@ class Survey:
             "ratio": over / _size(given, made), "within": within, "test": self.scope,
             "kept": after - made - _dying(frame, value),
         }  # fmt: skip
+        if imported and call["kept"] >= ONCE * excess:
+            got["once"].append([call["kept"], self.scope])  # an import's, kept for good
+            return
         if given not in got["sizes"] and len(got["sizes"]) < SIZES:
             got["sizes"].add(given)
             if len(got["firsts"]) < FIRSTS:

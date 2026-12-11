@@ -153,6 +153,12 @@ def varied(x, k):
     wide = np.zeros(x.size * k)
     return float(wide.sum())
 
+def imports(x):
+    import importlib, sys
+    sys.modules.pop("proj_heavy_module", None)
+    importlib.import_module("proj_heavy_module")
+    return float(x.sum())
+
 def planned(x):
     if x.size not in _PLANS:
         _PLANS[x.size] = np.ones(1 << 20)  # 8 MB, once a size
@@ -163,7 +169,7 @@ def planned(x):
 
 RANKING_TESTS = """
 import numpy as np
-from proj import heavy, planned, steep, varied
+from proj import heavy, imports, planned, steep, varied
 
 def test_steep():
     assert steep(np.ones(1 << 13)) == 1 << 13
@@ -175,6 +181,9 @@ def test_planned():
     for _ in range(3):
         assert planned(np.ones(1 << 10)) == 1 << 10
 
+def test_imports():
+    assert imports(np.ones(1 << 10)) == 1 << 10
+
 def test_varied():
     assert varied(np.ones(1 << 10), 1 << 11) == 0
     assert varied(np.ones(1 << 10), 1) == 0
@@ -183,6 +192,9 @@ def test_varied():
 
 def _project(tmp_path, source, tests):
     (tmp_path / "pyproject.toml").write_text("[tool.pysayme]\n")
+    (tmp_path / "proj_heavy_module.py").write_text(
+        "import numpy as np\nTABLE = np.ones(1 << 20)\n"
+    )
     (tmp_path / "proj.py").write_text(source)
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "test_proj.py").write_text(tests)
@@ -209,8 +221,11 @@ def test_a_cost_only_the_first_call_at_a_size_pays_is_left_out(tmp_path):
         assert "proj.py:planned" not in {
             r["func"] for r in peak.ranked(records, 0, by=by)
         }
-    [row] = peak.once(records)  # varied left nothing behind: its data, not a cost once
-    assert row["func"] == "proj.py:planned" and row["once_bytes"] >= 8 << 20
+    # varied left nothing behind: its data, not a cost once
+    rows = {r["func"]: r for r in peak.once(records)}
+    assert set(rows) == {"proj.py:planned", "proj.py:imports"}
+    row = rows["proj.py:planned"]
+    assert row["once_bytes"] >= 8 << 20
     assert "proj.py:varied" in {r["func"] for r in peak.ranked(records, 0)}
     assert row["once_test"].endswith("test_planned")
 

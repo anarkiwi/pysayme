@@ -572,7 +572,7 @@ On sigmfalyzer, `FRESH` finds:
 #### Retention (`retain:`, with `trace-memory`)
 
 A view keeps its whole base alive. A returned array is a candidate when its buffer is at
-least 4× its size; the array may be returned alone, in a tuple, or inside a dict or an
+least 4× its size (2× and 4 kB since the fourth iteration; the gate is a ratio, below); the array may be returned alone, in a tuple, or inside a dict or an
 object's fields. Candidates are held by weak reference and checked every 64 project
 returns, at each scope change and at dump. A buffer is confirmed when every reference to it
 is a candidate view's (`sys.getrefcount`), and the views together are at most a quarter of
@@ -650,6 +650,126 @@ reasons:
 The scope set a 25% coverage bar for building the lowering. On this codebase the floor
 would need inlining across project functions, which is a different tool, so the lowering is
 not built. The check stays, so another codebase can be measured against the same bar.
+
+### Fourth iteration: suggestions from another project
+
+Another project using these checks sent five suggestions. All five are built.
+
+#### Rank the peak by input size
+
+A 300 MB peak on a 300 MB input is a different problem from a 300 MB peak on a 100 kB
+input. The survey now keeps two calls per function:
+- the one with the most `over`, ranked with `--by bytes`;
+- the one with the highest `ratio`, ranked by default. The ratio is `over` divided by the
+  larger of the call's array inputs and its result, with a 64 kB floor.
+
+Measuring the input took a second pass. The first run counted only `numpy.ndarray`
+arguments. Arrays from `array_api_strict` (the tests' strict backend) and arrays held in
+`self` measured 0 bytes, which put the strict-backend paths at the top at 5000×. Inputs now
+count:
+- any array-API array (its `nbytes`, or a wrapped ndarray's);
+- the members of tuples, lists and dicts, and objects' fields, two levels down, each
+  array once.
+
+A call handed no arrays at all (a path, a count, a spec) is still measured against the
+64 kB floor, so its ratio ranks it by bytes. `energy_figure.draw`, `filterbank._chunk` and
+`filterbank.response` are such calls.
+
+#### Leave out costs that only happen once
+
+The first call at an input size is held back to the end of the run. It paid a one-time
+cost when both of these hold:
+- a later call with an input at least as large held under half of it;
+- at least half of the difference was still allocated when the first call returned.
+
+The second condition came from the first run. Without it, 289 functions were flagged,
+because a later call on different data that does less work also holds less. A cache, an
+FFT plan or a lookup table stays allocated; data-dependent work does not.
+
+Measuring "still allocated" has one catch. At the return event, the returning frame's
+locals are still alive, so every scratch array looks kept. Arrays that only the frame holds
+are subtracted. These are found by reference count: four references when the frame is the
+only owner, and for a view, a base that only the view holds.
+
+Imports are the other one-time cost. A call during which `sys.modules` grew, and which left
+at least half its peak allocated, is left out too. That removed three entries from the
+sigmfalyzer ranking: `scripts/tune-bin.py:main`, `lora.draw` and `boxer.window.figure`, the
+calls that import matplotlib. The output lists what was left out, largest first:
+67 functions on sigmfalyzer, led by:
+- `matched.sliced`, 239 MB, which fills a per-shape layout cache;
+- `registry.Context.get`, 63 MB, a registry cache.
+
+The focus has the same problem in miniature: the test it reruns may hold the first call.
+`PYSAYME_PEAK_GIVEN` passes the survey's input size. The focus prefers a call of that size
+that repeats one already made in the test. Where the test made no second call, the output
+says one-time costs may be in the focus.
+
+#### Tests that drive tracemalloc themselves
+
+While a survey or focus runs, `tracemalloc.start`, `stop`, `clear_traces` and `reset_peak`
+are wrapped:
+- `start()` while tracing does nothing, as in CPython, and the matching `stop()` keeps
+  tracing. A test that measures its own code leaves the watch running.
+- `reset_peak()` first folds the peak into the innermost open call.
+- A `stop()` of tracing the test did not start, or `clear_traces()`, cannot be survived.
+  The calls open at the time are dropped, and tracing restarts at the next test.
+
+A stop the wrapper did not see, by a name bound before it was installed, is found at the
+next project call. Every such test is listed with what it did. sigmfalyzer has none, so the
+checks rest on the tests in `tests/test_peak.py`.
+
+#### Tuple unpacking in the static copy check
+
+`u, s, vh = np.linalg.svd(m)` bound names that `vectorize`'s provenance did not know were
+arrays, so `s.copy()` was never examined. The memory checks now type names bound by tuple
+unpacking from:
+- a tuple of array expressions;
+- numpy and SciPy functions that return a tuple of arrays: `svd`, `qr`, `eigh`,
+  `histogram`, `meshgrid`, `nonzero`, `split`, `welch`, `stft`, `spectrogram`, `freqz`,
+  `lfilter` with `zi`, filter designs without `output=`, and `np.unique` with `return_*`.
+
+Mixed tuples name their array positions (`lstsq`, `find_peaks`). A starred target, or
+unpacking an array of unknown rank, binds nothing. The parts of `np.split` and
+`np.broadcast_arrays` are views of their arguments, and are aliased to them.
+
+Writing the tests exposed an old false positive. A view's values change when its base is
+written, and that was not tracked: `v = x[1:]; t = v.copy(); x[1] = 9` reported `t` as a
+needless copy. Writes now flow back from a base to its views.
+
+On sigmfalyzer, 303 more names are typed as arrays, mostly from `np.unique` with
+`return_*`, `welch`, `nonzero` and tuples of expressions. No new copy finding comes of it:
+the codebase does not copy these names.
+
+#### `retain:` gated on the ratio, not the bytes
+
+A `retain:` finding is now gated on the buffer being at least `trace-retain-ratio` (4)
+times the views that alone keep it, whatever its size. `trace-min-bytes` no longer applies
+to it. The trace records candidates from 2× and from buffers of 4 kB, which is the cost of
+watching, not the gate. The ratio confirmed is kept and printed. The sigmfalyzer finding is
+unchanged, `ocusync_reference.reference_read['lit_power']`, now reported as 28× the views
+of it. The notice has 11 candidates, among them views far below the old byte floor, such
+as `lte.folded[0]` (a few bytes of a 3.9 MB buffer).
+
+#### The peak on sigmfalyzer, ranked by ratio
+
+The survey takes 5 min. The full run with ten focus reruns takes 50 min.
+
+| Call | Over | Ratio | Where, as reported | Verdict |
+|---|---|---|---|---|
+| `boxer.energy_figure.draw` | 257 MB | no array input | `energy_figure.py:122 -> matplotlib/colors.py:844` 105 MB | as before: matplotlib's RGBA float64 image |
+| `waterfall._spectra` | 103 MB | 1566× | `recording.py:593` (`empty`) 51 MB, `waterfall.py:198` (`astype`) 26 MB | true: the block is read as `complex128` (51 MB) and then cast to `complex64`, both held. `recording.span` takes a `dtype`, which `block` does not pass on; reading as `complex64` holds half. The ratio is against the job's 33 kB of arrays: the block itself comes from a file |
+| `filterbank._chunk` | 77 MB | no array input | `transforms.py:92 -> scipy/fft` 17 MB, `filterbank.py:207` (`zeros`) 17 MB | real |
+| `hops.comb` | 117 MB | 1058× | `hops.py:264-265`, peaks inside `cos` and `sin` | true: each block's phase grid (58 MB) and its cosine, then its sine, are held at once. Writing the cosine and sine into one scratch array (`out=`), or a smaller block, halves it |
+| `filterbank._centred`, `.response` | 33 MB | no array input | `filterbank.py:206-210`, `numpy/fft/_helper.py` | real |
+| `lora.Mode.__init__` | 16 MB | no array input | (survey only) | 312 calls: a table built per instance |
+
+Two rows are new to the ranking: `waterfall._spectra` and `hops.comb`. Both hold about a
+thousand times their array input, and both were below the bytes ranking's top ten. Both
+show what the ratio is for, and its limit: it finds calls whose memory the caller cannot
+see from the size of what it handed over, which includes calls that read their data from
+a file. The
+strict-backend rows (`backend.uniform_filter1d`, `reductions.moving`) left the top once
+their inputs were measured.
 
 ## Rollout
 
