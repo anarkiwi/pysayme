@@ -107,7 +107,9 @@ leaves out a first call's one-time cost (a cache filled, a plan made) when a lat
 large held far less. It then reruns each top call's test to name the lines that held the
 peak, inside dependencies too. A test that starts, stops or resets `tracemalloc` itself is
 survived where it can be and named. With `--floor` it also says whether each
-function would lower through XLA. See [docs/memory.md](docs/memory.md).
+function would lower through XLA. See [docs/memory.md](docs/memory.md), and
+[docs/churn.md](docs/churn.md) for a proposed churn report a consumer can judge for
+themselves.
 
 ## Configuration
 
