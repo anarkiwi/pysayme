@@ -449,6 +449,8 @@ def _testing(func, wide):
 
 #: Narrowings exact by construction rather than by the tests' parameters: gated alone.
 STRUCTURAL = "structural"
+#: Elements per distinct value a float array needs to be an alphabet rather than a grid.
+REUSE = 8
 #: An integer range that did not grow across returns of different sizes.
 FIXED = "fixed range"
 #: A float array of few distinct values (an alphabet, levels) that round-trips.
@@ -458,15 +460,18 @@ ALPHABET = "alphabet"
 def _proof(stored, fits, got):
     """`(why, None)` when a narrowing is gated, `(None, why not)` when it is a notice.
 
-    A ``complex128`` that round-trips through ``complex64``, a complex array with no
-    imaginary part, and integers that are all 0 or 1 are exact by construction. Any other
-    integer narrowing must hold across returns of at least two sizes without its largest
-    magnitude growing with the size (an index or a count grows); any other float one must
-    hold few distinct values (a grid of many values is exact only at the tests' rates).
+    A ``complex128`` that round-trips through ``complex64`` is exact by construction (the
+    data's format), and so is a complex array with no imaginary part in more than one test.
+    An integer narrowing (to bool too) must hold across returns of at least two sizes
+    without its largest magnitude growing with the size (an index or a count grows). A float
+    one must hold few distinct values, each recurring at least `REUSE` times (an alphabet of
+    levels); a grid of distinct values is exact only at the tests' rates.
     """
-    if stored.kind == "c" and (fits.kind == "f" or fits == np.complex64):
+    if stored.kind == "c" and fits == np.complex64:
         return STRUCTURAL, None
-    if stored.kind in "iu" and fits == np.bool_:
+    if stored.kind == "c" and fits.kind == "f":
+        if len(got["scopes"]) < 2:
+            return None, "no imaginary part in one test"
         return STRUCTURAL, None
     if stored.kind in "iu":
         sizes = sorted((int(k), v) for k, v in got.get("sizes", {}).items())
@@ -477,9 +482,11 @@ def _proof(stored, fits, got):
         return FIXED, None
     if stored.kind == "f":
         distinct = got.get("distinct", 0)
-        if distinct and distinct <= DISTINCT_MAX:
-            return ALPHABET, None
-        return None, "many distinct values"
+        if not distinct or distinct > DISTINCT_MAX:
+            return None, "many distinct values"
+        if got.get("reuse", 0) < REUSE:
+            return None, "few values, but few repeats: a grid"
+        return ALPHABET, None
     return None, "unproved"
 
 
@@ -497,6 +504,8 @@ def _fold_narrow(records):
         got["bytes"] = max(got["bytes"], r["bytes"])
         got["scopes"].update(r["scopes"])
         got["distinct"] = max(got["distinct"], r.get("distinct", 0))
+        if "reuse" in r:
+            got["reuse"] = min(got.get("reuse", r["reuse"]), r["reuse"])
         for size, peak in r.get("sizes", {}).items():
             got["sizes"][size] = max(got["sizes"].get(size, 0), peak)
     return narrow

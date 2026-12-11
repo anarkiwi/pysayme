@@ -799,8 +799,13 @@ class Trace:
         """Record the `(index, array)` pairs project function `func` returned. The width
         of an array of a dtype among `given` (`_given`) is its caller's: it is not
         profiled, but its bytes are still compared with the live arrays."""
-        with self._lock:
-            self._profile(func, held, given)
+        depth = self.depth()
+        self._local.depth = depth + 1  # a primitive used here (np.unique) is not a call
+        try:
+            with self._lock:
+                self._profile(func, held, given)
+        finally:
+            self._local.depth = depth
 
     def _profile(self, func: str, held: list, given) -> None:
         for at, value in held:
@@ -818,8 +823,9 @@ class Trace:
     def _narrow(self, func: str, at: int, kind: str, value: np.ndarray) -> None:
         """Profile one returned array: its narrowest exact dtype (joined over calls), and
         what says whether that width is the code's or the tests': for an integer array the
-        largest magnitude at each size it was returned at, for a float array the number of
-        distinct values when it fits ``float32``."""
+        largest magnitude at each size it was returned at; for a float array that fits
+        ``float32``, the number of distinct values and how often each recurs (``reuse``,
+        elements per distinct value, the least over calls)."""
         fits = _fits(value)
         got = self.memory.setdefault(
             (func, at, kind),
@@ -841,6 +847,8 @@ class Trace:
             sample = value.reshape(-1)[:DISTINCT_SAMPLE]
             count = min(np.unique(sample).size, DISTINCT_MAX + 1)
             got["distinct"] = max(got["distinct"], count)
+            reuse = sample.size // count
+            got["reuse"] = min(got.get("reuse", reuse), reuse)
 
     def _replica(self, func: str, value: np.ndarray) -> None:
         """Compare a returned array with the live returned arrays of its dtype and shape,

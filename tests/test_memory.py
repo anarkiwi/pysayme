@@ -272,6 +272,25 @@ def test_float_levels_are_a_finding_and_a_grid_of_many_values_a_notice(traced):
     assert "proj.py:grid float64:float32: many distinct values" in notes
 
 
+@pytest.mark.usefixtures("traced")
+def test_a_short_grid_of_few_distinct_values_is_no_alphabet():
+    with tr.Trace() as trace:
+        trace.profile("proj.py:short", [(-1, np.arange(512) % 200 * 0.5)])
+    found, _, notes = judged(trace)
+    assert found == {} and "few values, but few repeats: a grid" in notes
+
+
+@pytest.mark.usefixtures("traced")
+def test_a_mask_in_one_size_and_a_real_complex_in_one_test_are_notices():
+    with tr.Trace() as trace:
+        trace.profile("proj.py:mask", [(-1, np.arange(4096) % 2)])
+        trace.profile("proj.py:real", [(-1, np.arange(4096) + 0j)])
+    found, _, notes = judged(trace)
+    assert found == {}
+    assert "proj.py:mask int64:bool: seen at one size" in notes
+    assert "proj.py:real complex128:float32: no imaginary part in one test" in notes
+
+
 def test_complex_that_round_trips_is_structural_from_one_call(traced):
     with tr.Trace() as trace:
         traced.samples(1)
