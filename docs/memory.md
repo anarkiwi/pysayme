@@ -4,7 +4,8 @@ Status: research note, proposal and prototype. The static checks (proposal 1), t
 width, replica, structure and retention checks (proposal 2), the per-invocation peak
 (proposal 3) and the precision probe (proposal 4, as part of `pysayme sensitivity`) are
 built and were run on `tactira/sigmfalyzer`; see
-[Prototype](#prototype-on-tactirasigmfalyzer). The XLA floor has its coverage check only.
+[Prototype](#prototype-on-tactirasigmfalyzer). The XLA floor has its coverage check only:
+none of sigmfalyzer's top functions would lower, so the lowering is not built.
 
 pysayme finds code that is written twice (static duplicates) and work that is done twice
 (the trace gate). This note covers a third kind of bloat: **memory that is held but does
@@ -585,6 +586,70 @@ One finding is confirmed: `ocusync_reference.reference_read['lit_power']`, a 3.8
 of a 16 kB spectrum stored in a dict, which is real but small. The notice lists twelve
 candidates whose buffer something else still held at every check, led by
 `lora._Block.take`, 2.1 MB views of a 62 MB block.
+
+#### Per-invocation peak, by line (`pysayme peak`; advice)
+
+The peak runs as its own plugin, not inside `trace`. The trace digests the inputs of every
+primitive call, and that would count in every peak. There are two passes.
+
+1. **Survey.** `tracemalloc` and `sys.monitoring` give each project call its excess: the
+   most memory held above what was held at its start. A nested call keeps its own peak
+   (`reset_peak` at entry), and its parent folds in the peak it had reached and each
+   child's. Per function, the survey keeps the call with the most "over", the excess beyond
+   the larger of its array inputs and its result, with its test. A call whose peak was
+   reached inside a callee is that callee's peak, and is listed under it ("also the peak
+   of") rather than ranked apart.
+2. **Focus.** For each top function, its test is rerun with every call watched while the
+   function runs.
+   - At each new high-water mark a 25-frame snapshot is taken. The last one names the live
+     blocks by project line, and by the line inside the dependency that allocated them.
+   - The peak inside each C call is charged to the line that made the call: memory a numpy,
+     SciPy or LAPACK routine allocates and frees before it returns, which no snapshot
+     sees. When a C call (a dispatcher, a class) has a call inside it that reached most of
+     its peak, the inner call takes the charge. A C wrapper of Python code (`lru_cache`) is
+     treated as the Python call it wraps.
+
+The first run ranked whole call chains: nine of the top 20 were one Bluetooth path, each
+reporting the same peak reached deeper down. It also reported `lru_cache` wrappers as C
+calls. Both are fixed as described above.
+
+On the same 40 files the survey takes 4 min 30 s, about what the trace takes. The ten focus
+runs take 31 min. The top ten:
+
+| Call | Over its inputs and result | Where, as reported | Verdict |
+|---|---|---|---|
+| `matched.profiles` (and six callers, `lte.read` among them) | 488 MB | `transforms.py:92 -> scipy/fft/_duccfft/basic.py:31` 188 MB; peak inside `concatenate` at `matched.py:356` | real: a batch of spectra concatenated whole |
+| `matched.sliced` (and 16 callers) | 482 MB | `matched.py:131` (`where`), `:127` (`take`), `:103` (`_layout`'s `zeros`) | true: `take`, then `taken * scale`, then `where` hold three output-sized arrays. Scaling and masking in place holds one |
+| `synth.noise` (and 11 callers) | 472 MB | `synth.py:52` | true: `rng.normal(size=(n, 2)) @ [1, 1j]` builds temporaries three times the result's size; `.view(np.complex128)` of the `(n, 2)` array is free |
+| `lora.Mode.nominate` | 397 MB | `lora.py:936-952`; peak inside `unique` at `:943`, `lexsort` at `:954` | real: candidate tables built whole before ranking |
+| `lte.prb_of` | 285 MB | `lte.py:293 -> scipy/signal/_short_time_fft.py:1252` 164 MB, `-> numpy/lib/_arraypad_impl.py:115` 82 MB | true, inside the dependency: `welch` over the whole block materializes every segment. Averaging in chunks would hold one |
+| `bt_payload.sync_statistics` (and 41 callers) | 285 MB | peak inside `absolute` at `bt_payload.py:330` | real: magnitudes of the whole correlation at once |
+| `backend.uniform_filter1d` | 336 MB | `backend.py:247-255 -> array_api_strict/...` | the tests' strict array-API backend, which copies at every step |
+| `boxer.energy_figure.draw` | 257 MB | `energy_figure.py:122 -> matplotlib/colors.py:844` 105 MB | true, inside the dependency: matplotlib turns the whole image into RGBA float64. Decimating to the figure's pixels first would hold far less |
+| `boxer.coarse.frame_power` (and 17 callers) | 218 MB | `coarse.py:49-59` | real |
+| `reductions.moving` | 201 MB | `reductions.py:50-53 -> array_api_strict/...` | the tests' strict backend again |
+
+These are advice. Every peak is real, but whether one is worth fixing is a judgement: a
+50 MB recording held as complex128 and transformed whole will peak at a few times its size.
+The output names the line to look at in each case, three of them inside SciPy, matplotlib
+and numpy.
+
+#### XLA floor: coverage check only
+
+`pysayme peak --floor` says, for each ranked function, whether rebinding numpy to
+`jax.numpy` would trace it. A function traces when every call it makes is a numpy, FFT,
+array-method or harmless builtin call, it writes no array in place, and no branch tests an
+array's values. On sigmfalyzer, 0 of the top 10 trace (0 of 20 in the first run). The
+reasons:
+- calls into other project functions (most of them);
+- `lru_cache` wrappers;
+- in-place writes;
+- branches on array values;
+- `rng.normal`.
+
+The scope set a 25% coverage bar for building the lowering. On this codebase the floor
+would need inlining across project functions, which is a different tool, so the lowering is
+not built. The check stays, so another codebase can be measured against the same bar.
 
 ## Rollout
 
