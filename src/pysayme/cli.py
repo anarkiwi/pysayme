@@ -16,6 +16,7 @@ from . import (
     advise,
     gate,
     memory,
+    peak,
     semantic,
     sensitivity,
     sources,
@@ -23,7 +24,7 @@ from . import (
 )
 from .config import load_config
 
-COMMANDS = ("check", "rank", "vectorize", "advise", "memory", "sensitivity")
+COMMANDS = ("check", "rank", "vectorize", "advise", "memory", "sensitivity", "peak")
 
 
 def _common(p):
@@ -38,6 +39,38 @@ def _common(p):
         help="do not import dependencies to find their public names",
     )
     p.add_argument("roots", nargs="*", help="project directories or files")
+
+
+def _runners(sub):
+    """The commands that run the tests themselves: sensitivity and peak."""
+    s = sub.add_parser(
+        "sensitivity",
+        help="rerun each test with returned arrays perturbed: report the ones (or "
+        "halves, or float64 precision) nothing downstream depends on",
+    )
+    s.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
+    s.set_defaults(introspect=None, roots=None)
+    s.add_argument(
+        "--min-bytes", type=int, default=sensitivity.MIN_BYTES, help="smallest array"
+    )
+    s.add_argument("--records", help="write the probe records here (kept)")
+    s.add_argument("--all", action="store_true", help="include allowlisted matches")
+    s.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
+    k = sub.add_parser(
+        "peak",
+        help="rank project calls by memory held beyond their inputs and result, and "
+        "name the lines (in dependencies too) that held it (advice; never fails)",
+    )
+    k.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
+    k.set_defaults(introspect=None, roots=None)
+    k.add_argument(
+        "--top", type=int, default=10, help="calls to rank and focus (0: all)"
+    )
+    k.add_argument(
+        "--min-bytes", type=int, default=peak.MIN_BYTES, help="smallest excess ranked"
+    )
+    k.add_argument("--no-focus", action="store_true", help="rank only, run no focus")
+    k.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
 
 
 def parser():
@@ -116,19 +149,7 @@ def parser():
         "--likely", action="store_true", help="include named intermediates (CHAIN)"
     )
     m.add_argument("--all", action="store_true", help="include allowlisted matches")
-    s = sub.add_parser(
-        "sensitivity",
-        help="rerun each test with returned arrays perturbed: report the ones (or "
-        "halves, or float64 precision) nothing downstream depends on",
-    )
-    s.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
-    s.set_defaults(introspect=None, roots=None)
-    s.add_argument(
-        "--min-bytes", type=int, default=sensitivity.MIN_BYTES, help="smallest array"
-    )
-    s.add_argument("--records", help="write the probe records here (kept)")
-    s.add_argument("--all", action="store_true", help="include allowlisted matches")
-    s.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
+    _runners(sub)
     r = sub.add_parser("rank", help="rank library look-alikes of project functions")
     _common(r)
     r.add_argument("--depth", type=int, default=2, help="library call depth")
@@ -197,6 +218,71 @@ def _sensitivity(a):
     probed = sum(1 for r in records if not r.get("unstable"))
     print(f"pysayme: {probed} arrays probed, {len(found)} findings")
     return 0 if not any(k not in allow for k in found) else 1
+
+
+#: pytest options that take a value and select or spread tests: left out of a focus run.
+_SPREAD = frozenset(("-n", "--numprocesses", "-m", "-k", "--dist", "--maxprocesses"))
+
+
+#: pytest options whose value is the next argument.
+_VALUED = frozenset(
+    """-p -o -W -c -r --tb --rootdir --confcutdir --basetemp --import-mode
+    --override-ini --deselect --ignore --ignore-glob --cov --cov-report --durations
+    --maxfail --timeout --log-level""".split()
+)
+
+
+def _flags(args):
+    """`args` without test paths and without the options that select or spread tests."""
+    out, skip, keep = [], False, False
+    for arg in args:
+        if skip:
+            skip = False
+        elif keep:
+            out.append(arg)
+            keep = False
+        elif arg in _SPREAD:
+            skip = True
+        elif arg.split("=", 1)[0] in _SPREAD or not arg.startswith("-"):
+            continue
+        else:
+            out.append(arg)
+            keep = arg in _VALUED
+    return out
+
+
+def _peak(a):
+    base = [sys.executable, "-m", "pytest", "-p", "pysayme.peak"]
+    with tempfile.TemporaryDirectory() as tmp:
+        survey = os.path.join(tmp, "survey.jsonl")
+        env = {
+            **os.environ,
+            peak.ENV: survey,
+            peak.ENV + "_MIN_BYTES": str(a.min_bytes),
+        }
+        env.pop(peak.FOCUS, None)
+        subprocess.run(base + list(a.pytest_args), env=env, check=False)
+        rows = peak.ranked(peak.read(survey), a.top, a.min_bytes)
+        flags = _flags(a.pytest_args)
+        listed = {row["func"] for row in rows}
+        for at, row in enumerate(rows):
+            focus = None
+            inside = row.get("within") in listed  # that call's focus says it
+            if not a.no_focus and not inside and row.get("test", "-") != "-":
+                out = os.path.join(tmp, f"focus{at}.jsonl")
+                run_env = {**env, peak.ENV: out, peak.FOCUS: row["func"]}
+                subprocess.run(
+                    base + flags + ["-q", row["test"]],
+                    env=run_env,
+                    check=False,
+                    capture_output=True,
+                )
+                got = peak.read(out)
+                focus = got[0] if got else None
+            print("\n".join(peak.report(row, focus)))
+    if not rows:
+        print(f"pysayme: no call held {a.min_bytes} bytes beyond its inputs and result")
+    return 0
 
 
 def _vectorize(a):
@@ -349,6 +435,7 @@ def main(argv=None):
         "advise": _advise,
         "memory": _memory,
         "sensitivity": _sensitivity,
+        "peak": _peak,
     }
     if a.command in alone:
         return alone[a.command](a)
