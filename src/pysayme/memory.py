@@ -40,15 +40,17 @@ from typing import NamedTuple
 import numpy as np
 
 from .vecexpr import ARRAY, LIKELY, LISTED, PROVED, _aliases, _own, _text
-from .trace import DISTINCT_MAX
+from .trace import DISTINCT_MAX, RETAIN_RATIO
 from .vectorize import _Scope, _decorated, _defs
 
 MEM = "mem:"
 NARROW = "narrow:"
 REPLICA = "replica:"
 BROADCAST = "broadcast:"
+RETAIN = "retain:"
 #: Returns a broadcast must hold at, each with the axis longer than one.
 BROADCAST_CALLS = 2
+RETAIN_RATIO_TEXT = f"{RETAIN_RATIO}x"
 #: Named single-use elementwise intermediates one function must hold to be reported.
 CHAIN_MIN = 2
 #: Provenance passes beyond `vectorize`'s three, until the kinds stop changing.
@@ -709,7 +711,44 @@ def judge(records, min_bytes, wide=None, tests=False):
                 f"{len(got['scopes'])} tests, up to {_mb(got['bytes'])} held twice): return "
                 f"the input, a view, or the array already held [{key}]"
             )
-    return found, occurred, _notices(unproved, twice, min_bytes, constant)
+    loose = _retained(records, found, occurred, min_bytes, wide, tests)
+    return found, occurred, _notices(unproved, twice, min_bytes, constant, loose)
+
+
+def _retained(records, found, occurred, min_bytes, wide, tests):
+    """Add the ``retain:`` findings; the candidates never confirmed, for the notice."""
+    folded = {}
+    for r in (r for r in records if r.get("kind") == "retain"):
+        if not tests and _testing(r["func"], wide):
+            continue
+        got = folded.setdefault(
+            (r["func"], r["where"]),
+            {"calls": 0, "view": 0, "root": 0, "held": 0, "drag": 0, "scopes": set()},
+        )
+        for k in ("calls", "held", "drag"):
+            got[k] += r[k]
+        if r["root"] > got["root"]:
+            got["root"], got["view"] = r["root"], r["view"]
+        got["scopes"].update(r["scopes"])
+    loose = []
+    for (func, where), got in sorted(folded.items()):
+        extra = got["root"] - got["view"]
+        key = f"{RETAIN}{func}{where}"
+        if not got["held"]:
+            if extra >= min_bytes:
+                loose.append((extra, f"{func}{where}", got))
+            continue
+        occurred.add(key)
+        if extra < min_bytes:
+            continue
+        found[key] = (
+            f"{func}{where} returns a view of {_mb(got['view'])} that alone keeps a "
+            f"{_mb(got['root'])} buffer alive: nothing else held the buffer at "
+            f"{got['held']} checks in {len(got['scopes'])} tests ({got['calls']} returns). "
+            "Copy the part kept (.copy()) so the rest can be freed, or return the indices "
+            f"[{key}]"
+        )
+    return loose
 
 
 def _broadcast(where, got):
@@ -735,8 +774,18 @@ def _broadcast(where, got):
     )
 
 
-def _notices(unproved, twice, min_bytes, constant=()):
+def _notices(unproved, twice, min_bytes, constant=(), loose=()):
     lines = []
+    if loose:
+        lines.append(
+            f"{len(loose)} functions returned views of a buffer at least "
+            f"{RETAIN_RATIO_TEXT} their size that something else still held at every "
+            "check (the largest first):"
+        )
+        lines += [
+            f"  {where}: {_mb(got['view'])} of {_mb(got['root'])}, {got['calls']} returns"
+            for _, where, got in sorted(loose, key=lambda t: (-t[0], t[1]))[:NOTICE]
+        ]
     if constant:
         lines.append(
             f"{len(constant)} functions returned only constant arrays (a scalar, or a "

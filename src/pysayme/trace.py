@@ -167,6 +167,13 @@ MEMORY_BYTES = 4096
 MEMORY_LIVE = 4096
 #: Live returned arrays of one signature a new one is compared with, newest first.
 CANDIDATES = 32
+#: How many times larger than a returned view its base must be to be a retention candidate.
+RETAIN_RATIO = 4
+#: Project returns between the checks of whether a candidate view alone keeps its base.
+RETAIN_CHECK = 64
+#: Candidate views held (by weak reference) at once; members of a returned container
+#: searched for views, and how deep.
+RETAIN_HELD, RETAIN_MEMBERS, RETAIN_DEPTH = 512, 32, 3
 #: Elements of a float array whose distinct values are counted, and the most counted.
 DISTINCT_SAMPLE, DISTINCT_MAX = 1 << 16, 256
 #: Elements checked first when a float array is tested for an exact narrower form.
@@ -320,6 +327,54 @@ def _constant(flat: np.ndarray) -> bool:
         if not (flat[at : at + BLOCK] == flat[0]).all():
             return False
     return True
+
+
+def _root_bytes(view: np.ndarray) -> int:
+    """The bytes of the buffer `view` lies in: its base array's, or the ``bytes``,
+    ``bytearray`` or ``memoryview`` under it; 0 for a file mapping or a buffer of unknown
+    size (they cost no resident memory, or cannot be told)."""
+    base = view.base
+    while isinstance(base, np.ndarray) and not base.flags.owndata:
+        if base.base is None:
+            break
+        base = base.base
+    if isinstance(base, np.memmap):
+        return 0
+    if isinstance(base, np.ndarray):
+        return base.nbytes
+    if isinstance(base, memoryview):
+        return 0 if type(base.obj).__name__ == "mmap" else base.nbytes
+    if isinstance(base, (bytes, bytearray)):
+        return len(base)
+    return 0
+
+
+def _views(value, where: str = "", depth: int = 0, out=None) -> list:
+    """`(where, array)` of the arrays in a returned value that are views of another
+    buffer: the value itself (``""``), a member (``[i]``, ``["key"]``) or an attribute
+    (``.name``), `RETAIN_DEPTH` levels down."""
+    out = [] if out is None else out
+    if isinstance(value, np.ndarray):
+        if value.base is not None and not value.dtype.hasobject:
+            out.append((where, value))
+        return out
+    if depth >= RETAIN_DEPTH or len(out) >= RETAIN_MEMBERS:
+        return out
+    if isinstance(value, (tuple, list)):
+        for at, one in enumerate(value[:RETAIN_MEMBERS]):
+            _views(one, f"{where}[{at}]", depth + 1, out)
+    elif isinstance(value, dict):
+        for key, one in list(value.items())[:RETAIN_MEMBERS]:
+            if isinstance(key, (str, int)):
+                _views(one, f"{where}[{key!r}]", depth + 1, out)
+    elif not isinstance(
+        value, (str, bytes, int, float, complex, type, types.ModuleType)
+    ):
+        fields = getattr(value, "__dict__", None)
+        if isinstance(fields, dict):
+            for key, one in list(fields.items())[:RETAIN_MEMBERS]:
+                _views(one, f"{where}.{key}", depth + 1, out)
+    return out
 
 
 def _repeated(value: np.ndarray, axis: int) -> bool:
@@ -642,20 +697,27 @@ def _returned(code, _offset, value):
                 (at, one) for at, one in enumerate(value) if isinstance(one, np.ndarray)
             ]
         else:
-            return None
+            held = []
         held = [
             (at, one)
             for at, one in held
             if one.nbytes >= MEMORY_BYTES and not one.dtype.hasobject
         ]
-        if held:
-            given = _given(sys._getframe(1), code)
+        views = _views(value)
+        trace.returns += 1
+        if held or views or trace.returns % RETAIN_CHECK == 0:
+            given = _given(sys._getframe(1), code) if held else set()
             func = (
                 f"{_relative(code.co_filename, settings()['base'])}:{code.co_qualname}"
             )
             trace._local.depth = 1
             try:
-                trace.profile(func, held, given)
+                if held:
+                    trace.profile(func, held, given)
+                if views:
+                    trace.retain(func, views)
+                if trace.returns % RETAIN_CHECK == 0:
+                    trace.check_retained()
             finally:
                 trace._local.depth = 0
     except Exception:  # pylint: disable=broad-exception-caught
@@ -773,6 +835,12 @@ class Trace:
     replicas: dict = field(default_factory=dict)
     #: digest -> `[(weakref, func)]` of the live returned arrays holding those bytes.
     _live: dict = field(default_factory=dict)
+    #: `(func, where) -> profile` of the returned views of a much larger buffer, and the
+    #: candidates still to be checked: `id(view) -> (weakref, (func, where))`.
+    retained: dict = field(default_factory=dict)
+    _pending: dict = field(default_factory=dict)
+    #: Project returns seen (with ``trace-memory``), for the retention check's cadence.
+    returns: int = 0
 
     @property
     def scope(self) -> str:
@@ -780,6 +848,8 @@ class Trace:
 
     @scope.setter
     def scope(self, value: str) -> None:
+        if self._pending:
+            self.check_retained()
         self._scope = value
         self._export("REDUNDANCY_SCOPE", value)
 
@@ -918,6 +988,61 @@ class Trace:
         live.append((weakref.ref(value), func))
         self._live[signature] = live[-CANDIDATES:]
 
+    def retain(self, func: str, views: list) -> None:
+        """Note the returned views whose buffer is at least `RETAIN_RATIO` times their size
+        (and `MEMORY_BYTES` more) as retention candidates, each once however many project
+        functions pass it on: it is the first (innermost) function's."""
+        with self._lock:
+            for where, view in views:
+                size = _root_bytes(view)
+                if (
+                    size < RETAIN_RATIO * view.nbytes
+                    or size - view.nbytes < MEMORY_BYTES
+                ):
+                    continue
+                held = self._pending.get(id(view))
+                if held is not None and held[0]() is view:
+                    continue
+                got = self.retained.setdefault(
+                    (func, where),
+                    {"calls": 0, "view": 0, "root": 0, "held": 0, "drag": 0,
+                     "scopes": set()},
+                )  # fmt: skip
+                got["calls"] += 1
+                if size > got["root"]:
+                    got["root"], got["view"] = size, view.nbytes
+                if len(self._pending) < RETAIN_HELD:
+                    self._pending[id(view)] = (weakref.ref(view), (func, where))
+
+    def check_retained(self) -> None:
+        """Confirm the candidate views still alive that alone keep their base alive: every
+        reference to the base is one of those views'. Any other holder (a name, a
+        container, a view that is no candidate) leaves it unconfirmed, for now. A
+        confirmation adds the buffer's bytes to the candidate's ``drag``."""
+        with self._lock:
+            groups: dict = collections.defaultdict(list)
+            alive = {}
+            for key, (ref, where) in self._pending.items():
+                view = ref()
+                if view is not None:
+                    alive[key] = (ref, where)
+                    groups[id(view.base)].append((view, where))
+                    del view
+            self._pending = alive
+            for members in groups.values():
+                base = members[0][0].base
+                others = sys.getrefcount(base) - 2  # the argument and `base`
+                del base
+                if others != len(members):
+                    continue
+                for view, where in members:
+                    got = self.retained.get(where)
+                    if got is not None:
+                        got["held"] += 1
+                        got["drag"] += _root_bytes(view)
+                        got["scopes"].add(self._scope)
+            del groups
+
     def _memory_lines(self) -> list[dict]:
         """The memory records held, as `read_memory` reads them, and forget them."""
         out = [
@@ -928,8 +1053,12 @@ class Trace:
             {"kind": "replica", "func": func, "held": held,
              **{**got, "scopes": sorted(got["scopes"])}}
             for (func, held), got in self.replicas.items()
+        ] + [
+            {"kind": "retain", "func": func, "where": where,
+             **{**got, "scopes": sorted(got["scopes"])}}
+            for (func, where), got in self.retained.items()
         ]  # fmt: skip
-        self.memory, self.replicas = {}, {}
+        self.memory, self.replicas, self.retained = {}, {}, {}
         return out
 
     def patch_all(self, load: bool = True) -> list[str]:
@@ -995,6 +1124,8 @@ class Trace:
 
     def dump(self, path: str | None = None) -> None:
         """Append the calls to `path` (else `output`) as JSON lines, and forget them."""
+        if self._pending:
+            self.check_retained()
         with self._lock:
             held, self.calls = self.calls, []
             self._flushed = time.monotonic()

@@ -228,6 +228,26 @@ def fixture_traced(monkeypatch, tmp_path):
 
             def cached(x, held={}):
                 return held.setdefault(id(x), x)
+
+            def head(n):
+                big = np.random.default_rng(n).standard_normal(1 << 16)
+                return big[:16]
+
+            def passed_on(n):
+                return head(n)
+
+            def shared(x):
+                return x[:16]
+
+            def boxed(n):
+                big = np.zeros(1 << 16)
+                return {"head": big[:8], "n": n}
+
+            def owned(n):
+                return np.zeros(1 << 16)[:16].copy()
+
+            def wide_view(n):
+                return np.zeros(1 << 16)[1:]
             """))
     spec = importlib.util.spec_from_file_location("proj_memory", source)
     module = importlib.util.module_from_spec(spec)
@@ -470,3 +490,33 @@ def test_a_read_only_copy_of_a_view_checks_the_root_is_not_written():
             return float(seg.sum())
         """
     assert kinds(source) == []
+
+
+def test_a_view_that_alone_keeps_a_large_buffer_alive_is_retention(traced):
+    with tr.Trace() as trace:
+        kept = [traced.head(1), traced.passed_on(2), traced.boxed(3)]
+        x = np.ones(1 << 16)
+        s = traced.shared(x)  # the caller still holds x: not retention
+        o = traced.owned(4)  # a copy: no base
+        w = traced.wide_view(5)  # nearly the whole buffer: no ratio
+        trace.check_retained()
+        assert kept and s.base is x and o.base is None and w.base is not None
+    found, occurred, notes = judged(trace)
+    retained = {k for k in found if k.startswith("retain:")}
+    assert retained == {"retain:proj.py:head", "retain:proj.py:boxed['head']"}
+    assert "alone keeps a 0.5 MB buffer alive" in found["retain:proj.py:head"]
+    assert "3 returns" not in found["retain:proj.py:head"]  # passed_on's is head's
+    assert occurred >= set(found)
+    assert "proj.py:shared: 128 B" not in notes and "proj.py:shared:" in notes
+
+
+def test_views_are_found_inside_containers_and_objects():
+    class Holder:
+        def __init__(self, a):
+            self.a = a
+
+    big = np.zeros(100)
+    got = tr._views((big[:2], [Holder(big[:3])], {"k": big}, big))
+    assert [where for where, _ in got] == ["[0]", "[1][0].a"]
+    assert tr._root_bytes(big[:2]) == 800
+    assert tr._root_bytes(np.frombuffer(bytes(4096), np.uint8)[:8]) == 4096

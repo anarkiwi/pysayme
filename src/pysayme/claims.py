@@ -18,7 +18,7 @@ from .trace import REPEAT
 
 #: Prefixes of the keys a traced run judges: repeats, and with ``trace-memory`` narrowings
 #: and replicas.
-TRACED = (REPEAT, "narrow:", "replica:", "broadcast:")
+TRACED = (REPEAT, "narrow:", "replica:", "broadcast:", "retain:")
 
 CLAIMS = ("downstream", "optional-extra", "parity", "reference")
 KEYS = frozenset(("reason", "claim", "until"))
