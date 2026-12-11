@@ -384,3 +384,89 @@ def test_a_materialized_broadcast_is_a_finding_and_a_constant_a_notice():
     assert key in found and "np.broadcast_to" in found[key]
     assert not any("varied" in k or "once" in k for k in occurred)
     assert "proj.py:filled: 2 calls" in notes
+
+
+# -- FRESH: a copy of an array just made ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "out = x.astype(np.float32).copy()",
+        "out = np.copy(x * 2.0)",
+        "out = np.array(x[x > 0])",
+        "out = x[idx].copy()",
+        "out = np.exp(x).copy()",
+        "out = np.fft.rfft(x).copy()",
+        "out = x.sum(axis=0).copy()",
+        "out = (x + 1.0).reshape(2, -1).copy()",
+        "out = (x + 1.0).real.copy()",
+        "out = self.data.astype(float).copy()",  # astype copies whatever the receiver
+        "out = np.copy(np.concatenate([x, x]))",
+    ],
+)
+def test_a_copy_of_a_fresh_array_is_reported_even_when_written(line):
+    source = f"""
+        def f(self, x: np.ndarray, idx: np.ndarray):
+            {line}
+            out[0] = 1.0
+            return out
+        """
+    found = scan(source)
+    assert [(f.kind, f.tier) for f in found] == [("FRESH", "proved")], line
+    assert "drop the copy" in str(found[0])
+
+
+def test_a_fresh_copy_returned_or_passed_is_reported_once():
+    source = """
+        def f(x: np.ndarray, keep):
+            keep(np.copy(x[x > 0]))
+            y = (x * x).copy()
+            return x.astype(int).copy(), float(y.sum())
+        """
+    assert sorted((f.kind, f.line) for f in scan(source)) == [
+        ("FRESH", 4), ("FRESH", 5), ("FRESH", 6)
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "out = x[:4].copy()",  # a view of x, written: a snapshot
+        "out = x.reshape(2, -1).copy()",
+        "out = x.T.copy()",
+        "out = (x * 2.0).reshape(2, -1).T.copy()",  # laid out contiguously
+        "out = (x * 2.0).transpose().copy()",
+        "out = self.data.values().copy()",  # an unknown method of an unknown object
+        "out = np.copy(helper(x))",  # a callee may return what it holds
+        "out = np.exp(x, out=buf).copy()",
+    ],
+)
+def test_a_copy_of_a_view_or_an_unknown_written_after_is_not_fresh(line):
+    source = f"""
+        def f(self, x: np.ndarray, helper, buf):
+            {line}
+            out[0] = 1.0
+            return out
+        """
+    assert kinds(source) == []
+
+
+def test_a_copy_of_what_may_be_a_view_is_likely():
+    source = """
+        def f(power):
+            filled = np.asarray(power, dtype=np.float32).copy()
+            filled[0] = 0.0
+            return filled
+        """
+    assert [(f.kind, f.tier) for f in scan(source)] == [("FRESH", "likely")]
+
+
+def test_a_read_only_copy_of_a_view_checks_the_root_is_not_written():
+    source = """
+        def f(x: np.ndarray):
+            seg = x[:4].reshape(2, 2).copy()
+            x[0] = 9.0
+            return float(seg.sum())
+        """
+    assert kinds(source) == []

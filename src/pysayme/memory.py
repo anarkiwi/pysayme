@@ -6,6 +6,11 @@ Static checks, per function, project code only, on `vectorize`'s array provenanc
   name that is only read, whose source is never written either, and that does not leave the
   function. A copy that is written, returned, stored or handed to a callee that may write it
   is a snapshot and is never reported.
+- ``FRESH``: a copy (``.copy()``, ``np.copy``, ``np.array``) of an array that was just
+  made and that nothing else holds: ``x.astype(f).copy()``, ``np.copy(a * b)``,
+  ``x[mask].copy()``. Wherever the copy goes, written or returned, the copied array could
+  have gone there itself. ``np.asarray(x, dtype)`` and ``np.ascontiguousarray`` are a view
+  when nothing needs converting, so a copy of one is ``likely``.
 - ``ROUNDTRIP``: an array turned into a Python list and back (``np.array(a.tolist())``).
 - ``CHAIN``: a full-size elementwise intermediate bound to a name that is read once, as an
   operand of the next elementwise expression. numpy reuses an unnamed temporary in place
@@ -66,7 +71,28 @@ ELEMENTWISE = (
 WIDE = frozenset(
     ("int", "float", "numpy.int64", "numpy.float64", "numpy.int_", "numpy.double")
 )
+#: Methods of an array that return a new array (a reduction only with an axis).
+FRESH_METHODS = frozenset(
+    """astype flatten copy round clip cumsum cumprod take repeat conj conjugate dot
+    argsort compress searchsorted""".split()
+)
+#: Views whose copy changes the layout (a contiguous transpose), a reason to copy.
+LAYOUT = frozenset(("transpose", "swapaxes", "moveaxis"))
+#: The ones whose name alone says so, on a receiver of unknown kind too.
+FRESH_ANY = frozenset(("astype", "flatten", "copy"))
+REDUCING = frozenset("sum mean std var prod max min any all ptp argmax argmin".split())
+#: numpy functions returning a new array (besides every ufunc called without ``out``).
+FRESH_NP = frozenset(
+    """zeros ones empty full zeros_like ones_like empty_like full_like arange linspace
+    logspace geomspace concatenate stack vstack hstack dstack column_stack where outer
+    convolve correlate diff cumsum cumprod sort argsort unique tile repeat array copy
+    diag kron cross interp polyval meshgrid histogram bincount""".split()
+)
+#: numpy functions that convert only when they must: a view of an array already right.
+MAYBE_NP = frozenset(("asarray", "ascontiguousarray", "asfortranarray", "asanyarray"))
 HOW = {
+    "FRESH": "the copied array is new and held by nothing else: drop the copy and use "
+    "it directly",
     "COPY": "the copy is only read and its source is never written: use the array itself "
     "(a view, or np.asarray)",
     "ROUNDTRIP": "the array goes to a Python list and back: use it (or .astype) directly",
@@ -245,6 +271,7 @@ class _Finder:
         self.params = {p.arg for p in params}
         self.uses = _Uses(self.body, sc)
         self.out = []
+        self.fresh = set()  # id() of the copy calls reported as FRESH
         self._strict = None
 
     def add(self, node, kind, detail="", tier=PROVED):
@@ -255,6 +282,9 @@ class _Finder:
     def run(self):
         chain = []
         for n in _own(self.body):
+            if isinstance(n, ast.Call):
+                self._fresh_copy(n)
+        for n in _own(self.body):
             if isinstance(n, ast.Assign):
                 self._assign(n, chain)
             if isinstance(n, ast.Call):
@@ -264,6 +294,94 @@ class _Finder:
             names = ", ".join(t for t, _ in chain)
             self.add(first[1], "CHAIN", f"{len(chain)} intermediates: {names}", LIKELY)
         return self.out
+
+    def _copied(self, v):
+        """The expression a copy call `v` copies, whatever its kind, or None."""
+        if not isinstance(v, ast.Call):
+            return None
+        func = v.func
+        if isinstance(func, ast.Attribute) and func.attr == "copy" and not v.args:
+            if {kw.arg for kw in v.keywords} <= {"order"}:
+                return func.value
+            return None
+        if (self.sc.res(func) or "") in COPIERS and len(v.args) == 1:
+            if {kw.arg for kw in v.keywords} <= {"copy"} and not any(
+                isinstance(kw.value, ast.Constant) and not kw.value.value
+                for kw in v.keywords
+            ):
+                return v.args[0]
+        return None
+
+    def _fresh(self, e):
+        """`PROVED` when `e` makes a new array nothing else holds, `LIKELY` when it may be a
+        view of one already held, else None."""
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ELEMENTWISE + (ast.MatMult,)):
+            return PROVED if self.sc.kind(e) == ARRAY else None
+        if isinstance(e, ast.Compare) or (
+            isinstance(e, ast.UnaryOp) and not isinstance(e.op, ast.Not)
+        ):
+            return PROVED if self.sc.kind(e) == ARRAY else None
+        if isinstance(e, ast.Subscript):
+            if self.sc.kind(e.value) != ARRAY:
+                return None
+            index = e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]
+            if any(
+                isinstance(i, (ast.Compare, ast.List)) or self.sc.kind(i) == ARRAY
+                for i in index
+            ):
+                return PROVED  # an index array: numpy gathers into a new array
+            return self._fresh(e.value)  # a view of a new array is unshared too
+        if isinstance(e, ast.Attribute) and e.attr in ("real", "imag"):
+            return self._fresh(e.value)
+        if isinstance(e, ast.Attribute) and e.attr == "T":
+            return None  # copying a transpose lays it out contiguously: not redundant
+        if not isinstance(e, ast.Call):
+            return None
+        func, kws = e.func, {kw.arg: kw.value for kw in e.keywords}
+        full = self.sc.res(func) or ""
+        head, _, tail = full.partition(".")
+        if full.startswith(("numpy.fft.", "scipy.fft.")) and "out" not in kws:
+            return PROVED
+        if head == "numpy":
+            if "out" in kws:
+                return None
+            if tail in MAYBE_NP:
+                return LIKELY
+            if tail in FRESH_NP or tail == "linalg.inv":
+                return PROVED
+            if isinstance(getattr(np, tail, None), np.ufunc):
+                return PROVED
+            return None
+        if not isinstance(func, ast.Attribute):
+            return None
+        method, receiver = func.attr, func.value
+        if method == "astype" and isinstance(kws.get("copy"), ast.Constant):
+            if not kws["copy"].value:
+                return LIKELY  # a view when the dtype already matches
+        if "out" in kws:
+            return None
+        if method in LAYOUT:
+            return None  # the copy lays the view out contiguously
+        if method in VIEWS:
+            return self._fresh(receiver)
+        array = self.sc.kind(receiver) == ARRAY or self._fresh(receiver) == PROVED
+        if method in FRESH_ANY or (array and method in FRESH_METHODS):
+            return PROVED
+        if array and method in REDUCING and (e.args or "axis" in kws):
+            return PROVED
+        return None
+
+    def _fresh_copy(self, n):
+        copied = self._copied(n)
+        if copied is None:
+            return
+        tier = self._fresh(copied)
+        if tier is None:
+            return
+        self.fresh.add(id(n))
+        what = _text(copied)
+        what = what if len(what) <= 40 else what[:37] + "..."
+        self.add(n, "FRESH", f"copies `{what}`", tier)
 
     def _copy_source(self, v):
         """The array expression `v` copies, or None."""
@@ -304,11 +422,11 @@ class _Finder:
         name, v = n.targets[0].id, n.value
         src = self._copy_source(v)
         if src is not None:
-            base = _base(src)
+            if id(v) in self.fresh:
+                return
             u = self.uses
             clean = name not in u.written and name not in u.escapes
-            if base is not None:
-                clean = clean and base not in u.written
+            clean = clean and not any(b in u.written for b in _aliased(src))
             if clean and u.loads[name]:
                 self.add(n, "COPY", f"`{name}` is only read")
             return
