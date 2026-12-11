@@ -23,6 +23,8 @@ observed runs agree on.
 
 from __future__ import annotations
 
+# pylint: disable=protected-access,too-many-branches,too-many-return-statements
+
 import hashlib
 import json
 import os
@@ -36,6 +38,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _pytest.runner import runtestprotocol
 
 from . import trace
 
@@ -344,9 +347,6 @@ class _Watch:
 
 
 def _child(item, target, min_bytes, write):
-    from _pytest.runner import (
-        runtestprotocol,
-    )  # pylint: disable=import-outside-toplevel
 
     signal.alarm(TIMEOUT)
     watch = _Watch(target, min_bytes)
@@ -571,9 +571,10 @@ def judge(records, min_bytes=MIN_BYTES):  # pylint: disable=too-many-branches
             key = f"{VOID}{where}"
             found[key] = (
                 f"{where} returns an array ({rs[0]['dtype']} {shape}, up to {_mb(size)}) "
-                f"that changes nothing: filled with NaN, every value project code returned "
-                f"after it and the test's outcome were the same in {tests} tests: its "
-                f"computation is dead there; drop it or compute it on demand [{key}]"
+                "that changes nothing: under every fill (NaN, zero, huge, a comb), "
+                "every value project code returned after it and the test's outcome were "
+                f"the same in {tests} tests: its computation is dead there; drop it or "
+                f"compute it on demand [{key}]"
             )
             continue
         halves = set.intersection(
@@ -587,7 +588,7 @@ def judge(records, min_bytes=MIN_BYTES):  # pylint: disable=too-many-branches
                 found[key] = (
                     f"{where} returns an array ({rs[0]['dtype']} {shape}, up to "
                     f"{_mb(size)}) whose {which} half along axis {axis} is never read: "
-                    f"filled with NaN, nothing downstream changed in {tests} tests; "
+                    f"under every fill, nothing downstream changed in {tests} tests; "
                     f"compute and keep only the half used [{key}]"
                 )
         if all(r.get("round") and r["decisions"] for r in rs):
