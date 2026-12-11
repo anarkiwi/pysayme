@@ -73,8 +73,9 @@ def test_the_survey_ranks_calls_by_what_they_hold_beyond_inputs_and_result(proje
     padded = by["proj.py:padded"]
     assert padded["over"] > 4e6 and padded["given"] == 1 << 19 and padded["made"] == 0
     assert padded["test"] == "tests/test_proj.py::test_outer"
-    assert by["proj.py:outer"]["within"] == "proj.py:padded"
-    assert rows[0]["func"] in ("proj.py:padded", "proj.py:outer")
+    assert "proj.py:outer" not in by  # its peak is padded's
+    assert padded["callers"] == ["proj.py:outer"]
+    assert rows[0]["func"] == "proj.py:padded"
 
 
 def test_a_focus_names_the_dependency_line_that_held_the_peak(project):
@@ -121,3 +122,14 @@ def test_an_exception_through_library_code_leaves_the_survey_running(tmp_path):
     )
     rows = peak.ranked(_run(tmp_path, tmp_path / "s.jsonl"), 0)
     assert [r["func"] for r in rows] == ["proj.py:big"]
+
+
+def test_a_cached_python_function_is_no_c_call():
+    import functools
+
+    @functools.lru_cache
+    def cached(n):
+        return n
+
+    assert peak._python(cached)
+    assert not peak._python(len)

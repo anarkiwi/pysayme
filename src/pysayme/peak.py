@@ -296,8 +296,7 @@ class Focus:
         if _ident() != _MAIN:
             return None
         self._watch()
-        inner = getattr(function, "__func__", function)
-        if hasattr(inner, "__code__"):
+        if _python(function):
             return None  # a Python function: its own events follow
         current, peak = tracemalloc.get_traced_memory()
         self.peak = max(self.peak, peak)
@@ -311,8 +310,7 @@ class Focus:
     def c_returned(self, _code, _offset, function, _arg):
         if _ident() != _MAIN or not self.calls:
             return None
-        inner = getattr(function, "__func__", function)
-        if hasattr(inner, "__code__"):
+        if _python(function):
             return None
         entry, inner_peak, line, name, nested = self.calls.pop()
         peak = max(inner_peak, tracemalloc.get_traced_memory()[1])
@@ -465,11 +463,38 @@ def fold(records) -> dict:
     return out
 
 
+def _python(function) -> bool:
+    """Whether a callable runs Python code of its own: a function, a method, or a C
+    wrapper of one (``functools.lru_cache``, ``functools.wraps``)."""
+    inner = getattr(function, "__func__", function)
+    return hasattr(inner, "__code__") or hasattr(inner, "__wrapped__")
+
+
+def _deepest(func, folded) -> str:
+    """The function a call's peak was reached inside, following ``within`` down."""
+    seen = {func}
+    while True:
+        within = (folded.get(func) or {}).get("within")
+        if not within or within in seen or within not in folded:
+            return func
+        seen.add(within)
+        func = within
+
+
 def ranked(records, top: int, min_bytes: int = MIN_BYTES) -> list[dict]:
     """The calls that held the most beyond their inputs and results, the largest first,
-    at least `min_bytes` over."""
+    at least `min_bytes` over. A call whose peak was reached inside a callee is that
+    callee's peak: it is listed under the callee (``callers``), not ranked apart."""
     folded = fold(records)
-    rows = [r for r in folded.values() if r["over"] >= min_bytes]
+    callers: dict = {}
+    for func, row in folded.items():
+        if row.get("within"):
+            callers.setdefault(_deepest(func, folded), []).append(func)
+    rows = [
+        {**r, "callers": sorted(callers.get(r["func"], ()))}
+        for r in folded.values()
+        if r["over"] >= min_bytes and not r.get("within")
+    ]
     rows.sort(key=lambda r: (-r["over"], r["func"]))
     return rows[:top] if top else rows
 
@@ -487,6 +512,12 @@ def report(row: dict, focus: dict | None) -> list[str]:
         f"({row['calls']} call{'s' if row['calls'] != 1 else ''} over the floor; this "
         f"one in {row['test']})"
     ]
+    if row.get("callers"):
+        names = ", ".join(row["callers"][:LINES])
+        more = len(row["callers"]) - LINES
+        out.append(
+            f"    also the peak of: {names}" + (f" (+{more})" if more > 0 else "")
+        )
     if focus:
         for place, deep, size in focus["live"]:
             via = f" -> {deep}" if deep else ""
