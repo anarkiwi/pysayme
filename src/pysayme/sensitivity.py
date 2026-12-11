@@ -151,9 +151,11 @@ def digest(value) -> tuple[str, str, bool]:
 
 
 #: The fills a region must survive to be unread. NaN alone is not enough: it makes every
-#: comparison false, so a threshold that was false anyway holds; zero and a huge finite
-#: value push it each way.
-FILLS = ("nan", "zero", "big")
+#: comparison false, so a threshold that was false anyway holds. Zero and a huge finite
+#: value push a threshold each way, but any constant fails a test of a peak against the
+#: median (a detector), so the last is a comb: huge every `COMB` elements, zero between.
+FILLS = ("nan", "zero", "big", "comb")
+COMB = 7
 
 
 def _region(value: np.ndarray, where: str):
@@ -168,12 +170,19 @@ def _region(value: np.ndarray, where: str):
     return value[(slice(None),) * axis + (cut,)]
 
 
+def _comb(region: np.ndarray, peak) -> None:
+    region[...] = 0
+    region[np.unravel_index(np.arange(0, region.size, COMB), region.shape)] = peak
+
+
 def _fill(region: np.ndarray, kind: str, fill: str) -> bool:
     if kind in "fc":
         if fill == "nan":
             region[...] = np.nan
         elif fill == "zero":
             region[...] = 0
+        elif fill == "comb":
+            _comb(region, 1e30)
         else:
             with np.errstate(all="ignore"):
                 peak = np.nanmax(np.abs(region)) if region.size else 0.0
@@ -185,6 +194,8 @@ def _fill(region: np.ndarray, kind: str, fill: str) -> bool:
             region += 1
         elif fill == "zero":
             region[...] = 0
+        elif fill == "comb":
+            _comb(region, np.iinfo(region.dtype).max // 2)
         else:
             region[...] = np.iinfo(region.dtype).max // 2
     else:
@@ -533,7 +544,9 @@ def _mb(n):
 
 
 def judge(records, min_bytes=MIN_BYTES):  # pylint: disable=too-many-branches
-    """`({key: message}, notices)` of the probe records.
+    """`({key: message}, notices)` of the probe records: ``void:`` and ``partial:`` keys
+    are findings; ``precision:`` lines are advice in the notices, as the tests are the
+    only oracle for how much precision is needed.
 
     A verdict holds only when it held in every test the array was probed in, and only
     where something project code returned after the array could have changed (a void or a
@@ -588,14 +601,18 @@ def judge(records, min_bytes=MIN_BYTES):  # pylint: disable=too-many-branches
                 f"masks, counts, shapes) and the outcome held in {tests} tests "
                 f"[{key}]"
             )
-            if tests >= 2:
-                found[key] = line
-            else:
-                notes.append(line)
+            notes.append((tests >= 2, size, line))
     text = []
     if unstable:
         text.append(f"{unstable} tests left out: two observed runs differed")
     if notes:
-        text.append(f"{len(notes)} precisions seen in one test only:")
-        text += [f"  {n}" for n in notes[:10]]
+        held = sum(1 for many, _, _ in notes if many)
+        text.append(
+            f"Advice, not gated: {len(notes)} arrays whose precision the tests cannot "
+            f"tell from the narrower type ({held} in two or more tests; the largest "
+            "first). The width may be the tests' blind spot rather than the code's waste:"
+        )
+        text += [
+            f"  {line}" for _, _, line in sorted(notes, key=lambda t: (-t[0], -t[1]))
+        ]
     return found, "\n".join(text)

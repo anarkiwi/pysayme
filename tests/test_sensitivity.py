@@ -84,10 +84,11 @@ def fixture_probed(tmp_path):
 
 
 def test_probes_find_void_partial_and_precision(probed):
-    found, _ = sensitivity.judge(probed, 4096)
+    found, notes = sensitivity.judge(probed, 4096)
     assert "void:proj.py:unused" in found
     assert "partial:proj.py:spectrum -> axis 0 second half" in found
-    assert "precision:proj.py:smooth -> float64:float32" in found
+    assert "precision:proj.py:smooth -> float64:float32" in notes
+    assert not any(k.startswith("precision:") for k in found)
     assert not any(k.startswith("void:proj.py:spectrum") for k in found)
     assert not any("dither" in k for k in found)
     assert "partial:proj.py:spectrum -> axis 0 first half" not in found
@@ -128,4 +129,13 @@ def test_fills_push_a_threshold_both_ways():
         assert sensitivity.perturb(a, f"void@{fill}")
         assert np.isnan(a).all() if peak is None else (a == peak).all()
     i = np.arange(4, dtype=np.int16)
-    assert sensitivity.perturb(i, "half:0:hi@big") and (i[2:] == 16383).all() and i[1] == 1
+    assert (
+        sensitivity.perturb(i, "half:0:hi@big") and (i[2:] == 16383).all() and i[1] == 1
+    )
+
+
+def test_a_comb_stands_over_its_median():
+    a = np.ones((3, 10))
+    assert sensitivity.perturb(a, "half:1:hi@comb")
+    tail = a[:, 5:].reshape(-1)
+    assert np.median(tail) == 0 and tail.max() == 1e30 and (a[:, :5] == 1).all()
