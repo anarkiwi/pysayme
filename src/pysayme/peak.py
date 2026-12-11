@@ -49,6 +49,8 @@ NESTED = 0.9
 LINES = 6
 _GENERATOR = 0x20 | 0x80 | 0x100 | 0x200  # generator, coroutine, async: they suspend
 _MAIN = threading.main_thread().ident
+#: Bound now: at interpreter exit a module's globals are cleared before its callbacks.
+_ident = threading.get_ident
 
 
 def _arrays(value, depth=0):
@@ -139,7 +141,7 @@ class Survey:
         return f"{rel}:{code.co_qualname}" if rel else ""
 
     def started(self, code, _offset):
-        if threading.get_ident() != _MAIN:
+        if _ident() != _MAIN:
             return None
         func = self._func(code)
         if not func:
@@ -156,7 +158,7 @@ class Survey:
         return None
 
     def returned(self, code, _offset, value):
-        if threading.get_ident() != _MAIN:
+        if _ident() != _MAIN:
             return None
         func = self._func(code)
         if not func:
@@ -188,7 +190,8 @@ class Survey:
         return None
 
     def unwound(self, code, offset, _exc):
-        return self.returned(code, offset, None)
+        # PY_UNWIND cannot be disabled: CPython would raise and drop the callback.
+        self.returned(code, offset, None)
 
     def start(self) -> bool:
         self.tool = _tool("pysayme.peak")
@@ -241,7 +244,7 @@ class Focus:
         rel = self.names.project(code.co_filename)
         if not rel or f"{rel}:{code.co_qualname}" != self.func:
             return sys.monitoring.DISABLE
-        if threading.get_ident() != _MAIN:
+        if _ident() != _MAIN:
             return None
         self.depth += 1
         if self.depth == 1:
@@ -262,7 +265,7 @@ class Focus:
         rel = self.names.project(code.co_filename)
         if not rel or f"{rel}:{code.co_qualname}" != self.func:
             return sys.monitoring.DISABLE
-        if threading.get_ident() != _MAIN or not self.depth:
+        if _ident() != _MAIN or not self.depth:
             return None
         self.depth -= 1
         if not self.depth:
@@ -273,7 +276,8 @@ class Focus:
         return None
 
     def unwound(self, code, offset, _exc):
-        return self.returned(code, offset, None)
+        # PY_UNWIND cannot be disabled: CPython would raise and drop the callback.
+        self.returned(code, offset, None)
 
     # tool B: everything while it runs
     def _watch(self):
@@ -289,7 +293,7 @@ class Focus:
         return self.names.line(frame.f_code.co_filename, frame.f_lineno)
 
     def called(self, _code, _offset, function, _arg):
-        if threading.get_ident() != _MAIN:
+        if _ident() != _MAIN:
             return None
         self._watch()
         inner = getattr(function, "__func__", function)
@@ -305,7 +309,7 @@ class Focus:
         return None
 
     def c_returned(self, _code, _offset, function, _arg):
-        if threading.get_ident() != _MAIN or not self.calls:
+        if _ident() != _MAIN or not self.calls:
             return None
         inner = getattr(function, "__func__", function)
         if hasattr(inner, "__code__"):
@@ -327,7 +331,7 @@ class Focus:
         return None
 
     def any_returned(self, _code, _offset, _value):
-        if threading.get_ident() == _MAIN:
+        if _ident() == _MAIN:
             self._watch()
 
     def _inside(self, frame) -> bool:

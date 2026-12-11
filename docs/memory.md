@@ -1,8 +1,10 @@
 # Redundant and excessive memory: survey and design
 
-Status: research note, proposal and prototype. The static checks (proposal 1) and the
-traced width and replica checks (proposal 2) are built and were run on `tactira/sigmfalyzer`;
-see [Prototype](#prototype-on-tactirasigmfalyzer). Proposals 3 and 4 are not built.
+Status: research note, proposal and prototype. The static checks (proposal 1), the traced
+width, replica, structure and retention checks (proposal 2), the per-invocation peak
+(proposal 3) and the precision probe (proposal 4, as part of `pysayme sensitivity`) are
+built and were run on `tactira/sigmfalyzer`; see
+[Prototype](#prototype-on-tactirasigmfalyzer). The XLA floor has its coverage check only.
 
 pysayme finds code that is written twice (static duplicates) and work that is done twice
 (the trace gate). This note covers a third kind of bloat: **memory that is held but does
@@ -470,6 +472,119 @@ What remains:
 - A pair of functions holding each other's values is reported under both keys.
 - A one-size test suite hides true integer narrowings. A notice line names them, so a
   second test size is the fix.
+
+### Third iteration: what a linter cannot see
+
+The second iteration left three open items: a forwarder handed a Python list, a pair of
+replicas reported both ways, and one-size test suites. All three are bookkeeping that a
+static linter such as perflint could also do. This iteration adds checks that need the
+program to run, because they are about how values are **used** (demand) rather than how
+they are written:
+
+- whether anything downstream reads an array at all;
+- whether it reads all of it;
+- how many of its bits any decision depends on;
+- what it keeps alive;
+- where its memory peaks, down to the line inside a dependency.
+
+It also closes a gap a linter should catch and pysayme did not: copies of fresh arrays.
+
+#### Counterfactual sensitivity (`pysayme sensitivity`; `void:`, `partial:`, `precision:`)
+
+Each test is run in forked children. One child observes the test. Then, for each large
+array a project function returns to a project caller, other children run the test again
+with that array changed in place as it returns. Every value project code returns afterwards
+is digested, and the test's outcome is recorded; the observed run is the baseline.
+
+- `void:` nothing changed under any fill: the computation is dead in that test.
+- `partial:` nothing changed with one half (along some axis) filled: that half is never
+  read.
+- `precision:` with the array rounded through `float32` (or `complex64`), every non-float
+  value downstream held: indices, masks, counts, shapes, decisions, and the outcome. This
+  is advice, never gated. The tests are its only oracle.
+
+This is value-flow profiling in the spirit of DeadSpy and RedSpy, the lag/drag/void heap
+profiles of Röjemo and Runciman, and the Precimonious search with the test suite as
+oracle. It is applied at the function boundary, where a fix can be named. The children are
+forked after collection and after module fixtures are set up, so a probe never reaches the
+parent or another probe. A test whose two observed runs disagree is left out, and so is
+any digest the two runs disagree on.
+
+The first build filled with NaN only. That flagged `lora._Reader.own_rate` as void:
+- its array feeds `_stands`, which compares the peak power to the median;
+- NaN makes the comparison false, which was also the observed answer;
+- flipping `_stands` changes the decoded frame, so the array is read.
+
+A region now counts as unread only if four fills all leave the run unchanged: NaN, zero,
+a huge finite value, and a comb. The comb is huge every 7th element and zero between; it
+is there because any constant fill fails a peak-over-median detector whatever the data.
+
+Run on the same 40 files: 1563 tests pass in 49 min 40 s (about 12× the untraced time),
+with 745 arrays probed.
+
+| Finding | Verdict |
+|---|---|
+| `void: wifi._subchannel[0]` | true: one caller unpacks `_, weight, turn, spin` and drops the gather it computed |
+| `void: windows._measure[1]` (2.1 MB) | true in the tests: the segment is held for reuse, but no test's plan falls inside it, so it is re-read from the recording every time. Either the reuse never fires or the tests miss it |
+| `partial: cyclo.alpha_profile[0]`, `[2]` | true: `cycle_peaks` reads positive cycle frequencies only, so the negative half (`fftfreq` order) is computed and never read |
+| `partial: estimators._contrast`, `cyclic_matrix[1]` | true: the same, in the estimator path |
+| `partial: channelizer.Cells.frequency_hz` | true waste, but the region is the tests' choice. `fm` reads the matrix only at detected cells, and the tests' signals sit in the lower channels. Computing the offset at the gathered cells would fix it |
+
+The precision advice lists 117 arrays, 103 of them in two or more tests. It is led by
+complex128 data whose source is complex64 on disk (`recording.block`, `matched.channel`,
+`sequences.Bank.spectra` at 157 MB). These agree with the `narrow:` findings, and extend
+them to computed arrays (FFTs, filters, running sums) that a value check alone cannot
+narrow.
+
+#### Structure (`broadcast:`, with `trace-memory`)
+
+A returned array whose every slice along some axis is equal, in at least two returns, is a
+materialized broadcast. One whose every element is equal is a constant, and is a notice:
+it may be a buffer the caller fills. On the 40 files there are no broadcasts. The constant
+notice found two things:
+- `copies._noise[1]`, an `np.full(n, scatter)` of a scalar;
+- `wifi._subchannel[3]`, constant only because every test passes `left == 0`, which
+  corrects the second iteration's "likely true" narrowing of it.
+
+#### Copies of fresh arrays (`FRESH`, static)
+
+The `COPY` rule needed the copy to be only read. A copy of an array that was just made,
+which nothing else holds, is redundant wherever the copy goes, written or returned:
+`x.astype(f).copy()`, `np.copy(a * b)`, `x[mask].copy()`, `np.copy(np.concatenate(...))`.
+It was never reported, and a copy of a method call's result on a receiver of unknown kind
+was not examined at all. `FRESH` covers:
+- arithmetic and comparisons on arrays;
+- gathers with an index array;
+- allocating methods, and `astype`/`flatten` on any receiver;
+- numpy constructors, ufuncs and FFTs.
+
+Two cases are handled apart:
+- a copy of `np.asarray(x, dtype)` is `likely`, since it is a view when the dtype already
+  matches;
+- a copy of a transpose is left alone, since it lays the array out contiguously.
+
+The read-only `COPY` rule now also checks the root of a copied view (`x[:4].reshape(...)`).
+On sigmfalyzer, `FRESH` finds:
+- `lora._hamming`: `bit[:, [3, 2, 1, 0]].copy()` copies a fresh gather, true;
+- `detect.noise`: `np.asarray(power_db, dtype=np.float32).copy()`, likely.
+
+#### Retention (`retain:`, with `trace-memory`)
+
+A view keeps its whole base alive. A returned array is a candidate when its buffer is at
+least 4× its size; the array may be returned alone, in a tuple, or inside a dict or an
+object's fields. Candidates are held by weak reference and checked every 64 project
+returns, at each scope change and at dump. A buffer is confirmed when every reference to it
+is a candidate view's (`sys.getrefcount`), and the views together are at most a quarter of
+it. Any other holder, such as a name or a container, leaves it unconfirmed, which keeps
+the check conservative. Confirmed candidates are findings; the rest go to a notice.
+
+The first run reported one key per list position (`cut[0]` to `cut[18]`). It also reported
+32 small windows that between them read a fair share of their buffer. List members now
+share one name (`[*]`), and the ratio is taken over all of a buffer's live candidate views.
+One finding is confirmed: `ocusync_reference.reference_read['lit_power']`, a 3.8 kB slice
+of a 16 kB spectrum stored in a dict, which is real but small. The notice lists twelve
+candidates whose buffer something else still held at every check, led by
+`lora._Block.take`, 2.1 MB views of a 62 MB block.
 
 ## Rollout
 

@@ -104,3 +104,20 @@ def test_a_focus_charges_a_peak_inside_a_c_call_to_the_line_that_made_it(project
 def test_flags_keep_options_and_drop_paths_and_spreading():
     args = ["-q", "-n", "4", "-m", "not slow", "-p", "no:x", "--no-pysayme", "tests"]
     assert _flags(args) == ["-q", "-p", "no:x", "--no-pysayme"]
+
+
+def test_an_exception_through_library_code_leaves_the_survey_running(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[tool.pysayme]\n")
+    (tmp_path / "proj.py").write_text(
+        "import json\nimport numpy as np\n\n"
+        "def parse(text):\n"
+        "    try:\n        return json.loads(text)\n    except ValueError:\n"
+        "        return None\n\n"
+        "def big(n):\n    parse('{')\n    return float(np.ones(n).sum())\n"
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_proj.py").write_text(
+        "from proj import big\n\ndef test_big():\n    assert big(1 << 20) == 1 << 20\n"
+    )
+    rows = peak.ranked(_run(tmp_path, tmp_path / "s.jsonl"), 0)
+    assert [r["func"] for r in rows] == ["proj.py:big"]
