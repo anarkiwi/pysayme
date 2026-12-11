@@ -10,9 +10,11 @@ Two passes over the test suite, both with ``tracemalloc`` (numpy reports its buf
    out)``, what a call held beyond its inputs and its result; ``ratio`` is ``over`` for
    their size (the larger of the two). Per function the call with the highest ratio and
    the one with the most ``over`` are kept, with the test each ran in and the callee the
-   peak was reached inside, if any. A first call at an input size that a later call as
-   large held under half of paid a one-time cost (a cache, a plan, an import): it is left
-   out, and counted. A test that starts, stops, clears or resets ``tracemalloc`` itself is
+   peak was reached inside, if any. Inputs count the arrays of any array-API library, in
+   containers and in objects' fields (``self``) too. A first call at an input size that a
+   later call as large held under half of, and that left at least half the difference
+   allocated when it returned, paid a one-time cost (a cache, a plan, an import): it is
+   left out, and counted. A test that starts, stops, clears or resets ``tracemalloc`` itself is
    survived where it can be (`Guard`) and named.
 2. **Focus** (``PYSAYME_PEAK_FOCUS=<func>``), one test at a time: while the function runs,
    every call is watched. At each new high-water mark a snapshot (25 frames) is taken; the
@@ -62,17 +64,84 @@ _MAIN = threading.main_thread().ident
 _ident = threading.get_ident
 
 
-def _arrays(value, depth=0):
+#: Members of a container or fields of an object counted, and how deep.
+MEMBERS, DEPTH = 64, 2
+
+
+def _nbytes(value) -> int | None:
+    """The bytes of an array of any array-API library (numpy's, or a wrapper such as
+    ``array_api_strict``'s), or None for anything else."""
     if isinstance(value, np.ndarray):
         return value.nbytes
-    if depth < 2 and type(value) in (
-        tuple,
-        list,
-    ):  # pylint: disable=unidiomatic-typecheck
-        return sum(_arrays(one, depth + 1) for one in value[:64])
-    if depth < 2 and isinstance(value, dict):
-        return sum(_arrays(one, depth + 1) for one in list(value.values())[:64])
-    return 0
+    if not hasattr(value, "__array_namespace__"):
+        return None
+    size = getattr(value, "nbytes", None)
+    if isinstance(size, int):
+        return size
+    inner = getattr(value, "_array", None)
+    if isinstance(inner, np.ndarray):
+        return inner.nbytes
+    try:
+        return int(value.size) * int(np.dtype(str(value.dtype)).itemsize)
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def _arrays(value, depth=0, seen=None) -> int:
+    """The bytes of the arrays `value` holds: itself, the members of a tuple, list or dict,
+    the fields of an object (``self`` holds the data a method works on), `DEPTH` levels
+    down, each array once."""
+    seen = set() if seen is None else seen
+    size = _nbytes(value)
+    if size is not None:
+        if id(value) in seen:
+            return 0
+        seen.add(id(value))
+        return size
+    if depth >= DEPTH or value is None or isinstance(value, (str, bytes, int, float)):
+        return 0
+    if type(value) in (tuple, list):  # pylint: disable=unidiomatic-typecheck
+        members = value[:MEMBERS]
+    elif isinstance(value, dict):
+        members = list(value.values())[:MEMBERS]
+    else:
+        fields = getattr(value, "__dict__", None)
+        if not isinstance(fields, dict) or isinstance(value, type):
+            return 0
+        members = list(fields.values())[:MEMBERS]
+    return sum(_arrays(one, depth + 1, seen) for one in members)
+
+
+#: References to an array only a returning frame holds, as `_dying` counts them: the
+#: frame's slot, the item tuple, the loop name and getrefcount's argument.
+_SOLE = 4
+
+
+def _dying(frame, value) -> int:
+    """The bytes of the arrays only `frame`'s locals hold, which go with it: at the return
+    event the frame is still alive. A view's buffer counts when only the view holds it.
+    """
+    out = 0
+    for _, one in list(frame.f_locals.items()):
+        if one is value or not isinstance(one, np.ndarray):
+            continue
+        if sys.getrefcount(one) != _SOLE:
+            continue
+        base = one.base
+        if base is None:
+            out += one.nbytes
+        elif isinstance(base, np.ndarray) and sys.getrefcount(base) == 2:
+            out += base.nbytes
+        del base
+    return out
+
+
+def _given(code, frame) -> int:
+    """The bytes of the arrays a call was handed, each once."""
+    names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+    f_locals = frame.f_locals
+    seen: set = set()
+    return sum(_arrays(f_locals.get(n), 0, seen) for n in names)
 
 
 def _site(name: str) -> str:
@@ -225,9 +294,11 @@ class Survey:
     Per function, two calls are kept: the one that held the most beyond its inputs and
     result (``bytes``), and the one that held the most for their size (``ratio``). The
     first call with each input size is held back until the end: when a later call with an
-    input at least as large held less than `ONCE` of it, the first one paid a one-time cost
-    (a cache filled, an FFT plan made, a module imported) and is left out, counted in
-    ``once``."""
+    input at least as large held less than `ONCE` of it, and at least `ONCE` of the
+    difference was still held when the first call returned, the first one paid a one-time
+    cost (a cache filled, an FFT plan made, a module imported) and is left out, counted in
+    ``once``. A later call that held less for its data, leaving nothing behind, is no
+    evidence of one."""
 
     def __init__(self, min_bytes=MIN_BYTES):
         self.names = _Names()
@@ -268,13 +339,11 @@ class Survey:
             self.lost()
         self.tracing = tracing
         frame = sys._getframe(1)
+        given = _given(code, frame)
         current, peak = tracemalloc.get_traced_memory()
         if self.stack and peak > self.stack[-1][3]:
             self.stack[-1][3], self.stack[-1][5] = peak, None  # the parent's own
         _reset_peak()
-        names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
-        f_locals = frame.f_locals
-        given = sum(_arrays(f_locals.get(n)) for n in names)
         self.stack.append([func, id(frame), current, current, given, None, tracing])
         return None
 
@@ -284,22 +353,27 @@ class Survey:
         func = self._func(code)
         if not func:
             return sys.monitoring.DISABLE
-        frame = id(sys._getframe(1))
-        while self.stack and self.stack[-1][1] != frame:
+        frame = sys._getframe(1)
+        while self.stack and self.stack[-1][1] != id(frame):
             self.stack.pop()  # a frame left without an event: forget it
         if not self.stack:
             return None
         _, _, entry, inner, given, within, valid = self.stack.pop()
-        peak = tracemalloc.get_traced_memory()[1]
+        current, peak = tracemalloc.get_traced_memory()
         if peak > inner:
             inner, within = peak, None
         if self.stack and inner > self.stack[-1][3]:
             self.stack[-1][3], self.stack[-1][5] = inner, func
         if valid and _is_tracing():
-            self._record(func, inner - entry, given, value, within)
+            self._record(
+                func, (inner - entry, current - entry, frame), given, value, within
+            )
         return None
 
-    def _record(self, func, excess, given, value, within) -> None:
+    def _record(self, func, held, given, value, within) -> None:
+        """`held`: the excess, what was still held above the start at the return, and the
+        returning frame."""
+        excess, after, frame = held
         got = self.funcs.get(func)
         if got is not None:
             for first in got["firsts"]:
@@ -316,6 +390,7 @@ class Survey:
         call = {
             "over": over, "excess": excess, "given": given, "made": made,
             "ratio": over / _size(given, made), "within": within, "test": self.scope,
+            "kept": after - made - _dying(frame, value),
         }  # fmt: skip
         if given not in got["sizes"] and len(got["sizes"]) < SIZES:
             got["sizes"].add(given)
@@ -341,8 +416,9 @@ class Survey:
         for func, got in self.funcs.items():
             for first in got["firsts"]:
                 call = first["call"]
-                if first["later"] < ONCE * call["excess"]:
-                    got["once"].append([call["excess"] - first["later"], call["test"]])
+                drop = call["excess"] - first["later"]
+                if drop > (1 - ONCE) * call["excess"] and call["kept"] >= ONCE * drop:
+                    got["once"].append([drop, call["test"]])
                 else:
                     self._offer(got, call)
             most = max(got["once"], default=[0, "-"])
@@ -444,9 +520,7 @@ class Focus:
         if self.depth == 1:
             self.code = code
             self._reset()
-            names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
-            f_locals = sys._getframe(1).f_locals
-            given = sum(_arrays(f_locals.get(n)) for n in names)
+            given = _given(code, sys._getframe(1))
             self.key = (given == self.given, given in self.sizes)
             self.sizes.add(given)
             self.valid = _is_tracing()
@@ -555,6 +629,8 @@ class Focus:
                 frames = list(stat.traceback)  # oldest first
                 if not any(self._inside(f) for f in frames):
                     continue  # held from before the call
+                if frames[-1].filename == tracemalloc.__file__:
+                    continue  # the snapshot's own
                 mine = [f for f in frames if self.names.project(f.filename)]
                 own = mine[-1] if mine else frames[-1]
                 place = self.names.line(own.filename, own.lineno)

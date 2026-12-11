@@ -96,13 +96,17 @@ With `trace-memory = true`, a traced run also profiles every array a project fun
 returns: it fails on one stored wider than every traced value needs (`narrow:`), and on one
 holding the same bytes as a live array another call returned (`replica:`), and on one
 whose every slice along an axis is equal (`broadcast:`), and on a view that alone keeps a
-buffer at least four times its size alive (`retain:`). `sensitivity` reruns each test in
+buffer at least `trace-retain-ratio` (4) times its size alive, whatever the bytes
+(`retain:`). `sensitivity` reruns each test in
 forked children with an array a project function returned perturbed as it returns. It
 fails on an array nothing downstream reads (`void:`) and on a half never read
 (`partial:`). It also advises where rounding through `float32` changes no decision
 downstream (`precision:`). `peak` is advice. It ranks project calls by the memory they
-held beyond their inputs and result, then reruns each top call's test to name the lines
-that held the peak, inside dependencies too. With `--floor` it also says whether each
+held beyond their inputs and result, for their size (`--by bytes` ranks by bytes), and
+leaves out a first call's one-time cost (a cache filled, a plan made) when a later call as
+large held far less. It then reruns each top call's test to name the lines that held the
+peak, inside dependencies too. A test that starts, stops or resets `tracemalloc` itself is
+survived where it can be and named. With `--floor` it also says whether each
 function would lower through XLA. See [docs/memory.md](docs/memory.md).
 
 ## Configuration
@@ -137,6 +141,7 @@ function would lower through XLA. See [docs/memory.md](docs/memory.md).
 | `trace-min-bytes` | `4096` | smallest input a repeat must have to fail, and smallest array a `narrow:` or `replica:` finding holds |
 | `memory` | `false` | also report arrays held that need not be (`--memory`; prototype) |
 | `trace-memory` | `false` | with `trace`, also profile the arrays project functions return (`REDUNDANCY_MEMORY`; prototype) |
+| `trace-retain-ratio` | `4` | how many times the views that alone keep a buffer it must be for a `retain:` finding |
 | `trace-tests` | `false` | also fail on test-driven repeats: those whose shared function is under `test-paths` |
 | `trace-pure`, `trace-primitives` | `[]` | more `module:function` to record, beside the built-in numpy and scipy primitives |
 | `trace-forwarders` | `[]` | file names of modules that only forward to a primitive; keys name their caller |

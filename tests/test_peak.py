@@ -149,6 +149,10 @@ def heavy(x):
     wider = wide * 3.0
     return float(wider.sum())
 
+def varied(x, k):
+    wide = np.zeros(x.size * k)
+    return float(wide.sum())
+
 def planned(x):
     if x.size not in _PLANS:
         _PLANS[x.size] = np.ones(1 << 20)  # 8 MB, once a size
@@ -159,7 +163,7 @@ def planned(x):
 
 RANKING_TESTS = """
 import numpy as np
-from proj import heavy, planned, steep
+from proj import heavy, planned, steep, varied
 
 def test_steep():
     assert steep(np.ones(1 << 13)) == 1 << 13
@@ -170,6 +174,10 @@ def test_heavy():
 def test_planned():
     for _ in range(3):
         assert planned(np.ones(1 << 10)) == 1 << 10
+
+def test_varied():
+    assert varied(np.ones(1 << 10), 1 << 11) == 0
+    assert varied(np.ones(1 << 10), 1) == 0
 """
 
 
@@ -186,9 +194,10 @@ def test_calls_rank_by_what_they_held_for_their_size_or_in_bytes(tmp_path):
     records = _run(project, project / "s.jsonl")
     by_ratio = [r["func"] for r in peak.ranked(records, 0)]
     by_bytes = [r["func"] for r in peak.ranked(records, 0, by="bytes")]
-    assert by_ratio[:2] == ["proj.py:steep", "proj.py:heavy"], by_ratio
-    assert by_bytes[:2] == ["proj.py:heavy", "proj.py:steep"], by_bytes
-    steep = peak.ranked(records, 1)[0]
+    pair = ("proj.py:steep", "proj.py:heavy")
+    assert [f for f in by_ratio if f in pair] == list(pair), by_ratio
+    assert [f for f in by_bytes if f in pair] == list(pair[::-1]), by_bytes
+    steep = peak.fold(records)["proj.py:steep"]
     assert steep["ratio"] > 30
     assert any("x the larger" in line for line in peak.report(steep, None))
 
@@ -200,8 +209,9 @@ def test_a_cost_only_the_first_call_at_a_size_pays_is_left_out(tmp_path):
         assert "proj.py:planned" not in {
             r["func"] for r in peak.ranked(records, 0, by=by)
         }
-    [row] = peak.once(records)
+    [row] = peak.once(records)  # varied left nothing behind: its data, not a cost once
     assert row["func"] == "proj.py:planned" and row["once_bytes"] >= 8 << 20
+    assert "proj.py:varied" in {r["func"] for r in peak.ranked(records, 0)}
     assert row["once_test"].endswith("test_planned")
 
 
@@ -273,3 +283,17 @@ def test_tests_that_drive_tracemalloc_are_survived_and_named(tmp_path):
         "test_measures": ["start (already tracing)", "stop (kept tracing)"],
         "test_stops": ["stop"],
     }
+
+
+def test_inputs_count_array_api_arrays_and_fields_each_once():
+    np = pytest.importorskip("numpy")
+
+    class Held:
+        def __init__(self, a):
+            self.a, self.b, self.n = a, a, 3
+
+    a = np.ones(100)
+    assert peak._arrays(Held(a)) == 800  # one array, held twice
+    assert peak._arrays([a, {"k": a}]) == 800
+    strict = pytest.importorskip("array_api_strict")
+    assert peak._arrays(strict.ones(10)) == 80
