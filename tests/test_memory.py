@@ -248,6 +248,10 @@ def fixture_traced(monkeypatch, tmp_path):
 
             def wide_view(n):
                 return np.zeros(1 << 16)[1:]
+
+            def windows(n):
+                big = np.zeros(1 << 16)
+                return [big[at : at + 4096] for at in range(0, 1 << 16, 4096)]
             """))
     spec = importlib.util.spec_from_file_location("proj_memory", source)
     module = importlib.util.module_from_spec(spec)
@@ -499,8 +503,10 @@ def test_a_view_that_alone_keeps_a_large_buffer_alive_is_retention(traced):
         s = traced.shared(x)  # the caller still holds x: not retention
         o = traced.owned(4)  # a copy: no base
         w = traced.wide_view(5)  # nearly the whole buffer: no ratio
+        tiles = traced.windows(6)  # together they cover their buffer
         trace.check_retained()
         assert kept and s.base is x and o.base is None and w.base is not None
+        assert len(tiles) == 16
     found, occurred, notes = judged(trace)
     retained = {k for k in found if k.startswith("retain:")}
     assert retained == {"retain:proj.py:head", "retain:proj.py:boxed['head']"}
@@ -517,6 +523,6 @@ def test_views_are_found_inside_containers_and_objects():
 
     big = np.zeros(100)
     got = tr._views((big[:2], [Holder(big[:3])], {"k": big}, big))
-    assert [where for where, _ in got] == ["[0]", "[1][0].a"]
+    assert [where for where, _ in got] == ["[0]", "[1][*].a"]
     assert tr._root_bytes(big[:2]) == 800
     assert tr._root_bytes(np.frombuffer(bytes(4096), np.uint8)[:8]) == 4096

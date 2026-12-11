@@ -360,9 +360,12 @@ def _views(value, where: str = "", depth: int = 0, out=None) -> list:
         return out
     if depth >= RETAIN_DEPTH or len(out) >= RETAIN_MEMBERS:
         return out
-    if isinstance(value, (tuple, list)):
+    if isinstance(value, tuple):
         for at, one in enumerate(value[:RETAIN_MEMBERS]):
             _views(one, f"{where}[{at}]", depth + 1, out)
+    elif isinstance(value, list):  # its members are alike: one name for them all
+        for one in value[:RETAIN_MEMBERS]:
+            _views(one, f"{where}[*]", depth + 1, out)
     elif isinstance(value, dict):
         for key, one in list(value.items())[:RETAIN_MEMBERS]:
             if isinstance(key, (str, int)):
@@ -1035,11 +1038,16 @@ class Trace:
                 del base
                 if others != len(members):
                     continue
-                for view, where in members:
+                # The views together: many windows of one buffer may cover it.
+                size = _root_bytes(members[0][0])
+                kept = sum(view.nbytes for view, _ in members)
+                if size < RETAIN_RATIO * kept or size - kept < MEMORY_BYTES:
+                    continue
+                for where in {where for _, where in members}:
                     got = self.retained.get(where)
                     if got is not None:
                         got["held"] += 1
-                        got["drag"] += _root_bytes(view)
+                        got["drag"] += size - kept
                         got["scopes"].add(self._scope)
             del groups
 
