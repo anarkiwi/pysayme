@@ -14,6 +14,7 @@ import time
 from . import (
     __version__,
     advise,
+    floor,
     gate,
     memory,
     peak,
@@ -70,6 +71,11 @@ def _runners(sub):
         "--min-bytes", type=int, default=peak.MIN_BYTES, help="smallest excess ranked"
     )
     k.add_argument("--no-focus", action="store_true", help="rank only, run no focus")
+    k.add_argument(
+        "--floor",
+        action="store_true",
+        help="also say whether each ranked function would lower through XLA (jax.numpy)",
+    )
     k.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
 
 
@@ -265,6 +271,10 @@ def _peak(a):
         rows = peak.ranked(peak.read(survey), a.top, a.min_bytes)
         flags = _flags(a.pytest_args)
         listed = {row["func"] for row in rows}
+        lowers = {}
+        if a.floor:
+            sys.path.insert(0, os.getcwd())
+            lowers = floor.coverage(sorted(listed), load_config(a.config))
         for at, row in enumerate(rows):
             focus = None
             inside = row.get("within") in listed  # that call's focus says it
@@ -280,6 +290,14 @@ def _peak(a):
                 got = peak.read(out)
                 focus = got[0] if got else None
             print("\n".join(peak.report(row, focus)))
+            if row["func"] in lowers:
+                why = lowers[row["func"]]
+                print(f"    XLA floor: {'lowers' if not why else 'refused: ' + why}")
+    if lowers:
+        good = sum(1 for why in lowers.values() if not why)
+        print(
+            f"pysayme: {good} of {len(lowers)} ranked functions would lower through XLA"
+        )
     if not rows:
         print(f"pysayme: no call held {a.min_bytes} bytes beyond its inputs and result")
     return 0
