@@ -449,7 +449,10 @@ def _churn_report(a):
 
 
 def _share(x):
-    return "-" if x is None else f"{100 * x:.0f}%"
+    """A share as a percentage that reads 100% only when it is whole."""
+    if x is None:
+        return "-"
+    return "100%" if x >= 1 else f"{min(100 * x, 99.9):.1f}%"
 
 
 def _churn_notes(facts, rules):
