@@ -589,6 +589,9 @@ candidates whose buffer something else still held at every check, led by
 
 #### Per-invocation peak, by line (`pysayme peak`; advice)
 
+(Since this section was written, the survey records facts and a separate default policy
+ranks them: see [churn.md](churn.md), "Step 1, as built".)
+
 The peak runs as its own plugin, not inside `trace`. The trace digests the inputs of every
 primitive call, and that would count in every peak. There are two passes.
 

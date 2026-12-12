@@ -79,6 +79,8 @@ pysayme advise --profile out.prof         # rank by time measured with cProfile
 pysayme memory                            # fail on arrays held that need not be (prototype)
 pysayme sensitivity -- -n 4 tests         # rerun tests with returned arrays perturbed (prototype)
 pysayme peak --floor -- -n 4 tests        # rank calls by peak memory, name the lines (advice)
+pysayme peak --facts f.jsonl -- -n 4 tests # ... and keep the facts it was judged on
+pysayme churn report f.jsonl --policy p.toml  # judge saved facts with another policy
 ```
 
 `vectorize` is a gate: findings use the allowlist like duplicates do (`check --vectorize`,
@@ -107,9 +109,10 @@ leaves out a first call's one-time cost (a cache filled, a plan made) when a lat
 large held far less. It then reruns each top call's test to name the lines that held the
 peak, inside dependencies too. A test that starts, stops or resets `tracemalloc` itself is
 survived where it can be and named. With `--floor` it also says whether each
-function would lower through XLA. See [docs/memory.md](docs/memory.md), and
-[docs/churn.md](docs/churn.md) for a proposed churn report a consumer can judge for
-themselves.
+function would lower through XLA. The ranking and what it leaves out are a policy over
+the facts the survey records: `--facts` keeps them, and `churn report` judges them again
+with other settings (`--policy`, a TOML file). See [docs/memory.md](docs/memory.md), and
+[docs/churn.md](docs/churn.md) for the facts and the policy.
 
 ## Configuration
 
