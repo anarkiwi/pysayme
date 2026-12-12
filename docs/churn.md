@@ -1,9 +1,10 @@
 # Memory churn: measurements a consumer can judge
 
-Status: step 1 is built: the facts layer for the `tracemalloc` backend, and the default
-policy that `pysayme peak` now prints through (see "Step 1, as built"). The memray
-backend, pprof export and `diff` are proposals still. Their feasibility was checked on two
-sigmfalyzer test files (below).
+Status: steps 1 and 2 are built. Step 1 is the facts layer for the `tracemalloc` backend,
+and the default policy that `pysayme peak` now prints through (see "Step 1, as built").
+Step 2 is the memray backend: every allocation's line, dependency line, test and lifetime,
+in the same facts file, with a churn section in the default policy (see "Step 2, as
+built"). pprof export and `diff` are proposals still.
 
 ## The problem
 
@@ -148,10 +149,10 @@ call for its owner, and today the report gives them the peak but not the churn.
 
 ## Interfaces
 
-Built so far: collection is `pysayme peak --facts` (the `tracemalloc` backend only), and
-`pysayme churn report FACTS...` takes `--policy`. The default policy is advice, as `peak`
-is: `report` exits 0 whatever it finds, 2 when it is given no facts. The rest of this
-section is proposed.
+Built so far: `pysayme churn collect` (both backends; `pysayme peak --facts` too), and
+`pysayme churn report FACTS...`, which takes `--policy`. The default policy is advice, as
+`peak` is: `report` exits 0 whatever it finds, 2 when it is given no facts. `export` and
+`diff` are proposed.
 
 ```bash
 pysayme churn collect --backend tracemalloc -- -n 4 tests
@@ -328,6 +329,150 @@ function and worker), 6 796 call records and 1 399 calls dropped by the caps. Th
 prototype's survey records were 0.6 MB. The survey took 4 min 40 s and 4 min 58 s, against
 5 min 8 s for the prototype's.
 
+## Step 2, as built
+
+### Collecting
+
+```bash
+pip install 'pysayme[churn]'      # memray, Linux and macOS
+pysayme churn collect --backend memray --facts f.jsonl -- -n 4 tests
+pysayme churn collect --backend tracemalloc --append --facts f.jsonl -- -n 4 tests
+pysayme churn report f.jsonl
+```
+
+`collect` runs pytest with a plugin: `pysayme.allocs` for memray, the peak survey for
+`tracemalloc`. Without `--append` it starts the file afresh. The memray plugin starts one
+`memray.Tracker` per test. When the test is done, it reads the capture back, folds it into
+the records below, and deletes it (`--keep-captures` keeps it). `--native` records native
+stacks too. Each xdist worker appends its own records, under a lock; the controller
+writes nothing.
+
+### Records (schema 2)
+
+| Record | Holds |
+|---|---|
+| `run` | as in step 1, with `backend: memray`, and per metric whether it is measured. Exact: `volume`, `mapped`, `allocations`, `lifetime`, `outlived`. Per test: `peak`. Absent: `over`, `kept`, `input`, `result`, `byte_seconds` |
+| `site` | one project line, and the dependency line beneath it (`within`, empty when the project line allocated itself), in one process. Holds its function, heap `volume`, `mapped` bytes, `allocations`, bytes `freed` and `outlived` within each test, a size histogram, a lifetime histogram and the eight tests that allocated the most there (the rest summed under `...`) |
+| `volume` | one function in one process: bytes and allocations of its own (`self`) and with its callees (`inclusive`) |
+| `test` | one test: whether it was tracked (and why not), its volume, mapped bytes, allocations, memray's peak for it, and the bytes it left allocated |
+| `totals` | (`tracemalloc` backend, new in schema 2) one function in one process, over every call, over the floor or not: calls, input bytes, excess |
+
+Schema 1 files still load.
+
+The details of each record:
+
+- **Attribution.** An allocation is charged to the innermost frame of its stack that is
+  the project's and no test. The frame beneath it, if not the project's, is the dependency
+  line. An allocation with a test frame and no project frame goes to `(test)`; one with
+  neither goes to `(other)`. Functions are named as `co_qualname` would name them:
+  `Class.method`, `outer.<locals>.inner`, a generator expression under its function. A
+  standard library file is named from the library directory on (`ast.py:50`), a
+  dependency from its package directory on.
+- **Lifetime.** Measured on an allocation clock: the bytes the process allocated between
+  an allocation and its free. It does not depend on the machine's speed, and it reads as
+  "how much else was allocated while this was alive". A short lifetime with a large volume
+  is a buffer made and dropped over and over. An allocation not freed by the end of its
+  test is `outlived`.
+- **Exactness.** Volume and allocations are memray's, so exact for every allocation that
+  reaches the allocator: every array buffer. Python's small objects (pymalloc) are not
+  seen, since `trace_python_allocators` is off. A `realloc` is seen as the free of its old
+  block and a new allocation. Stacks are cut at 64 frames, the innermost kept.
+- **Joining backends.** `Facts.functions()` joins the memray `volume` records with the
+  `tracemalloc` survey's `totals`, of the same tests. That gives `amplification`, inclusive
+  volume over every call's input bytes, and `recycling`, inclusive volume over every call's
+  excess summed: how many times the function's peak was allocated and freed again. Both
+  are raw facts.
+
+### The default policy's churn section
+
+- **Lines**, ranked by `churn-by` (`volume`, `allocations`, `outlived`, `mapped`). Only
+  lines that allocated at least `churn-min-bytes` (16 MB) of heap volume over the run are
+  ranked, `churn-top` (10) of them. Lines in tests and outside the project are left out
+  unless `include-test-lines`. Each line is printed with its dependency line, mean size,
+  median lifetime, the share freed within its test, and the test that allocated most there.
+- **Functions**, ranked by `churn-functions-by`: their own volume (`self`, the default),
+  with callees (`inclusive`), or for their inputs (`amplification`). Amplification counts
+  each call as handed at least `churn-input-floor` (64 kB). Without that floor, a function
+  handed a path, a count or a generator divides by nearly nothing; the first joined run
+  ranked such functions first, at ratios of tens of millions. Even floored, `amplification`
+  puts first the drivers that read their own data (`lte.sweep`, handed a path), which is
+  why it is not the default. Inclusive volume puts first the dispatch wrappers that every
+  call passes through (`parallel._here`), which is why that is not the default either.
+- **Untracked tests** are named: a test where memray could not start, for instance
+  because a tracker was already active.
+
+```toml
+churn-by = "outlived"
+churn-functions-by = "amplification"
+churn-input-floor = 1048576
+churn-min-bytes = 1048576
+churn-top = 20
+include-test-lines = true
+```
+
+### On sigmfalyzer
+
+The same 40 files, 1 563 tests, `-n 4`.
+
+| Pass | Wall time | Facts |
+|---|---|---|
+| plain pytest | 3 min 30 s | |
+| memray backend | 3 min 30 s | 20.2 MB: 14 610 sites, 1 316 functions, 1 563 tests |
+| `tracemalloc` backend, appended | 4 min 15 s | +5.2 MB (564 functions) |
+
+memray's cost was lost in the run-to-run noise at this scale: the plain run shared the
+machine with other work for part of its time, so it is no proof of zero overhead. The
+two-file check above measured +30%. The `tracemalloc` pass costs about a fifth more.
+
+Every test was tracked. They allocated 372 GB of heap between them:
+- 328 GB at project lines;
+- 42 GB in test code;
+- 2 GB with no frame of either;
+- 1.6 GB mapped.
+
+5.0 GB outlived the test that allocated it.
+
+The lines that allocated the most:
+
+| Line | Volume | Allocations | Median lifetime | What it shows |
+|---|---|---|---|---|
+| `transforms.py:92` -> `scipy/fft/_duccfft/basic.py:31` (`_run`) | 39.9 GB | 1 367 331 | 3 kB | FFT scratch, made and dropped per transform |
+| `boxer/level.py:78` (`row_levels`) | 19.2 GB | 38 511 | 93 kB | 0.5 MB each, alive while 93 kB else is allocated |
+| `matched.py:131` (`sliced`) | 11.6 GB | 6 170 | 46 kB | |
+| `synth.py:52` (`noise`) | 8.9 GB | 4 802 | 0.1 MB | test signals; 33.6 MB outlived its test |
+| `lora.py:638` (`_frames`) | 6.6 GB | 9 856 | 0.7 MB | |
+
+The functions that allocated the most themselves, with the joined ratios:
+
+| Function | Own | Inputs | Peaks summed | Calls |
+|---|---|---|---|---|
+| `transforms._run` | 44.5 GB | 1.2x | 1.7x | 67 110 |
+| `matched.sliced` | 26.5 GB | 9.2x | 1.5x | 2 103 |
+| `boxer.level.row_levels` | 22.0 GB | 89.7x | 14.3x | 79 |
+| `matched._iq_profile` | 18.4 GB | 3.1x | 1.7x | 586 |
+| `boxer.coarse.frame_power` | 14.2 GB | 14.3x | 1.4x | 2 323 |
+| `synth.noise` | 8.9 GB | 128x | 1.0x | 1 065 |
+| `bt._unanimous` | 7.8 GB | 74x | 14.8x | 100 |
+
+The ratios separate two kinds of high volume:
+- **High volume, ratios near 1.** `transforms._run` churns because it is called 67 110
+  times, each call about the size of its input.
+- **High ratios.** `row_levels` and `bt._unanimous` allocate their own peak fourteen times
+  over, per call. That is a loop rebuilding a buffer it could keep, and neither shows in
+  the peak ranking.
+
+Ranked by `outlived`, one line stands apart: `matched.py:103` (`_layout`), 1.8 GB in 1 538
+allocations, none freed within its test. That reads as a cache with no bound, which no
+peak view shows. Next come `bt.py:290` (`header_null`, 210 MB) and `bt_payload.py:260`
+(`_pool`, 134 MB in four 33.6 MB allocations).
+
+The feasibility run's motivating case holds at scale. `cache.py:75` (`_imports`)
+allocated 283 MB in 27 218 allocations under `ast.py:50`, the `ast.parse` of source on
+every call, with a peak of 11 MB.
+
+The peak sections, from the appended `tracemalloc` facts, read as in step 1 (the same top
+functions; 69 functions' one-time costs left out).
+
 ## Risks and open questions
 
 - **Capture size.** 2.4 MB for 33 tests extrapolates to roughly 100 MB for the 1 563-test
@@ -348,7 +493,8 @@ prototype's survey records were 0.6 MB. The survey took 4 min 40 s and 4 min 58 
 1. Facts schema, reader and header; the peak survey writing it; the default policy
    reproducing today's `peak` output. Built (see "Step 1, as built").
 2. The memray backend (optional dependency), stack attribution, lifetimes, per-test
-   scopes: a few days, most of it mapping memray's records to the same keys.
+   scopes. Built (see "Step 2, as built").
 3. pprof export and `diff`: a day or two each.
 4. A rerun on sigmfalyzer, comparing the default policy's output with today's (it should
-   match) and reporting the churn view's top lines: a day.
+   match) and reporting the churn view's top lines. Done (see "Equivalence on
+   sigmfalyzer" and "On sigmfalyzer").

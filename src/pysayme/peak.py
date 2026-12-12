@@ -374,9 +374,10 @@ class Survey:
             # would raise the caller's high-water mark above the call's peak: they are
             # charged to the call's, so a caller whose peak was this call's still says so.
             grown = tracemalloc.get_traced_memory()[0] - current
-            parent = self.stack[-1] if self.stack else None
-            if parent is not None and parent[5] == func and grown > 0:
-                parent[3] = max(parent[3], inner + grown)
+            if self.stack and grown > 0:
+                parent = self.stack[-1]
+                if parent[5] == func:
+                    parent[3] = max(parent[3], inner + grown)
             _reset_peak()
         return None
 

@@ -123,11 +123,10 @@ class _Defs:
                         self._walk(inner, prefix, spans)
 
     def qualname(self, filename: str, lineno: int, function: str) -> str:
-        best = None
+        start, outer = -1, ""
         for lo, hi, name in self._spans(filename):
-            if lo <= lineno <= hi and (best is None or lo >= best[0]):
-                best = (lo, name)
-        outer = best[1] if best else ""
+            if lo <= lineno <= hi and lo >= start:
+                start, outer = lo, name
         if function.startswith("<") and function != "<module>":
             return f"{outer}.<locals>.{function}" if outer else function
         return outer or "<module>"

@@ -81,6 +81,7 @@ pysayme sensitivity -- -n 4 tests         # rerun tests with returned arrays per
 pysayme peak --floor -- -n 4 tests        # rank calls by peak memory, name the lines (advice)
 pysayme peak --facts f.jsonl -- -n 4 tests # ... and keep the facts it was judged on
 pysayme churn report f.jsonl --policy p.toml  # judge saved facts with another policy
+pysayme churn collect --backend memray --facts f.jsonl -- -n 4 tests  # every allocation, by line (pysayme[churn])
 ```
 
 `vectorize` is a gate: findings use the allowlist like duplicates do (`check --vectorize`,
@@ -111,8 +112,12 @@ peak, inside dependencies too. A test that starts, stops or resets `tracemalloc`
 survived where it can be and named. With `--floor` it also says whether each
 function would lower through XLA. The ranking and what it leaves out are a policy over
 the facts the survey records: `--facts` keeps them, and `churn report` judges them again
-with other settings (`--policy`, a TOML file). See [docs/memory.md](docs/memory.md), and
-[docs/churn.md](docs/churn.md) for the facts and the policy.
+with other settings (`--policy`, a TOML file). `churn collect --backend memray` (with
+the `pysayme[churn]` extra) adds every allocation: the bytes each project line and the
+dependency line beneath it allocated, in how many allocations, how long they lived and
+what outlived its test. `churn report` then ranks the lines that churn most, and the
+functions that allocated the most for their inputs. See [docs/memory.md](docs/memory.md),
+and [docs/churn.md](docs/churn.md) for the facts and the policy.
 
 ## Configuration
 
