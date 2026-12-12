@@ -142,6 +142,16 @@ def test_both_backends_join_on_the_function(project):
     assert 3 < churny["recycling"] < 5  # 8 arrays, two alive at once
     pad = rows["proj.py:padded"]
     assert pad["amplification"] == pytest.approx(pad["volume"] / (1 << 19))
+    # the policy counts each call as handed at least 64 kB: churny's int, then
+    assert policy.amplification(churny) == pytest.approx(
+        churny["volume"] / (churny["all_calls"] * policy.INPUT_FLOOR)
+    )
+    assert policy.amplification(pad) == pytest.approx(pad["amplification"])
+    rules = policy.Policy(churn_min_bytes=1 << 20, churn_functions_by="amplification")
+    ranked = policy.churn_functions(facts, rules)
+    assert [r["amplified"] for r in ranked] == sorted(
+        (r["amplified"] or 0 for r in ranked), reverse=True
+    )
 
 
 def test_the_default_policy_ranks_lines_and_functions_by_churn(project, capsys):
@@ -156,12 +166,18 @@ def test_the_default_policy_ranks_lines_and_functions_by_churn(project, capsys):
     by_outlived = policy.churn_lines(facts, rules.but(churn_by="outlived"))
     assert by_outlived[0]["line"].startswith("proj.py:15#")
     funcs = [r["func"] for r in policy.churn_functions(facts, rules)]
+    assert (
+        funcs[0] == "proj.py:churny"
+    )  # its own volume: outer allocates nothing itself
+    inclusive = rules.but(churn_functions_by="inclusive")
+    funcs = [r["func"] for r in policy.churn_functions(facts, inclusive)]
     assert funcs[:2] == ["proj.py:outer", "proj.py:churny"]
     assert main(["churn", "report", "--churn-top", "3", str(out)]) == 0
     printed = capsys.readouterr().out
     assert "project lines that allocated the most" in printed
     assert "-> numpy/_core/numeric.py:" in printed and "outlived it" in printed
     assert "held" not in printed  # no tracemalloc facts: no peak ranking
+    assert "functions that allocated the most themselves" in printed
 
 
 def test_a_policy_file_names_churn_settings(tmp_path):
@@ -175,6 +191,9 @@ def test_a_policy_file_names_churn_settings(tmp_path):
     )  # fmt: skip
     path.write_text('churn-by = "time"\n')
     with pytest.raises(ValueError, match="churn-by"):
+        policy.read_policy(path)
+    path.write_text('churn-functions-by = "time"\n')
+    with pytest.raises(ValueError, match="churn-functions-by"):
         policy.read_policy(path)
 
 

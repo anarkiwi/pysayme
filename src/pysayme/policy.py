@@ -21,9 +21,12 @@ The rules:
 - **Churn** (memray facts). The project lines that allocated the most (``churn-by``:
   ``volume``, ``allocations``, ``outlived`` or ``mapped``), at least `churn-min-bytes` of
   heap volume, `churn-top` of them; lines in tests or outside the project are left out
-  unless ``include-test-lines``. And the functions that allocated the most for what they
-  were handed (amplification, when the tracemalloc survey's facts of the same tests are
-  loaded too), else by inclusive volume.
+  unless ``include-test-lines``. And the functions that allocated the most
+  (``churn-functions-by``): by their own volume (``self``), with their callees
+  (``inclusive``), or for what they were handed (``amplification``, when the tracemalloc
+  survey's facts of the same tests are loaded too). Amplification counts every call as
+  handed at least `churn-input-floor` bytes, so a function handed no arrays (a path, a
+  count, a generator) is not ranked by a near-zero denominator.
 """
 
 from __future__ import annotations
@@ -38,6 +41,9 @@ from . import churn
 ONCE = 0.5
 RANKS = ("ratio", "bytes")
 CHURN = ("volume", "allocations", "outlived", "mapped")
+FUNCTIONS_BY = ("self", "inclusive", "amplification")
+#: The least input bytes a call counts as handed, for amplification (as `churn.ratio`).
+INPUT_FLOOR = 1 << 16
 MIN_BYTES = 1 << 20
 #: Heap bytes a line must allocate over the run to be ranked by churn.
 CHURN_MIN_BYTES = 16 << 20
@@ -58,6 +64,8 @@ class Policy:
     churn_top: int = 10
     churn_min_bytes: int = CHURN_MIN_BYTES
     include_test_lines: bool = False
+    churn_functions_by: str = "self"
+    churn_input_floor: int = INPUT_FLOOR
 
     def but(self, **changes) -> "Policy":
         """This policy with the changes that are not None."""
@@ -80,10 +88,12 @@ def read_policy(path=None) -> Policy:
     policy = Policy(**{names[k]: v for k, v in doc.items()})
     if policy.by not in RANKS:
         raise ValueError(f"policy by = {policy.by!r}: one of {', '.join(RANKS)}")
-    if policy.churn_by not in CHURN:
-        raise ValueError(
-            f"policy churn-by = {policy.churn_by!r}: one of {', '.join(CHURN)}"
-        )
+    for key, allowed in (("churn_by", CHURN), ("churn_functions_by", FUNCTIONS_BY)):
+        if getattr(policy, key) not in allowed:
+            raise ValueError(
+                f"policy {key.replace('_', '-')} = {getattr(policy, key)!r}: "
+                f"one of {', '.join(allowed)}"
+            )
     return policy
 
 
@@ -206,20 +216,26 @@ def churn_lines(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
     return rows[: policy.churn_top] if policy.churn_top else rows
 
 
+def amplification(row: dict, policy: Policy = Policy()) -> float | None:
+    """A function's inclusive volume over its inputs, every call counted as handed at
+    least `policy.churn_input_floor` bytes; None without both backends' facts."""
+    if not row["volume"] or not row["all_calls"] or row["input"] is None:
+        return None
+    return row["volume"] / max(
+        row["input"], row["all_calls"] * policy.churn_input_floor
+    )
+
+
 def churn_functions(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
-    """The project functions that allocated the most: by amplification (inclusive volume
-    over their inputs, every call) where the survey's ``totals`` are loaded, else by
-    inclusive volume; at least `policy.churn_min_bytes` of volume."""
+    """The project functions that allocated the most, by `policy.churn_functions_by`, with
+    at least `policy.churn_min_bytes` of inclusive volume; each row as
+    `churn.Facts.functions` gives it, with ``amplified``, its floored `amplification`.
+    """
     rows = [
-        r for r in facts.functions()
+        {**r, "amplified": amplification(r, policy)} for r in facts.functions()
         if r["volume"] is not None and r["volume"] >= policy.churn_min_bytes
     ]  # fmt: skip
-    amplified = any(r["amplification"] is not None for r in rows)
-
-    def key(r):
-        if amplified:
-            return (-(r["amplification"] or 0), -r["volume"], r["func"])
-        return (-r["volume"], r["func"])
-
-    rows.sort(key=key)
+    by = {"self": "self_volume", "inclusive": "volume", "amplification": "amplified"}
+    key = by[policy.churn_functions_by]
+    rows.sort(key=lambda r: (-(r[key] or 0), -r["volume"], r["func"]))
     return rows[: policy.churn_top] if policy.churn_top else rows

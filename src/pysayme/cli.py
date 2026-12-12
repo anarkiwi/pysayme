@@ -113,6 +113,12 @@ def _churn(sub):
     r.add_argument(
         "--churn-by", choices=policy.CHURN, help="rank lines by (default volume)"
     )
+    r.add_argument(
+        "--churn-functions-by",
+        choices=policy.FUNCTIONS_BY,
+        help="rank functions by their own volume, with callees, or for their inputs "
+        "(default self)",
+    )
     r.add_argument("--churn-top", type=int, help="lines and functions to rank by churn")
     r.add_argument("facts", nargs="+", help="facts files (pysayme churn collect)")
     g = verbs.add_parser("collect", help="run the tests and write their memory facts")
@@ -325,6 +331,7 @@ def _policy(a) -> policy.Policy:
         by=a.by,
         churn_by=getattr(a, "churn_by", None),
         churn_top=getattr(a, "churn_top", None),
+        churn_functions_by=getattr(a, "churn_functions_by", None),
     )
 
 
@@ -473,22 +480,24 @@ def _churn_notes(facts, rules):
             f"outlived it; most in {r['test']}"
         )
     funcs = policy.churn_functions(facts, rules)
-    amplified = any(r["amplification"] is not None for r in funcs)
-    print(
-        f"\npysayme: the {len(funcs)} functions that allocated the most"
-        + (" for their inputs (every call):" if amplified else " (with their callees):")
-    )
+    what = {
+        "self": "allocated the most themselves",
+        "inclusive": "allocated the most with their callees",
+        "amplification": "allocated the most for their inputs (every call, at least "
+        f"{peak.mb(rules.churn_input_floor)} each)",
+    }[rules.churn_functions_by]
+    print(f"\npysayme: the {len(funcs)} functions that {what}:")
     for r in funcs:
         extra = ""
-        if r["amplification"] is not None:
-            extra += f", {r['amplification']:.0f}x their inputs"
+        if r["amplified"] is not None:
+            extra += f", {r['amplified']:.1f}x their inputs"
         if r["recycling"] is not None:
             extra += f", {r['recycling']:.1f}x their peaks summed"
         if extra:
             extra += f" over {r['all_calls']} calls"
         print(
-            f"  {r['func']}: {peak.mb(r['volume'])} in {r['allocations']} allocations "
-            f"({peak.mb(r['self_volume'])} its own){extra}"
+            f"  {r['func']}: {peak.mb(r['self_volume'])} its own, {peak.mb(r['volume'])} "
+            f"with callees, in {r['allocations']} allocations{extra}"
         )
     untracked = [t for t in facts.tests.values() if not t.get("tracked")]
     if untracked:

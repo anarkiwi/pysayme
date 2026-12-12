@@ -455,15 +455,18 @@ class Facts:
 
         ``volume`` and ``self_volume`` are memray's (inclusive and own bytes). The ratios
         join both backends' facts, of the same tests: ``amplification`` is the inclusive
-        volume over the bytes of every call's inputs, ``recycling`` the inclusive volume over
-        every call's excess summed. Each needs ``totals`` (the tracemalloc survey) and a
-        ``volume`` record (memray)."""
+        volume over the bytes of every call's inputs (``input``, summed), ``recycling`` the
+        inclusive volume over every call's excess summed (``excess``). Each needs ``totals``
+        (the tracemalloc survey) and a ``volume`` record (memray). Both are raw: a function
+        handed no arrays has a tiny ``input`` and a huge amplification, which a policy
+        floors (`policy.amplification`)."""
         out = []
         for func in sorted(set(self.funcs) | set(self.volumes)):
             got = self.funcs.get(func, {"calls": 0, "dropped": 0})
             hist = self.histogram(func, metric)
             volume = self.volumes.get(func)
-            calls, given, excess = self.totals.get(func, (0, 0, 0))
+            total = self.totals.get(func)
+            calls, given, excess = total or (0, 0, 0)
             inclusive = volume["inclusive"] if volume else None
             out.append(
                 {"func": func, "calls": got["calls"], "dropped": got["dropped"],
@@ -471,6 +474,7 @@ class Facts:
                  "value": hist.percentile(percentile), "max": hist.high,
                  "max_test": hist.high_test, "scaling": self.scaling(func, metric),
                  "all_calls": calls or None, "volume": inclusive,
+                 "input": given if total else None, "excess": excess if total else None,
                  "self_volume": volume["self"] if volume else None,
                  "allocations": volume["inclusive_allocations"] if volume else None,
                  "amplification": inclusive / given if volume and given else None,

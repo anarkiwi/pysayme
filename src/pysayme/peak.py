@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import os
 import sys
+import sysconfig
 import threading
 import tracemalloc
 
@@ -143,12 +144,25 @@ def _given(code, frame) -> int:
     return sum(_arrays(f_locals.get(n), 0, seen) for n in names)
 
 
+_STDLIB = {
+    os.path.join(os.path.realpath(sysconfig.get_paths()[k]), "")
+    for k in ("stdlib", "platstdlib")
+}
+
+
 def _site(name: str) -> str:
-    """A file named as a dependency reads it: from its package directory on."""
+    """A file named as a dependency reads it: from its package directory on, or from the
+    standard library's directory on (``ast.py``, ``email/feedparser.py``)."""
     for marker in ("site-packages" + os.sep, "dist-packages" + os.sep):
         if marker in name:
             return name.split(marker, 1)[1]
-    return os.path.relpath(name) if os.path.isabs(name) else name
+    if not os.path.isabs(name):
+        return name
+    real = os.path.realpath(name)
+    for lib in _STDLIB:
+        if real.startswith(lib):
+            return real[len(lib) :]
+    return os.path.relpath(name)
 
 
 class _Names:

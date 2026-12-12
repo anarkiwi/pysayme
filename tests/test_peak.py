@@ -317,3 +317,10 @@ def test_inputs_count_array_api_arrays_and_fields_each_once():
     assert peak._arrays([a, {"k": a}]) == 800
     strict = pytest.importorskip("array_api_strict")
     assert peak._arrays(strict.ones(10)) == 80
+
+
+def test_a_standard_library_file_is_named_from_the_library_on():
+    import ast as module  # pylint: disable=import-outside-toplevel
+
+    assert peak._site(module.__file__) == "ast.py"
+    assert peak._site("numpy/x.py") == "numpy/x.py"
