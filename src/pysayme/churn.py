@@ -13,6 +13,12 @@ writes its own) starts with a ``run`` header; the other records follow it:
 - ``call``: one call over the floor, with its measurements and its provenance as facts
   (`CALL_FIELDS`). Not every call is kept: see `CAPS`.
 - ``tracemalloc``: a test that drove ``tracemalloc`` itself, and what it did.
+- ``totals``: one function in one process, over every call, over the floor or not: the
+  calls, the bytes of their inputs and their excesses summed. What ``volume`` is divided by.
+
+The memray backend (`pysayme.allocs`) writes its own header and the ``site``, ``volume`` and
+``test`` records described there. A file may hold both backends' records; so may the files
+`load` merges, for the same tests run twice.
 
 `load` merges any number of files (and the workers in each) into `Facts`. Judgements,
 rankings and exit codes are a policy's (`pysayme.policy`), never this module's.
@@ -20,6 +26,7 @@ rankings and exit codes are a policy's (`pysayme.policy`), never this module's.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import linecache
@@ -27,7 +34,9 @@ import math
 import platform
 from pathlib import Path
 
-SCHEMA = 1
+SCHEMA = 2
+#: Schemas `load` reads: 1 lacks ``totals`` and the memray records.
+SCHEMAS = (1, 2)
 BACKEND = "tracemalloc"
 #: Metrics a ``function`` record keeps a histogram of, per input-size bucket.
 METRICS = ("excess", "over", "kept", "input", "result")
@@ -39,8 +48,10 @@ EXACTNESS = {
     "input": "exact",  # arrays of any array-API library, in containers and fields
     "result": "exact",
     "volume": "absent",
+    "mapped": "absent",
     "allocations": "absent",
     "lifetime": "absent",
+    "outlived": "absent",
     "byte_seconds": "absent",
 }
 #: Fields of a ``call`` record.
@@ -58,6 +69,17 @@ CAPS = {
     "imported": 64,
     "ordinary": "max over; max ratio per 2^k over",
 }
+#: Counts a memray ``site`` record sums, a ``volume`` record's, and a ``test`` record's.
+SITE_SUMS = (
+    "volume",
+    "mapped",
+    "allocations",
+    "freed",
+    "outlived",
+    "outlived_allocations",
+)
+VOLUME = ("self", "self_allocations", "inclusive", "inclusive_allocations")
+TEST_COUNTS = ("volume", "mapped", "allocations", "peak", "outlived")
 #: The floor of the size a call's memory is compared with (`ratio`).
 RATIO_FLOOR = 1 << 16
 
@@ -79,6 +101,19 @@ def header(floor: int, tool: str) -> dict:
         "backend": BACKEND, "floor": floor, "caps": CAPS, "exactness": EXACTNESS,
         "metrics": list(METRICS),
     }  # fmt: skip
+
+
+def append(path, lines) -> None:
+    """Append `lines` (records) to the facts file at `path`, as one block: an exclusive lock
+    keeps two processes' records (xdist workers) from interleaving."""
+    text = "".join(json.dumps(one) + "\n" for one in lines)
+    with open(path, "a", encoding="utf-8") as out:
+        fcntl.flock(out, fcntl.LOCK_EX)
+        try:
+            out.write(text)
+            out.flush()
+        finally:
+            fcntl.flock(out, fcntl.LOCK_UN)
 
 
 def line_key(filename: str, lineno: int, shown: str) -> str:
@@ -196,6 +231,7 @@ class Recorder:
     def __init__(self, floor: int):
         self.floor = floor
         self.funcs: dict = {}
+        self.totals: dict = {}
         self.seq = 0
 
     def _func(self, func: str) -> dict:
@@ -250,6 +286,12 @@ class Recorder:
     def later(self, func: str, given: int, excess: int) -> None:
         """Any call of `func`, over the floor or not: the first calls with an input no
         larger than `given` note the least excess a later call held."""
+        total = self.totals.get(func)
+        if total is None:
+            total = self.totals[func] = [0, 0, 0]
+        total[0] += 1
+        total[1] += given
+        total[2] += excess
         got = self.funcs.get(func)
         if got is not None:
             for first in got["firsts"]:
@@ -274,6 +316,11 @@ class Recorder:
                 row = {"kind": "call", **{k: call[k] for k in CALL_FIELDS}}
                 row["later"] = None if later is None or later == math.inf else later
                 out.append(row)
+        for func, (calls, given, excess) in sorted(self.totals.items()):
+            out.append(
+                {"kind": "totals", "func": func, "calls": calls, "input": given,
+                 "excess": excess}
+            )  # fmt: skip
         return out + list(touched)
 
 
@@ -283,38 +330,91 @@ class Recorder:
 class Facts:
     """The records of one or more facts files, merged: `headers`, `funcs` (function ->
     calls, dropped and per-bucket histograms, summed over processes), `calls` (every call
-    record, in file order, each with the ``worker`` it came from) and `touched`."""
+    record, in file order, each with the ``worker`` it came from), `touched`, `totals`
+    (function -> calls, input and excess over every call), and the memray backend's
+    `sites` ((line, dependency line) -> its counts and histograms), `volumes` (function ->
+    self and inclusive bytes and allocations) and `tests` (node id -> its counts)."""
 
     def __init__(self):
         self.headers: list = []
         self.funcs: dict = {}
         self.calls: list = []
         self.touched: list = []
+        self.totals: dict = {}
+        self.sites: dict = {}
+        self.volumes: dict = {}
+        self.tests: dict = {}
+
+    def backends(self) -> set:
+        return {h.get("backend") for h in self.headers}
 
     def add(self, record: dict, worker: int) -> None:
-        kind = record.get("kind")
-        if kind == "run":
-            if record.get("schema") != SCHEMA:
-                raise ValueError(f"facts schema {record.get('schema')}, not {SCHEMA}")
-            self.headers.append(record)
-        elif kind == "function":
-            got = self.funcs.setdefault(
-                record["func"], {"calls": 0, "dropped": 0, "sizes": {}}
+        handle = {
+            "run": self._run, "function": self._function,
+            "call": lambda r: self.calls.append({**r, "worker": worker}),
+            "tracemalloc": self.touched.append, "totals": self._totals,
+            "site": self._site, "volume": self._volume, "test": self._test,
+        }.get(record.get("kind"))  # fmt: skip
+        if handle is not None:  # a kind a later schema adds is skipped
+            handle(record)
+
+    def _run(self, record: dict) -> None:
+        if record.get("schema") not in SCHEMAS:
+            raise ValueError(
+                f"facts schema {record.get('schema')}, not one of {SCHEMAS}"
             )
-            got["calls"] += record["calls"]
-            got["dropped"] += record["dropped"]
-            for at, hists in record["sizes"].items():
-                held = got["sizes"].setdefault(int(at), {})
-                for metric, data in hists.items():
-                    one = Histogram.from_json(data)
-                    if metric in held:
-                        held[metric].merge(one)
-                    else:
-                        held[metric] = one
-        elif kind == "call":
-            self.calls.append({**record, "worker": worker})
-        elif kind == "tracemalloc":
-            self.touched.append(record)
+        self.headers.append(record)
+
+    def _function(self, record: dict) -> None:
+        got = self.funcs.setdefault(
+            record["func"], {"calls": 0, "dropped": 0, "sizes": {}}
+        )
+        got["calls"] += record["calls"]
+        got["dropped"] += record["dropped"]
+        for at, hists in record["sizes"].items():
+            held = got["sizes"].setdefault(int(at), {})
+            for metric, data in hists.items():
+                one = Histogram.from_json(data)
+                if metric in held:
+                    held[metric].merge(one)
+                else:
+                    held[metric] = one
+
+    def _totals(self, record: dict) -> None:
+        got = self.totals.setdefault(record["func"], [0, 0, 0])
+        got[0] += record["calls"]
+        got[1] += record["input"]
+        got[2] += record["excess"]
+
+    def _volume(self, record: dict) -> None:
+        got = self.volumes.setdefault(record["func"], dict.fromkeys(VOLUME, 0))
+        for k in VOLUME:
+            got[k] += record[k]
+
+    def _site(self, record: dict) -> None:
+        key = (record["line"], record["within"])
+        got = self.sites.get(key)
+        if got is None:
+            got = self.sites[key] = {
+                "line": record["line"], "within": record["within"],
+                "func": record["func"], **dict.fromkeys(SITE_SUMS, 0),
+                "size": Histogram(), "lifetime": Histogram(), "tests": {},
+            }  # fmt: skip
+        for k in SITE_SUMS:
+            got[k] += record[k]
+        for k in ("size", "lifetime"):
+            got[k].merge(Histogram.from_json(record[k]))
+        for test, size in record["tests"].items():
+            got["tests"][test] = got["tests"].get(test, 0) + size
+
+    def _test(self, record: dict) -> None:
+        got = self.tests.get(record["test"])
+        if got is None or not got.get("tracked"):
+            self.tests[record["test"]] = dict(record)
+            return
+        if record.get("tracked"):  # the same test in two runs: the larger, each count
+            for k in TEST_COUNTS:
+                got[k] = max(got[k], record[k])
 
     @property
     def floor(self) -> int:
@@ -351,16 +451,30 @@ class Facts:
     def functions(self, metric: str = "excess", percentile: float = 100) -> list[dict]:
         """Per function: calls over the floor, `metric` at `percentile` over every input
         size, its exact maximum and the test that set it, the scaling exponent, and the
-        ratios docs/churn.md names (None where this backend cannot measure them)."""
+        ratios docs/churn.md names (None where the facts loaded cannot give them).
+
+        ``volume`` and ``self_volume`` are memray's (inclusive and own bytes). The ratios
+        join both backends' facts, of the same tests: ``amplification`` is the inclusive
+        volume over the bytes of every call's inputs, ``recycling`` the inclusive volume over
+        every call's excess summed. Each needs ``totals`` (the tracemalloc survey) and a
+        ``volume`` record (memray)."""
         out = []
-        for func, got in sorted(self.funcs.items()):
+        for func in sorted(set(self.funcs) | set(self.volumes)):
+            got = self.funcs.get(func, {"calls": 0, "dropped": 0})
             hist = self.histogram(func, metric)
+            volume = self.volumes.get(func)
+            calls, given, excess = self.totals.get(func, (0, 0, 0))
+            inclusive = volume["inclusive"] if volume else None
             out.append(
                 {"func": func, "calls": got["calls"], "dropped": got["dropped"],
                  "metric": metric, "percentile": percentile,
                  "value": hist.percentile(percentile), "max": hist.high,
                  "max_test": hist.high_test, "scaling": self.scaling(func, metric),
-                 "amplification": None, "recycling": None}
+                 "all_calls": calls or None, "volume": inclusive,
+                 "self_volume": volume["self"] if volume else None,
+                 "allocations": volume["inclusive_allocations"] if volume else None,
+                 "amplification": inclusive / given if volume and given else None,
+                 "recycling": inclusive / excess if volume and excess > 0 else None}
             )  # fmt: skip
         return out
 

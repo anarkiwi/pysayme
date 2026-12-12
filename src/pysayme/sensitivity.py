@@ -271,15 +271,6 @@ class _Watch:
             pass
         return None
 
-    def _held(self, value):
-        if isinstance(value, np.ndarray):
-            return [(-1, value)]
-        if type(value) is tuple:  # pylint: disable=unidiomatic-typecheck
-            return [
-                (i, one) for i, one in enumerate(value) if isinstance(one, np.ndarray)
-            ]
-        return []
-
     @staticmethod
     def _arguments(frame, code):
         names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
@@ -294,7 +285,7 @@ class _Watch:
 
     def _perturb(self, frame, code, value):
         _, index, probe = self.target
-        for at, one in self._held(value):
+        for at, one in trace.returned_arrays(value):
             if at == index and self._own(frame, code, one) and perturb(one, probe):
                 self.applied += 1
 
@@ -305,7 +296,7 @@ class _Watch:
         rel = self._name(caller.f_code)
         if not rel or _testing(rel) or _testing(func.partition(":")[0]):
             return
-        for at, one in self._held(value):
+        for at, one in trace.returned_arrays(value):
             if one.nbytes < self.min_bytes or one.dtype.hasobject:
                 continue
             if not self._own(frame, code, one):

@@ -609,7 +609,9 @@ def test_retention_is_gated_on_the_ratio_not_the_bytes(traced):
 
 
 def test_views_are_found_inside_containers_and_objects():
-    class Holder:
+    class Holder:  # pylint: disable=too-few-public-methods
+        """An object whose field holds a view."""
+
         def __init__(self, a):
             self.a = a
 

@@ -1,5 +1,7 @@
 """Per-invocation peak memory, and the lines (in dependencies too) that held it."""
 
+# pylint: disable=protected-access
+import functools
 import os
 import subprocess
 import sys
@@ -130,8 +132,6 @@ def test_an_exception_through_library_code_leaves_the_survey_running(tmp_path):
 
 
 def test_a_cached_python_function_is_no_c_call():
-    import functools
-
     @functools.lru_cache
     def cached(n):
         return n
@@ -306,7 +306,9 @@ def test_tests_that_drive_tracemalloc_are_survived_and_named(tmp_path):
 def test_inputs_count_array_api_arrays_and_fields_each_once():
     np = pytest.importorskip("numpy")
 
-    class Held:
+    class Held:  # pylint: disable=too-few-public-methods
+        """An object whose fields hold one array twice."""
+
         def __init__(self, a):
             self.a, self.b, self.n = a, a, 3
 

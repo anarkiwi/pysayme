@@ -684,6 +684,18 @@ def _given(frame, code) -> set:
     return seen
 
 
+def returned_arrays(value) -> list:
+    """`(position, array)` of the arrays a function returned: itself (position -1), or
+    the members of a tuple."""
+    if isinstance(value, np.ndarray):
+        return [(-1, value)]
+    if type(value) is tuple:  # pylint: disable=unidiomatic-typecheck
+        return [
+            (at, one) for at, one in enumerate(value) if isinstance(one, np.ndarray)
+        ]
+    return []
+
+
 def _returned(code, _offset, value):
     """``PY_RETURN`` (with ``trace-memory``): profile the arrays a project function returns,
     alone or in a tuple: their narrowest exact dtype and whether a live array already holds
@@ -697,17 +709,9 @@ def _returned(code, _offset, value):
         trace = _top()
         if trace is None or trace.depth():
             return None
-        if isinstance(value, np.ndarray):
-            held = [(-1, value)]
-        elif type(value) is tuple:  # pylint: disable=unidiomatic-typecheck
-            held = [
-                (at, one) for at, one in enumerate(value) if isinstance(one, np.ndarray)
-            ]
-        else:
-            held = []
         held = [
             (at, one)
-            for at, one in held
+            for at, one in returned_arrays(value)
             if one.nbytes >= MEMORY_BYTES and not one.dtype.hasobject
         ]
         views = _views(value)

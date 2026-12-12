@@ -1,15 +1,15 @@
 """Memory facts (`pysayme.churn`) and the default policy over them (`pysayme.policy`)."""
 
+# pylint: disable=protected-access,unbalanced-tuple-unpacking
 import json
 import math
 
 import pytest
+from test_peak import RANKING, RANKING_TESTS, _project, _run
 
 from pysayme import churn, policy
 from pysayme.cli import main
 from pysayme.policy import Policy
-
-from test_peak import RANKING, RANKING_TESTS, _project, _run
 
 
 def test_histograms_merge_exactly_and_answer_percentiles():

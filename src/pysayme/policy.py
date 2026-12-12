@@ -18,6 +18,12 @@ The rules:
   allocated.
 - **Notes.** The functions with one-time costs of at least `min-bytes`, the largest
   first, and the tests that drove ``tracemalloc`` themselves.
+- **Churn** (memray facts). The project lines that allocated the most (``churn-by``:
+  ``volume``, ``allocations``, ``outlived`` or ``mapped``), at least `churn-min-bytes` of
+  heap volume, `churn-top` of them; lines in tests or outside the project are left out
+  unless ``include-test-lines``. And the functions that allocated the most for what they
+  were handed (amplification, when the tracemalloc survey's facts of the same tests are
+  loaded too), else by inclusive volume.
 """
 
 from __future__ import annotations
@@ -31,7 +37,12 @@ from . import churn
 #: its excess, and at least this share of the difference stayed allocated.
 ONCE = 0.5
 RANKS = ("ratio", "bytes")
+CHURN = ("volume", "allocations", "outlived", "mapped")
 MIN_BYTES = 1 << 20
+#: Heap bytes a line must allocate over the run to be ranked by churn.
+CHURN_MIN_BYTES = 16 << 20
+#: Sites that are no project line.
+NOT_PROJECT = ("(test)", "(other)")
 
 
 @dataclass(frozen=True)
@@ -43,6 +54,10 @@ class Policy:
     top: int = 10
     include_first_calls: bool = False
     include_imports: bool = False
+    churn_by: str = "volume"
+    churn_top: int = 10
+    churn_min_bytes: int = CHURN_MIN_BYTES
+    include_test_lines: bool = False
 
     def but(self, **changes) -> "Policy":
         """This policy with the changes that are not None."""
@@ -65,6 +80,10 @@ def read_policy(path=None) -> Policy:
     policy = Policy(**{names[k]: v for k, v in doc.items()})
     if policy.by not in RANKS:
         raise ValueError(f"policy by = {policy.by!r}: one of {', '.join(RANKS)}")
+    if policy.churn_by not in CHURN:
+        raise ValueError(
+            f"policy churn-by = {policy.churn_by!r}: one of {', '.join(CHURN)}"
+        )
     return policy
 
 
@@ -161,3 +180,46 @@ def once(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
 def touched(facts: churn.Facts) -> list[dict]:
     """The tests that started, stopped, cleared or reset ``tracemalloc`` themselves."""
     return list(facts.touched)
+
+
+def churn_lines(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
+    """The lines that allocated the most, by `policy.churn_by`, the largest first: each
+    site's counts, the mean allocation, the median lifetime (allocation-clock bytes), the
+    share freed within its test, and the test that allocated the most there."""
+    rows = []
+    for site in facts.sites.values():
+        if site["line"] in NOT_PROJECT and not policy.include_test_lines:
+            continue
+        if site["volume"] < policy.churn_min_bytes:
+            continue
+        made = site["volume"] + site["mapped"]
+        tests = {t: v for t, v in site["tests"].items() if t != "..."}
+        top = max(tests.items(), key=lambda t: (t[1], t[0]), default=("-", 0))
+        rows.append(
+            {**{k: site[k] for k in ("line", "within", "func") + churn.SITE_SUMS},
+             "mean": made / site["allocations"] if site["allocations"] else 0,
+             "lifetime": site["lifetime"].percentile(50),
+             "freed_share": site["freed"] / made if made else None,
+             "test": top[0], "test_volume": top[1]}
+        )  # fmt: skip
+    rows.sort(key=lambda r: (-r[policy.churn_by], r["line"], r["within"]))
+    return rows[: policy.churn_top] if policy.churn_top else rows
+
+
+def churn_functions(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
+    """The project functions that allocated the most: by amplification (inclusive volume
+    over their inputs, every call) where the survey's ``totals`` are loaded, else by
+    inclusive volume; at least `policy.churn_min_bytes` of volume."""
+    rows = [
+        r for r in facts.functions()
+        if r["volume"] is not None and r["volume"] >= policy.churn_min_bytes
+    ]  # fmt: skip
+    amplified = any(r["amplification"] is not None for r in rows)
+
+    def key(r):
+        if amplified:
+            return (-(r["amplification"] or 0), -r["volume"], r["func"])
+        return (-r["volume"], r["func"])
+
+    rows.sort(key=key)
+    return rows[: policy.churn_top] if policy.churn_top else rows

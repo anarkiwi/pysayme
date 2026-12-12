@@ -34,16 +34,14 @@ from __future__ import annotations
 
 # pylint: disable=protected-access,too-many-instance-attributes
 
-import json
 import os
 import sys
 import threading
 import tracemalloc
-from pathlib import Path
 
 import numpy as np
 
-from . import churn, trace
+from . import churn, sensitivity, trace
 from .sensitivity import _TOOL_IDS, _testing
 
 ENV = "PYSAYME_PEAK"
@@ -309,9 +307,13 @@ class Survey:
 
     def fold(self) -> None:
         """Before a test resets the peak: the innermost open call keeps it."""
-        peak = tracemalloc.get_traced_memory()[1]
+        self._charge(tracemalloc.get_traced_memory()[1], None)
+
+    def _charge(self, peak, within) -> None:
+        """The innermost open call reached `peak`: its own (`within` None) or inside the
+        callee `within`, if that is higher than it had."""
         if self.stack and peak > self.stack[-1][3]:
-            self.stack[-1][3], self.stack[-1][5] = peak, None
+            self.stack[-1][3], self.stack[-1][5] = peak, within
 
     def started(self, code, _offset):
         if _ident() != _MAIN:
@@ -327,8 +329,7 @@ class Survey:
         frame = sys._getframe(1)
         given = _given(code, frame)
         current, peak = tracemalloc.get_traced_memory()
-        if self.stack and peak > self.stack[-1][3]:
-            self.stack[-1][3], self.stack[-1][5] = peak, None  # the parent's own
+        self._charge(peak, None)  # the parent's own
         _reset_peak()
         self.stack.append(
             [func, id(frame), current, current, given, None, tracing, len(sys.modules)]
@@ -350,8 +351,7 @@ class Survey:
         current, peak = tracemalloc.get_traced_memory()
         if peak > inner:
             inner, within = peak, None
-        if self.stack and inner > self.stack[-1][3]:
-            self.stack[-1][3], self.stack[-1][5] = inner, func
+        self._charge(inner, func)
         if valid and _is_tracing():
             imported = len(sys.modules) > modules
             held = (inner - entry, current - entry, frame, imported)
@@ -463,7 +463,10 @@ class Focus:
         self.valid = False
 
     def fold(self) -> None:
-        peak = tracemalloc.get_traced_memory()[1]
+        self._raise(tracemalloc.get_traced_memory()[1])
+
+    def _raise(self, peak) -> None:
+        """The watched call, and the C call open inside it, reached `peak`."""
         self.peak = max(self.peak, peak)
         if self.calls and peak > self.calls[-1][1]:
             self.calls[-1][1] = peak
@@ -532,9 +535,7 @@ class Focus:
         if _python(function):
             return None  # a Python function: its own events follow
         current, peak = tracemalloc.get_traced_memory()
-        self.peak = max(self.peak, peak)
-        if self.calls and peak > self.calls[-1][1]:
-            self.calls[-1][1] = peak
+        self._raise(peak)
         _reset_peak()
         name = getattr(function, "__qualname__", None) or type(function).__name__
         self.calls.append([current, current, self._caller(), name, 0])
@@ -680,8 +681,7 @@ class Plugin:
         else:
             best = self.watch.best
             lines = [best] if best else []
-        with open(self.path, "a", encoding="utf-8") as out:
-            out.writelines(json.dumps(one) + "\n" for one in lines)
+        churn.append(self.path, lines)
 
 
 def pytest_configure(config):
@@ -698,12 +698,8 @@ def pytest_configure(config):
 # -- judging ---------------------------------------------------------------------------------
 
 
-def read(path) -> list[dict]:
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError:
-        return []
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
+#: A focus's records: JSON Lines, as the sensitivity probes write theirs.
+read = sensitivity.read
 
 
 def _python(function) -> bool:

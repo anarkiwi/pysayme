@@ -34,14 +34,13 @@ from __future__ import annotations
 
 import ast
 from collections import Counter, defaultdict
-from fnmatch import fnmatch
 from typing import NamedTuple
 
 import numpy as np
 
-from .vecexpr import ARRAY, LIKELY, LISTED, PROVED, _aliases, _own, _text
+from .vecexpr import ARRAY, LIKELY, LISTED, PROVED, _own, _text
 from .trace import DISTINCT_MAX, RETAIN_RATIO
-from .vectorize import _Scope, _decorated, _defs
+from .vectorize import _Scope, _decorated, _defs, parsed, read_sources
 
 MEM = "mem:"
 NARROW = "narrow:"
@@ -231,6 +230,14 @@ class _MemScope(_Scope):
                 self.env[name] = ARRAY
             elif self.env.get(name) != ARRAY:
                 self.env.pop(name, None)
+
+
+def _bound(n):
+    """The one name an assignment `n` binds (``x = ...``), else None."""
+    if not isinstance(n, ast.Assign) or len(n.targets) != 1:
+        return None
+    target = n.targets[0]
+    return target.id if isinstance(target, ast.Name) else None
 
 
 def _names(node):
@@ -585,14 +592,13 @@ class _Finder:
             self._strict = {p for p in self.params if self.sc.env.get(p) == ARRAY}
             for _ in range(3):
                 for n in _own(self.body):
+                    name = _bound(n)
                     if (
-                        isinstance(n, ast.Assign)
-                        and len(n.targets) == 1
-                        and isinstance(n.targets[0], ast.Name)
-                        and self.sc.env.get(n.targets[0].id) == ARRAY
+                        name
+                        and self.sc.env.get(name) == ARRAY
                         and set(_names(n.value)) & self._strict
                     ):
-                        self._strict.add(n.targets[0].id)
+                        self._strict.add(name)
         return bool(set(_names(e)) & self._strict)
 
     def _widen(self, v):
@@ -640,13 +646,10 @@ class _Finder:
 
 def scan(source, rel, cfg):
     """Findings in one file's `source`."""
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
+    got = parsed(source, cfg)
+    if got is None:
         return []
-    aliases = _aliases(tree)
-    if not any(v.split(".")[0] in cfg.array_libs for v in aliases.values()):
-        return []
+    tree, aliases = got
     out = []
     for qual, fn in _defs(tree.body):
         if _decorated(fn, aliases):
@@ -668,13 +671,7 @@ def find(files, cfg, likely=False):
     the first in the file. ``CHAIN`` is `LIKELY` (the source cannot say how large the
     arrays are) and is left out unless `likely`."""
     out = {}
-    for path, rel, _ in files:
-        if any(fnmatch(rel, p) for p in cfg.vectorize_exclude):
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
+    for rel, text in read_sources(files, cfg):
         for f in scan(text, rel, cfg):
             if f.tier == PROVED or likely:
                 out.setdefault(f.key(), f)

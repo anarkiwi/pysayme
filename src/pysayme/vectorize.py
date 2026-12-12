@@ -798,15 +798,25 @@ def _defs(body, prefix=""):
             yield from _defs(n.body, f"{prefix}{n.name}.")
 
 
-def scan(source, rel, cfg):
-    """Findings in one file's `source`."""
+def parsed(source, cfg):
+    """`(tree, import aliases)` of a file's `source` that imports an array library, else
+    None (a syntax error too)."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return []
+        return None
     aliases = _aliases(tree)
     if not any(v.split(".")[0] in cfg.array_libs for v in aliases.values()):
+        return None
+    return tree, aliases
+
+
+def scan(source, rel, cfg):
+    """Findings in one file's `source`."""
+    got = parsed(source, cfg)
+    if got is None:
         return []
+    tree, aliases = got
     helpers = _helpers(tree)
     out = _Finder(_Scope(aliases, helpers, cfg, (), tree.body), rel, "<module>").run()
     for qual, fn in _defs(tree.body):
