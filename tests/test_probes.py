@@ -1,0 +1,319 @@
+"""The probes backend of the memory facts: what changing a returned array changes."""
+
+# pylint: disable=protected-access
+import json
+import sys
+
+import numpy as np
+import pytest
+
+from conftest import collect
+from pysayme import churn, policy, probes, trace
+from pysayme.cli import main
+
+PROJECT = """
+import numpy as np
+
+def spectrum(x):
+    return np.fft.fft(x)
+
+def unused(x):
+    return np.outer(x, x)
+
+def smooth(x):
+    return np.convolve(x, np.ones(9) / 9, mode="same")
+
+def dither(x):
+    return x + np.random.default_rng().standard_normal(x.size) * 1e-30
+
+def peak(x):
+    s = spectrum(x)
+    unused(x[:256])
+    half = np.abs(s[: x.size // 2])
+    return int(np.argmax(half))
+
+def level(x):
+    y = smooth(x)
+    return int(np.argmax(y)), bool(y.max() > 0.5)
+"""
+
+TESTS = """
+import numpy as np
+from proj import peak, level
+
+def signal(n):
+    t = np.arange(4096)
+    return np.sin(2 * np.pi * n * t / 4096) + 0.01 * np.cos(t)
+
+def test_peak():
+    assert peak(signal(40)) == 40
+
+def test_peak_again():
+    assert peak(signal(70)) == 70
+
+def test_level():
+    assert level(signal(3)) == level(signal(3))
+
+def test_level_again():
+    assert level(signal(5))[1]
+
+def test_fails():
+    assert peak(signal(40)) == 41
+"""
+
+
+@pytest.fixture(name="probed", scope="module")
+def fixture_probed(tmp_path_factory):
+    where = tmp_path_factory.mktemp("probes")
+    (where / "pyproject.toml").write_text("[tool.pysayme]\n")
+    (where / "proj.py").write_text(PROJECT)
+    (where / "tests").mkdir()
+    (where / "tests" / "test_proj.py").write_text(TESTS)
+    out = where / "f.jsonl"
+    collect(where, out, "--backend", "probes", "--min-bytes", "4096")
+    return out
+
+
+def test_probes_are_facts_with_a_header(probed):
+    facts = churn.load(probed)
+    assert facts.backends() == {"probes"}
+    head = facts.headers[0]
+    assert head["fills"] == list(probes.FILLS) and head["floor"] == 4096
+    assert head["exactness"]["void"] == "probed"
+    assert head["exactness"]["peak"] == "absent"
+    spectra = [r for r in facts.probes if r["func"] == "proj.py:spectrum"]
+    assert len(spectra) == 2  # at most two tests per array
+    assert all(r["dtype"] == "<c16" and r["downstream"] for r in spectra)
+    assert facts.skipped == [
+        {
+            "kind": "probe_skip",
+            "test": "tests/test_proj.py::test_fails",
+            "why": "failed",
+        }
+    ]
+    by = {(r["func"], r["index"]): r for r in facts.probed()}
+    assert len(by[("proj.py:spectrum", -1)]["records"]) == 2
+    json.dumps(facts.probes)
+
+
+def test_the_policy_reports_void_partial_and_precision(probed, capsys):
+    found = policy.probe_outcomes(
+        churn.load(probed), policy.Policy(probes_min_bytes=4096)
+    )
+    assert [r["func"] for r in found["void"]] == ["proj.py:unused"]
+    halves = {(r["func"], r["half"]) for r in found["partial"]}
+    assert ("proj.py:spectrum", "0:hi") in halves
+    assert ("proj.py:spectrum", "0:lo") not in halves
+    assert "proj.py:smooth" in [r["func"] for r in found["precision"]]
+    named = [r.get("func", "") for rows in found.values() for r in rows]
+    assert not any("dither" in name for name in named)
+    rules = probed.parent / "p.toml"
+    rules.write_text("probes-min-bytes = 4096\n")
+    assert main(["churn", "report", "--policy", str(rules), str(probed)]) == 0
+    text = capsys.readouterr().out
+    assert "  proj.py:unused (<f8 256x256, up to 0.5 MB): in 2 tests" in text
+    assert (
+        "proj.py:spectrum (<c16 4096, up to 66 kB): the second half along axis 0"
+        in (text)
+    )
+    assert "  tests/test_proj.py::test_fails: failed" in text
+
+
+def test_perturb_changes_only_what_it_may():
+    a = np.arange(8.0).reshape(2, 4)
+    assert probes.perturb(a, "half:1:hi@nan")
+    assert np.isnan(a[:, 2:]).all() and not np.isnan(a[:, :2]).any()
+    b = np.arange(8.0)
+    b.flags.writeable = False
+    assert not probes.perturb(b, "void@nan")
+    m = np.zeros(8, bool)
+    assert probes.perturb(m, "void@zero") and m.all()
+    r = np.array([1 / 3] * 8)
+    assert probes.perturb(r, "round") and r[0] == np.float32(1 / 3)
+    assert not probes.perturb(np.arange(8), "round")
+    assert not probes.perturb(np.ones(1), "half:0:lo@nan")  # too short to halve
+    assert not probes.perturb(np.ones(4), "half:1:lo@nan")  # no such axis
+    assert not probes.perturb(np.array(["a", "b"]), "void@zero")
+    i = np.arange(4, dtype=np.int16)
+    assert probes.perturb(i, "void@nan") and i[0] == 1
+    assert probes.perturb(i, "void@zero") and not i.any()
+    c = np.arange(14, dtype=np.int32)
+    assert probes.perturb(c, "void@comb") and c[0] == c[7] == (1 << 30) - 1
+
+
+def test_digest_separates_decisions_from_floats():
+    class Holder:  # pylint: disable=too-few-public-methods
+        """An object whose fields are digested."""
+
+        def __init__(self, x):
+            self.x = x
+
+    one = probes.digest((3, np.array([1.0, 2.0]), {"k": [True]}, Holder(1.5), {2, 1}))
+    two = probes.digest((3, np.array([1.0, 2.5]), {"k": [True]}, Holder(2.5), {1, 2}))
+    three = probes.digest((4, np.array([1.0, 2.0]), {"k": [True]}, Holder(1.5), {2, 1}))
+    assert one[0] != two[0] and one[1] == two[1]
+    assert one[1] != three[1]
+    assert probes.digest(np.array([1, None], dtype=object))[2]
+    assert not probes.digest(1.5)[2] and probes.digest([])[2]
+    assert probes.digest(type)[2]
+
+    class Bad:  # pylint: disable=too-few-public-methods
+        """An object whose fields fail to digest."""
+
+        @property
+        def __dict__(self):
+            raise RuntimeError
+
+    assert probes.digest(Bad()) == ("?", "?", False)
+
+
+def test_fills_push_a_threshold_both_ways():
+    for fill, peak in (("nan", None), ("zero", 0.0), ("big", 1e6 * 4)):
+        a = np.array([1.0, -3.0, 2.0])
+        assert probes.perturb(a, f"void@{fill}")
+        assert np.isnan(a).all() if peak is None else (a == peak).all()
+    i = np.arange(4, dtype=np.int16)
+    assert probes.perturb(i, "half:0:hi@big") and (i[2:] == 16383).all() and i[1] == 1
+
+
+def test_a_comb_stands_over_its_median():
+    a = np.ones((3, 10))
+    assert probes.perturb(a, "half:1:hi@comb")
+    tail = a[:, 5:].reshape(-1)
+    assert np.median(tail) == 0 and tail.max() == 1e30 and (a[:, :5] == 1).all()
+
+
+class Item:  # pylint: disable=too-few-public-methods
+    """A test, as the prober sees it."""
+
+    nodeid = "t.py::test"
+
+
+def _runs(outcomes):
+    """A `run` for the prober: the observed run, then one per probe in `outcomes` order."""
+    base = {
+        "outcome": (("call", "passed"),), "passed": True,
+        "prints": [("p.py:f", "a", "A", False), ("p.py:g", "b", "B", True),
+                   ("p.py:h", "c", "C", True)],
+        "candidates": {("p.py:f", -1): {"bytes": 4096, "dtype": "<f8", "ndim": 2,
+                                        "shape": (8, 64), "first": 0}},
+        "applied": 0,
+    }  # fmt: skip
+    calls = []
+
+    def run(item, target=None, min_bytes=0):  # pylint: disable=unused-argument
+        calls.append(target)
+        if target is None:
+            return base
+        same = outcomes.get(target[2], "same")
+        if same == "none":
+            return {**base, "applied": 0}
+        prints = list(base["prints"])
+        if same == "float":
+            prints[1] = ("p.py:g", "x", "B", True)
+        elif same == "decision":
+            prints[1] = ("p.py:g", "x", "X", True)
+        return {**base, "prints": prints, "applied": 1}
+
+    return run, calls
+
+
+def test_the_prober_records_each_probe_s_outcome():
+    prober = probes.Prober(min_bytes=1)
+    prober.run, calls = _runs({"void@nan": "float", "half:0:lo@zero": "decision"})
+    prober.probe(Item())
+    assert len(prober.records) == 1
+    record = prober.records[0]
+    assert record["void"] is False and record["downstream"] == 2
+    assert record["decisions"] == 2 and record["round"] is True
+    assert record["halves"] == {"0:lo": False, "0:hi": True, "1:lo": True, "1:hi": True}
+    assert calls[:3] == [None, None, ("p.py:f", -1, "void@nan")]
+    lines = prober.lines("test")
+    assert lines[0]["backend"] == "probes" and lines[1:] == [record]
+    prober.probe(Item())
+    prober.probe(Item())  # probed in two tests already: not again
+    assert len(prober.records) == 2
+
+
+def test_the_prober_records_what_it_could_not_probe():
+    prober = probes.Prober(min_bytes=1)
+    prober.run, _ = _runs({"void@nan": "none"})
+    prober.probe(Item())
+    assert prober.records[0]["applied"] is False
+    whole = probes.Prober(min_bytes=1)
+    whole.run, _ = _runs({})
+    whole.probe(Item())
+    assert whole.records[0]["void"] is True and not whole.records[0]["halves"]
+
+    def died(item, target=None, min_bytes=0):  # pylint: disable=unused-argument
+        return None
+
+    gone = probes.Prober()
+    gone.run = died
+    gone.probe(Item())
+    assert gone.records == [{"kind": "probe_skip", "test": "t.py::test", "why": "died"}]
+    shaky = probes.Prober(min_bytes=1)
+    run, _ = _runs({})
+    seen = []
+
+    def unsteady(item, target=None, min_bytes=0):
+        got = run(item, target, min_bytes)
+        seen.append(1)
+        if len(seen) == 2:
+            return {**got, "prints": got["prints"][:1]}
+        return got
+
+    shaky.run = unsteady
+    shaky.probe(Item())
+    assert shaky.records[0]["why"] == "unstable"
+
+
+def test_compare_leaves_out_the_target_and_unstable_functions():
+    base = {"outcome": 1, "prints": [("f", "a", "A", 0), ("g", "b", "B", 1)]}
+    assert probes.compare(base, None, "f", set()) == (False, False)
+    assert probes.compare(base, {**base, "outcome": 2}, "f", set()) == (False, False)
+    moved = {**base, "prints": [("g", "b", "B", 1), ("f", "a", "A", 0)]}
+    assert probes.compare(base, moved, "x", set()) == (False, False)
+    changed = {**base, "prints": [("f", "z", "Z", 0), ("g", "c", "B", 1)]}
+    assert probes.compare(base, changed, "f", set()) == (False, True)
+    assert probes.compare(base, changed, "f", {"g"}) == (True, True)
+    assert probes.unstable(base, changed) == {"f", "g"}
+    assert probes.unstable(base, moved) is None
+
+
+@pytest.fixture(name="project")
+def fixture_project(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[tool.pysayme]\n")
+    (tmp_path / "proj.py").write_text(PROJECT)
+    return tmp_path
+
+
+def test_the_watch_notes_candidates_and_changes_its_target(here):
+    x = np.sin(np.arange(4096) * 2 * np.pi * 40 / 4096)
+    watch = probes.Watch(min_bytes=4096)
+    assert watch.start()
+    try:
+        assert trace.TOOLS[watch.tool] == "pysayme.probes"
+        assert here.peak(x) == 40
+    finally:
+        watch.stop()
+    assert watch.tool is None
+    assert set(watch.candidates) == {("proj.py:spectrum", -1), ("proj.py:unused", -1)}
+    assert [p[0] for p in watch.prints] == [
+        "proj.py:spectrum", "proj.py:unused", "proj.py:peak"
+    ]  # fmt: skip
+    assert watch.returned(json.dumps.__code__, 0, None) is sys.monitoring.DISABLE
+    target = probes.Watch(("proj.py:spectrum", -1, "void@zero"))
+    assert target.start()
+    try:
+        assert here.peak(x) == 0  # the spectrum zeroed as it returned
+    finally:
+        target.stop()
+    assert target.applied == 1 and not target.candidates
+
+
+def test_a_policy_file_names_the_probe_settings(tmp_path):
+    path = tmp_path / "p.toml"
+    path.write_text("probes-min-bytes = 10\nprobes-top = 2\n")
+    rules = policy.read_policy(path)
+    assert (rules.probes_min_bytes, rules.probes_top) == (10, 2)

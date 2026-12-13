@@ -31,6 +31,7 @@ import hashlib
 import json
 import linecache
 import math
+import os
 import platform
 from pathlib import Path
 
@@ -44,7 +45,8 @@ METRICS = ("excess", "over", "kept", "input", "result")
 ALL_METRICS = (
     "peak", "over", "kept", "input", "result", "volume", "mapped", "allocations",
     "lifetime", "outlived", "byte_seconds", "dtype", "fits", "range", "distinct",
-    "constant_axes", "view_ratio", "replicas", "retained",
+    "constant_axes", "view_ratio", "replicas", "retained", "void", "partial",
+    "precision",
 )  # fmt: skip
 
 
@@ -128,6 +130,15 @@ def append(path, lines) -> None:
             out.flush()
         finally:
             fcntl.flock(out, fcntl.LOCK_UN)
+
+
+def configure(config, env: str, floor: int, plugin, name: str) -> None:
+    """Register ``plugin(path, floor)`` with pytest as `name` when the variable `env` names
+    a facts file; ``<env>_MIN_BYTES`` overrides `floor`."""
+    path = os.environ.get(env)
+    if path:
+        floor = int(os.environ.get(env + "_MIN_BYTES", floor))
+        config.pluginmanager.register(plugin(path, floor), name)
 
 
 def line_key(filename: str, lineno: int, shown: str) -> str:
@@ -350,7 +361,9 @@ class Facts:
     self and inclusive bytes and allocations) and `tests` (node id -> its counts), and the
     arrays backend's `arrays` ((function, position, dtype) -> what its returns held),
     `replicas` ((function, position, earlier function) -> count and bytes) and `retained`
-    ((function, where) -> its views' buffers)."""
+    ((function, where) -> its views' buffers), and the probes backend's `probes` (each
+    ``probe`` record, with its ``worker``) and `skipped` (the tests not probed, and why).
+    """
 
     def __init__(self):
         self.headers: list = []
@@ -364,6 +377,8 @@ class Facts:
         self.arrays: dict = {}
         self.replicas: dict = {}
         self.retained: dict = {}
+        self.probes: list = []
+        self.skipped: list = []
 
     def backends(self) -> set:
         return {h.get("backend") for h in self.headers}
@@ -375,6 +390,8 @@ class Facts:
             "tracemalloc": self.touched.append, "totals": self._totals,
             "site": self._site, "volume": self._volume, "test": self._test,
             "array": self._array, "replica": self._replica, "retain": self._retain,
+            "probe": lambda r: self.probes.append({**r, "worker": worker}),
+            "probe_skip": self.skipped.append,
         }.get(record.get("kind"))  # fmt: skip
         if handle is not None:  # a kind a later schema adds is skipped
             handle(record)
@@ -505,6 +522,23 @@ class Facts:
                  "replicas": twins}
             )  # fmt: skip
         return out
+
+    def probed(self) -> list[dict]:
+        """Per function and return position probed: its dtype and shape, the largest
+        bytes, and its ``probe`` records (`records`), one per test, in file order."""
+        by: dict = {}
+        for record in self.probes:
+            key = (record["func"], record["index"])
+            got = by.get(key)
+            if got is None:
+                got = by[key] = {
+                    "func": record["func"], "index": record["index"],
+                    "dtype": record["dtype"], "shape": record["shape"], "bytes": 0,
+                    "records": [],
+                }  # fmt: skip
+            got["bytes"] = max(got["bytes"], record["bytes"])
+            got["records"].append(record)
+        return [by[key] for key in sorted(by)]
 
     @property
     def floor(self) -> int:

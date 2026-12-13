@@ -33,6 +33,13 @@ The rules:
   along an axis, or everywhere, on every return (a broadcast made real); arrays that
   repeat the values of a live array another call returned; and views shown to be the only
   holders of a buffer at least `arrays-retain-ratio` times their size. Advice only.
+- **Probe outcomes** (the probes backend's facts), each array at least `probes-min-bytes`,
+  the largest first, `probes-top` of each, and only from tests where something project code
+  returned after it could have changed: arrays that changed nothing under every fill in
+  every test they were probed in (``void``); halves along an axis that changed nothing
+  (``partial``); and ``float64`` arrays whose rounding through ``float32`` left every
+  non-float value and the outcome as they were in every test (``precision``: the tests ask
+  no more, which may be their blind spot). Advice only.
 """
 
 from __future__ import annotations
@@ -55,6 +62,8 @@ MIN_BYTES = 1 << 20
 CHURN_MIN_BYTES = 16 << 20
 #: A view must be the only holder of a buffer this many times its size to be named.
 RETAIN_RATIO = 4
+#: Bytes an array probed must hold to be named.
+PROBES_MIN_BYTES = 1 << 16
 #: Sites that are no project line.
 NOT_PROJECT = ("(test)", "(other)")
 
@@ -77,6 +86,8 @@ class Policy:
     arrays_min_bytes: int = MIN_BYTES
     arrays_top: int = 10
     arrays_retain_ratio: float = RETAIN_RATIO
+    probes_min_bytes: int = PROBES_MIN_BYTES
+    probes_top: int = 10
 
     def but(self, **changes) -> "Policy":
         """This policy with the changes that are not None."""
@@ -252,8 +263,8 @@ def churn_functions(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]
     return rows[: policy.churn_top] if policy.churn_top else rows
 
 
-def _top(rows: list, policy: Policy) -> list:
-    return rows[: policy.arrays_top] if policy.arrays_top else rows
+def _top(rows: list, top: int) -> list:
+    return rows[:top] if top else rows
 
 
 def returned_arrays(facts: churn.Facts, policy: Policy = Policy()) -> dict:
@@ -279,7 +290,42 @@ def returned_arrays(facts: churn.Facts, policy: Policy = Policy()) -> dict:
         and (r["ratio"] or 0) >= policy.arrays_retain_ratio
     ]  # fmt: skip
     retained.sort(key=lambda r: (-r["drag"], r["func"], r["where"]))
+    top = policy.arrays_top
     return {
-        "narrow": _top(narrow, policy), "constant": _top(constant, policy),
-        "replicas": _top(replicas, policy), "retained": _top(retained, policy),
+        "narrow": _top(narrow, top), "constant": _top(constant, top),
+        "replicas": _top(replicas, top), "retained": _top(retained, top),
     }  # fmt: skip
+
+
+def probe_outcomes(facts: churn.Facts, policy: Policy = Policy()) -> dict:
+    """The probes backend's facts through the policy: ``void``, ``partial`` and
+    ``precision`` rows, the largest first, and ``skipped`` (the tests left out, and why).
+    Each row is a `churn.Facts.probed` entry with ``tests`` (how many it held in);
+    ``partial`` rows name the ``half`` (``axis:lo`` or ``axis:hi``)."""
+    void, partial, precision = [], [], []
+    for got in facts.probed():
+        rs = [r for r in got["records"] if r["applied"]]
+        if got["bytes"] < policy.probes_min_bytes or not rs:
+            continue
+        row = {**got, "tests": len(rs)}
+        if all(r["void"] and r["downstream"] for r in rs):
+            void.append(row)
+            continue
+        halves = set.intersection(
+            *({h for h, same in r["halves"].items() if same} for r in rs)
+        )
+        if all(r["downstream"] for r in rs):
+            partial += [{**row, "half": half} for half in sorted(halves)]
+        if all(r["round"] and r["decisions"] for r in rs):
+            precision.append(row)
+    top = policy.probes_top
+    return {
+        "void": _top(sorted(void, key=_largest), top),
+        "partial": _top(sorted(partial, key=_largest), top),
+        "precision": _top(sorted(precision, key=_largest), top),
+        "skipped": list(facts.skipped),
+    }
+
+
+def _largest(row: dict) -> tuple:
+    return (-row["bytes"], row["func"], row["index"])

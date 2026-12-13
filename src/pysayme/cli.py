@@ -20,6 +20,7 @@ from . import (
     gate,
     peak,
     policy,
+    probes,
     semantic,
     sources,
     trace,
@@ -86,11 +87,13 @@ def _churn(sub):
     g = verbs.add_parser("collect", help="run the tests and write their memory facts")
     g.add_argument(
         "--backend",
-        choices=("tracemalloc", "memray", "arrays"),
+        choices=("tracemalloc", "memray", "arrays", "probes"),
         default="tracemalloc",
         help="tracemalloc: each call's peak (the peak survey); memray: every "
         "allocation's volume and lifetime, by line (needs pysayme[churn]); arrays: "
-        "what the arrays project functions return hold (dtype, values, views, replicas)",
+        "what the arrays project functions return hold (dtype, values, views, "
+        "replicas); probes: what changing a returned array changes downstream (each "
+        "test rerun in forked children)",
     )
     g.add_argument("--facts", required=True, help="the facts file to write")
     g.add_argument(
@@ -100,7 +103,8 @@ def _churn(sub):
         "--min-bytes",
         type=int,
         help="tracemalloc: the smallest excess a call record is kept for; arrays: "
-        f"the smallest array measured (default {arrays.MIN_BYTES})",
+        f"the smallest array measured (default {arrays.MIN_BYTES}); probes: the "
+        f"smallest array probed (default {probes.MIN_BYTES})",
     )
     g.add_argument("--native", action="store_true", help="memray: native stacks too")
     g.add_argument("--keep-captures", help="memray: keep each test's capture here")
@@ -321,12 +325,13 @@ def _churn_collect(a):
         if a.keep_captures:
             env[allocs.KEEP] = os.path.abspath(a.keep_captures)
         plugin = "pysayme.allocs"
-    elif a.backend == "arrays":
-        env[arrays.ENV] = os.path.abspath(a.facts)
-        env[arrays.ENV + "_MIN_BYTES"] = str(
-            arrays.MIN_BYTES if a.min_bytes is None else a.min_bytes
+    elif a.backend in ("arrays", "probes"):
+        module = arrays if a.backend == "arrays" else probes
+        env[module.ENV] = os.path.abspath(a.facts)
+        env[module.ENV + "_MIN_BYTES"] = str(
+            module.MIN_BYTES if a.min_bytes is None else a.min_bytes
         )
-        plugin = "pysayme.arrays"
+        plugin = module.__name__
     else:
         env.update(
             {
@@ -348,7 +353,8 @@ def _churn_collect(a):
     print(
         f"pysayme: {a.facts}: {len(facts.headers)} processes, {len(facts.funcs)} "
         f"functions surveyed, {len(facts.sites)} allocation sites, {len(facts.tests)} "
-        f"tests, {len(facts.arrays)} returned arrays (pytest exited {done.returncode})"
+        f"tests, {len(facts.arrays)} returned arrays, {len(facts.probes)} probes "
+        f"(pytest exited {done.returncode})"
     )
     return 0 if facts.headers else 2
 
@@ -375,6 +381,8 @@ def _churn_report(a):
         _churn_notes(facts, rules)
     if "arrays" in backends:
         _array_notes(facts, rules)
+    if "probes" in backends:
+        _probe_notes(facts, rules)
     return 0
 
 
@@ -479,6 +487,46 @@ def _array_notes(facts, rules):
             f"{peak.mb(r['root'])}, {peak.mb(r['drag'])} held for nothing over "
             f"{trace.plural(r['held'], 'check')} (last in {r['test']})"
         )
+
+
+def _probe_notes(facts, rules):
+    """The probes backend's facts through the policy (advice)."""
+    found = policy.probe_outcomes(facts, rules)
+    floor = peak.mb(rules.probes_min_bytes)
+
+    def named(r):
+        at = "" if r["index"] < 0 else f"[{r['index']}]"
+        shape = "x".join(map(str, r["shape"]))
+        return f"{r['func']}{at} ({r['dtype']} {shape}, up to {peak.mb(r['bytes'])})"
+
+    print(
+        f"\npysayme: {len(found['void'])} returned arrays (at least {floor}) that "
+        "changed nothing downstream under every fill (NaN, zero, huge, a comb):"
+    )
+    for r in found["void"]:
+        print(f"  {named(r)}: in {trace.plural(r['tests'], 'test')}")
+    print(
+        f"\npysayme: {len(found['partial'])} halves of returned arrays (at least "
+        f"{floor}) that changed nothing downstream under every fill:"
+    )
+    for r in found["partial"]:
+        axis, half = r["half"].split(":")
+        which = "first" if half == "lo" else "second"
+        print(
+            f"  {named(r)}: the {which} half along axis {axis}, in "
+            f"{trace.plural(r['tests'], 'test')}"
+        )
+    print(
+        f"\npysayme: {len(found['precision'])} returned arrays (at least {floor}) "
+        "rounded through float32 (complex64) with every non-float value downstream and "
+        "the outcome the same (the tests ask no more; that may be their blind spot):"
+    )
+    for r in found["precision"]:
+        print(f"  {named(r)}: in {trace.plural(r['tests'], 'test')}")
+    if found["skipped"]:
+        print(f"\npysayme: {len(found['skipped'])} tests not probed:")
+        for r in found["skipped"][: peak.LINES]:
+            print(f"  {r['test']}: {r['why']}")
 
 
 def _peak_notes(facts, rules):
