@@ -161,13 +161,15 @@ class _Names:
         self.files: dict = {}
 
     def project(self, filename: str) -> str:
-        """The project-relative path of a project file that is no test, else ``""``."""
+        """The project-relative path of a project file that is no test, else ``""``: a
+        file under ``[tool.pysayme]`` ``roots`` and in no ``exclude`` (`trace.in_scope`).
+        """
         rel = self.files.get(filename)
         if rel is None:
             rel = ""
             if trace.project_file(filename):
                 rel = trace.relative(filename, self.base)
-                rel = "" if trace.testing(rel) else rel
+                rel = "" if trace.testing(rel) or not trace.in_scope(rel) else rel
             self.files[filename] = rel
         return rel
 

@@ -151,3 +151,94 @@ def test_a_policy_file_names_each_backend_s_settings(tmp_path, text, settings):
     path.write_text(text)
     rules = policy.read_policy(path)
     assert {k: getattr(rules, k) for k in settings} == settings
+
+
+def test_the_backends_scope_is_check_s_roots_and_excludes(tmp_path, monkeypatch):
+    from pysayme import trace  # pylint: disable=import-outside-toplevel
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.pysayme]\nroots = ["./src/", "one.py"]\n'
+        '[tool.pysayme.exclude]\n"src/gen/*" = "generated"\n'
+    )
+    monkeypatch.delenv(trace.ROOTS, raising=False)
+    monkeypatch.delenv(trace.EXCLUDE, raising=False)
+    trace.use(tmp_path / "pyproject.toml")
+    try:
+        assert trace.scope() == (("src", "one.py"), ("src/gen/*",))
+        assert trace.in_scope("src/pkg/a.py") and trace.in_scope("one.py")
+        assert trace.in_scope("tests/test_a.py")  # test code: told apart later
+        assert not trace.in_scope("src/gen/b.py") and not trace.in_scope("scripts/x.py")
+        assert not trace.in_scope("srcx/a.py") and not trace.in_scope("../tmp/r.py")
+        monkeypatch.setenv(trace.ROOTS, "scripts")
+        monkeypatch.setenv(trace.EXCLUDE, "")
+        trace.scope.cache_clear()
+        assert trace.in_scope("scripts/x.py") and not trace.in_scope("src/pkg/a.py")
+    finally:
+        monkeypatch.delenv(trace.ROOTS)
+        monkeypatch.delenv(trace.EXCLUDE)
+        trace.use("pyproject.toml")
+    assert trace.scope()[0] == ("src", "tests", "tools")  # pysayme's own
+
+
+SCOPED = {
+    "pyproject.toml": '[tool.pysayme]\nroots = ["pkg"]\nexclude = ["pkg/gen.py"]\n',
+    "pkg/__init__.py": "",
+    "pkg/core.py": """
+        import numpy as np
+
+
+        def made(n):
+            return np.ones(n)
+    """,
+    "pkg/gen.py": """
+        import numpy as np
+
+
+        def generated(n):
+            return np.ones(n)
+    """,
+    "scripts/helper.py": """
+        import numpy as np
+
+
+        def scripted(n):
+            return np.ones(n)
+    """,
+    "tests/test_scope.py": """
+        import importlib.util
+        import sys
+
+        import numpy as np
+
+        from pkg.core import made
+        from pkg.gen import generated
+
+        sys.path.insert(0, "scripts")
+        from helper import scripted
+
+
+        def test_scope(tmp_path):
+            (tmp_path / "reader.py").write_text(
+                "import numpy as np\\ndef read(n):\\n    return np.ones(n)\\n"
+            )
+            spec = importlib.util.spec_from_file_location("reader", tmp_path / "reader.py")
+            reader = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(reader)
+            for f in (made, generated, scripted, reader.read):
+                assert f(1 << 12).sum() == 1 << 12
+    """,
+}
+
+
+@pytest.mark.parametrize("backend", ["tracemalloc", "arrays"])
+def test_only_files_in_the_roots_count_as_the_project(tmp_path, backend):
+    from conftest import collect, write_tree  # pylint: disable=import-outside-toplevel
+
+    write_tree(tmp_path, SCOPED)
+    facts = collect(
+        tmp_path, tmp_path / "f.jsonl", "--backend", backend, "--min-bytes", "1",
+        passed=True,
+    )  # fmt: skip
+    named = {f.partition(":")[0] for f in facts.totals}
+    named |= {f.partition(":")[0] for f, _, _ in facts.arrays}
+    assert named <= {"pkg/core.py", "pkg/__init__.py"} and "pkg/core.py" in named, named
