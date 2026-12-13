@@ -169,7 +169,7 @@ def imports(x):
 def planned(x):
     if x.size not in _PLANS:
         _PLANS[x.size] = np.ones(1 << 20)  # 8 MB, once a size
-        scratch = np.ones(1 << 20)
+        scratch = np.ones(1 << 19)  # 4 MB: kept is clearly over half of what is dropped
         del scratch
     return float(x.sum())
 """
@@ -365,3 +365,22 @@ def test_a_focus_in_process_names_the_line_and_the_c_call(here):
     finally:
         convolved.stop()
     assert (convolved.best or {}).get("c_peaks")
+
+
+def test_a_frame_s_own_arrays_and_a_view_s_buffer_are_counted_as_dying():
+    def frame():
+        own = np.ones(1000)
+        view = np.ones(2000)[1:]
+        shared = np.ones(500)
+        also = shared
+        got = peak._dying(sys._getframe(), None)
+        return got, own, view, also
+
+    got = frame()[0]
+    assert got == 8000 + 16000  # not `shared`: two locals hold it
+
+    def handed(given):
+        mine = np.ones(100)
+        return peak._dying(sys._getframe(), None), mine
+
+    assert handed(np.ones(4000))[0] == 800  # a temporary handed in is no part of it

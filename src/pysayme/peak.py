@@ -119,25 +119,47 @@ def _arrays(value, depth=0, seen=None) -> int:
     return sum(_arrays(one, depth + 1, seen) for one in members)
 
 
-#: References to an array only a returning frame holds, as `_dying` counts them: the
-#: frame's slot, the item tuple, the loop name and getrefcount's argument.
-_SOLE = 4
+def _sole_counts() -> tuple[int, int]:
+    """The reference counts `_dying` sees for an array only a frame's locals hold, and for
+    the buffer only such a view holds. Measured, with `_dying`'s own loop, since they
+    differ by version: ``f_locals`` caches a dict on the frame before 3.13 (PEP 667), and
+    3.14 borrows references on the stack."""
+
+    def probe():
+        held = np.empty(4)[1:]
+        counts = (0, 0)
+        for _, one in list(_frame().f_locals.items()):
+            if one is held:
+                base = one.base
+                counts = (sys.getrefcount(one), sys.getrefcount(base))
+                del base
+                break
+        return counts
+
+    return probe()
+
+
+_SOLE, _SOLE_BASE = _sole_counts()
 
 
 def _dying(frame, value) -> int:
     """The bytes of the arrays only `frame`'s locals hold, which go with it: at the return
     event the frame is still alive. A view's buffer counts when only the view holds it.
+    The parameters never count: what the call was handed existed before it started, so it
+    is no part of what the call grew, even when (a temporary, on 3.14) it dies too.
     """
+    code = frame.f_code
+    params = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
     out = 0
-    for _, one in list(frame.f_locals.items()):
-        if one is value or not isinstance(one, np.ndarray):
+    for name, one in list(frame.f_locals.items()):
+        if one is value or name in params or not isinstance(one, np.ndarray):
             continue
         if sys.getrefcount(one) != _SOLE:
             continue
         base = one.base
         if base is None:
             out += one.nbytes
-        elif isinstance(base, np.ndarray) and sys.getrefcount(base) == 2:
+        elif isinstance(base, np.ndarray) and sys.getrefcount(base) == _SOLE_BASE:
             out += base.nbytes
         del base
     return out
