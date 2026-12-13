@@ -1,6 +1,7 @@
 """Looking at a value runs none of the project's attribute hooks."""
 
 # pylint: disable=protected-access
+import sys
 import types
 
 import numpy as np
@@ -193,3 +194,40 @@ def test_attribute_accessors_are_not_watched_as_calls(tmp_path, backend):
 
 
 ACCESSORS = {"__getattribute__", "__getattr__", "__setattr__", "__get__", "__set__"}
+
+
+class _Namespaced:  # pylint: disable=too-few-public-methods
+    def __array_namespace__(self, api_version=None):  # pylint: disable=unused-argument
+        return np
+
+
+def test_what_kind_of_array_a_type_holds_is_worked_out_once(monkeypatch):
+    monkeypatch.setattr(arraylike, "_KINDS", {})
+    monkeypatch.setattr(arraylike, "_DECLARES", {})
+    assert arraylike.kind(np.ndarray) == arraylike.NDARRAY
+    assert arraylike.kind(_Namespaced) == arraylike.OTHER
+    assert arraylike.kind(dict) == ""
+    asked = []
+    monkeypatch.setattr(arraylike, "on_type", lambda *a: asked.append(a))
+    assert arraylike.nbytes({}) is None and arraylike.is_array(_Namespaced())
+    assert not asked  # remembered, by type
+
+
+def test_a_type_is_not_remembered_while_torch_is_half_imported(monkeypatch):
+    monkeypatch.setattr(arraylike, "_KINDS", {})
+    monkeypatch.setattr(arraylike, "_TENSOR", {})
+    monkeypatch.setitem(
+        sys.modules, "torch", types.ModuleType("torch")
+    )  # no Tensor yet
+    assert arraylike.kind(dict) == "" and dict not in arraylike._KINDS
+    monkeypatch.delitem(sys.modules, "torch")
+    assert arraylike.kind(dict) == "" and dict in arraylike._KINDS
+
+
+def test_the_caches_are_bounded(monkeypatch):
+    monkeypatch.setattr(arraylike, "_CACHE_SIZE", 2)
+    monkeypatch.setattr(arraylike, "_KINDS", {})
+    monkeypatch.setattr(arraylike, "_DECLARES", {})
+    for tp in (int, float, str):
+        arraylike.kind(tp)
+    assert len(arraylike._KINDS) <= 2 and len(arraylike._DECLARES) <= 2
