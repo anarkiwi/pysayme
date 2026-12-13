@@ -21,6 +21,9 @@ def counts(n):
 def labels(n):
     return np.arange(n, dtype=np.int64) % 7
 
+def index(n):
+    return np.arange(n, dtype=np.int64)
+
 def tiled(n):
     row = np.arange(n, dtype=np.float64) + 0.5
     return np.tile(row, (8, 1))
@@ -38,7 +41,7 @@ def copied(x):
 """
 
 TESTS = """
-from proj import copied, counts, labels, pair, tiled, window
+from proj import copied, counts, index, labels, pair, tiled, window
 
 def test_returns():
     kept = window(1 << 12)
@@ -52,6 +55,9 @@ def test_returns():
 
 def test_labels():
     assert labels(1 << 16).max() == 6
+
+def test_index():
+    assert index(1 << 10)[-1] < index(1 << 12)[-1]
 """
 
 
@@ -80,6 +86,9 @@ def test_returned_arrays_are_measured_by_function_and_position(project):
     assert (counts["min"], counts["max"], counts["distinct"]) == (0.0, 9.0, 10)
     labels = by[("proj.py:labels", -1)]
     assert labels["fits"] == "|u1" and labels["calls"] == 71
+    assert labels["ranges"] == {1 << 10: [0, 6], 1 << 16: [0, 6]}
+    assert labels["ranges_dropped"] == 0
+    assert head["exactness"]["ranges"] == "bounded"
     assert set(labels["tests"]) == {
         "tests/test_proj.py::test_returns",
         "tests/test_proj.py::test_labels",
@@ -126,13 +135,17 @@ def test_the_memory_verdict_of_a_collected_run(project):
     found, occurred, notes = policy.memory_verdict(facts)
     assert set(found) == {
         "narrow:proj.py:counts -> float64:float32",
+        "narrow:proj.py:labels -> int64:uint8",
         "replica:proj.py:copied -> proj.py:pair",
         "retain:proj.py:window",
     }
     assert "alphabet" in found["narrow:proj.py:counts -> float64:float32"]
-    assert "narrow:proj.py:labels -> int64:uint8" in occurred
+    assert "(fixed range at 2 sizes; 71 calls in 2 tests" in (
+        found["narrow:proj.py:labels -> int64:uint8"]
+    )
+    assert "narrow:proj.py:index -> int64:uint16" in occurred
+    assert "proj.py:index int64:uint16: range grows with size" in notes
     assert not any(k.startswith("broadcast:") for k in occurred)  # tiled: one return
-    assert "proj.py:labels int64:uint8: no range per size in the facts" in notes
 
 
 def test_xdist_workers_each_write_and_the_controller_does_not(project):

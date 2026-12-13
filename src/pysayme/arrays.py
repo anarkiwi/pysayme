@@ -14,6 +14,8 @@ member (its index), is measured:
 - its least and greatest finite values, how many returns held a NaN or infinity, and how
   many distinct values the first `DISTINCT_SAMPLE` elements hold (at most `DISTINCT_MAX`
   counted);
+- the least and greatest finite values per element count (``ranges``), for the first
+  `SIZES` counts seen; returns at a count past them are counted (``ranges_dropped``);
 - the returns whose every element is equal (``constant``), and per axis of an array of two
   or more dimensions, the returns at which that axis was longer than one and those at which
   every slice along it was equal (a broadcast made real);
@@ -65,6 +67,8 @@ RETAIN_FLOOR, RETAIN_BUFFER = 2, 4096
 CHECK, HELD, MEMBERS, DEPTH = 64, 512, 32, 3
 #: Elements whose distinct values are counted, and the most counted.
 DISTINCT_SAMPLE, DISTINCT_MAX = 1 << 16, 256
+#: Element counts a value range is kept for, per function, position and dtype.
+SIZES = 32
 #: Elements compared first, before a whole array is.
 SAMPLE = 1024
 #: Integer dtypes tried, narrowest first.
@@ -78,6 +82,7 @@ EXACTNESS = churn.exactness(
         "dtype": "exact",
         "fits": "exact",  # every element checked
         "range": "exact",  # finite values
+        "ranges": "bounded",  # the first SIZES element counts
         "distinct": "sampled",  # the first DISTINCT_SAMPLE elements, at most DISTINCT_MAX
         "constant_axes": "exact",
         "view_ratio": "exact",
@@ -92,7 +97,8 @@ def header(tool: str, floor: int = MIN_BYTES) -> dict:
         "kind": "run", "schema": churn.SCHEMA, "tool": tool,
         "versions": churn.versions(), "backend": BACKEND, "floor": floor,
         "caps": {"candidates": CANDIDATES, "distinct_sample": DISTINCT_SAMPLE,
-                 "distinct_max": DISTINCT_MAX, "retain_floor": RETAIN_FLOOR,
+                 "distinct_max": DISTINCT_MAX, "sizes": SIZES,
+                 "retain_floor": RETAIN_FLOOR,
                  "retain_check": CHECK, "retain_held": HELD},
         "exactness": EXACTNESS, "metrics": ["bytes"],
     }  # fmt: skip
@@ -255,7 +261,8 @@ def _profile() -> dict:
     return {
         "calls": 0, "bytes": churn.Histogram(), "fits": None, "min": None, "max": None,
         "nonfinite": 0, "distinct": 0, "inherited": 0, "constant": 0, "axes": {},
-        "views": 0, "view_ratio": None, "tests": collections.Counter(),
+        "views": 0, "view_ratio": None, "ranges": {}, "ranges_dropped": 0,
+        "tests": collections.Counter(),
     }  # fmt: skip
 
 
@@ -308,7 +315,8 @@ class Recorder:
 
     @staticmethod
     def _values(got: dict, array: np.ndarray) -> None:
-        """The least and greatest finite values, NaN or infinity seen, distinct values."""
+        """The least and greatest finite values, overall and at the return's element
+        count; NaN or infinity seen; distinct values."""
         if array.dtype.kind not in "biuf" or not array.size:
             return
         flat = array.reshape(-1)
@@ -321,6 +329,11 @@ class Recorder:
             low, high = flat.min().item(), flat.max().item()
             got["min"] = low if got["min"] is None else min(got["min"], low)
             got["max"] = high if got["max"] is None else max(got["max"], high)
+            size = str(array.size)
+            if size in got["ranges"] or len(got["ranges"]) < SIZES:
+                churn.widen(got["ranges"], size, low, high)
+            else:
+                got["ranges_dropped"] += 1
         sample = array.reshape(-1)[:DISTINCT_SAMPLE]
         count = min(np.unique(sample).size, DISTINCT_MAX + 1)
         got["distinct"] = max(got["distinct"], count)

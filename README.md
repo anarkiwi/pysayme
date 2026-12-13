@@ -107,8 +107,9 @@ its peak, inside dependencies too. `churn collect --backend memray` (needs the
 - what outlived its test.
 
 `churn collect --backend arrays` measures the arrays project functions return: the
-narrowest dtype that holds their values, the axes they repeat along, the views that alone
-keep a larger buffer alive, and the arrays that repeat the values of one still live.
+narrowest dtype that holds their values and their range at each size, the axes they
+repeat along, the views that alone keep a larger buffer alive, and the arrays that repeat
+the values of one still live.
 `churn collect --backend probes` reruns each test in forked children, changing one returned
 array at a time (filled, half filled, rounded to `float32`), and records whether anything
 project code returned afterwards, or the test's outcome, changed.

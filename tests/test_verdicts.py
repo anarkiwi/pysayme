@@ -26,18 +26,85 @@ def _recorder(scope="t1") -> arrays.Recorder:
     return out
 
 
-def test_integer_narrowings_are_notes_the_facts_cannot_prove():
+def test_an_integer_range_fixed_across_sizes_is_a_finding_and_a_growing_one_a_note():
+    rec = _recorder()
+    rec.add("p.py:labels", np.arange(4096, dtype=np.int64) % 7 - 3)
+    rec.add("p.py:labels", np.arange(8192, dtype=np.int64) % 5 - 2)
+    rec.add("p.py:mask", np.arange(4096) % 2)
+    rec.add("p.py:index", np.arange(4096, dtype=np.int64))
+    rec.add("p.py:index", np.arange(8192, dtype=np.int64))
+    found, occurred, notes = policy.memory_verdict(_facts(rec))
+    key = "narrow:p.py:labels -> int64:int8"
+    assert set(found) == {key}
+    assert "fit int8 exactly in every traced call (fixed range at 2 sizes; 2 calls" in (
+        found[key]
+    )
+    assert occurred == {
+        key, "narrow:p.py:mask -> int64:bool", "narrow:p.py:index -> int64:uint16"
+    }  # fmt: skip
+    assert "p.py:mask int64:bool: seen at one size" in notes
+    assert "p.py:index int64:uint16: range grows with size" in notes
+    rules = policy.Policy(narrow_sizes=3)
+    found, _, notes = policy.memory_verdict(_facts(rec), rules)
+    assert not found
+    assert "p.py:labels int64:int8: seen at 2 sizes, fewer than 3" in notes
+
+
+def test_older_facts_without_ranges_leave_integer_narrowings_notes():
     rec = _recorder()
     rec.add("p.py:labels", np.arange(4096, dtype=np.int64) % 7)
     rec.add("p.py:labels", np.arange(8192, dtype=np.int64) % 7)
     rec.add("p.py:mask", np.arange(4096) % 2)
-    found, occurred, notes = policy.memory_verdict(_facts(rec))
+    facts = churn.Facts()
+    for line in rec.lines("test"):
+        line.pop("ranges", None)
+        line.pop("ranges_dropped", None)
+        facts.add(line, 0)
+    assert all(r["ranges"] == {} for r in facts.returned())
+    found, occurred, notes = policy.memory_verdict(facts)
     assert found == {}
     assert occurred == {
         "narrow:p.py:labels -> int64:uint8", "narrow:p.py:mask -> int64:bool"
     }  # fmt: skip
     assert "p.py:labels int64:uint8: no range per size in the facts" in notes
     assert "p.py:mask int64:bool: seen at one size" in notes
+
+
+def test_ranges_merge_exactly_over_workers_and_runs(tmp_path):
+    one, two = _recorder(), _recorder("t2")
+    one.add("p.py:labels", np.arange(4096, dtype=np.int64) % 7)
+    one.add("p.py:labels", np.arange(8192, dtype=np.int64) % 5 + 1)
+    two.add("p.py:labels", np.arange(8192, dtype=np.int64) % 9 - 2)
+    two.add("p.py:labels", np.arange(1024, dtype=np.int64) % 3)
+    want = {1024: [0, 2], 4096: [0, 6], 8192: [-2, 6]}
+    for pair in ((one, two), (two, one)):
+        rows = _facts(*pair).returned()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["ranges"] == want and row["ranges_dropped"] == 0
+        assert (row["min"], row["max"]) == (-2, 6)
+    paths = []
+    for at, rec in enumerate((one, two)):
+        paths.append(tmp_path / f"run{at}.jsonl")
+        churn.append(paths[-1], rec.lines("test"))
+    assert [r["ranges"] for r in churn.load(paths).returned()] == [want]
+
+
+def test_ranges_are_kept_for_the_first_sizes_and_the_rest_counted(monkeypatch):
+    monkeypatch.setattr(arrays, "SIZES", 2)
+    rec = _recorder()
+    for size in (1024, 2048, 4096, 4096):
+        rec.add("p.py:labels", np.arange(size, dtype=np.int64) % 7)
+    [line] = [r for r in rec.lines("test") if r["kind"] == "array"]
+    assert line["ranges"] == {"1024": [0, 6], "2048": [0, 6]}
+    assert line["ranges_dropped"] == 2
+    assert arrays.header("test")["caps"]["sizes"] == 2
+    found, _, _ = policy.memory_verdict(_facts(rec))
+    assert "fixed range at 2 sizes" in found["narrow:p.py:labels -> int64:uint8"]
+    rec.add("p.py:labels", np.arange(8192, dtype=np.int64) % 100)
+    found, _, notes = policy.memory_verdict(_facts(rec))
+    assert not found
+    assert "p.py:labels int64:uint8: range grows past the sizes kept" in notes
 
 
 def test_float_levels_are_a_finding_and_a_grid_a_note():
@@ -252,14 +319,18 @@ def test_a_policy_file_names_the_verdict_settings(tmp_path):
     path = tmp_path / "p.toml"
     path.write_text(
         "memory-min-bytes = 1\nbroadcast-calls = 3\nalphabet-distinct = 16\n"
-        "alphabet-reuse = 2\nnotes-top = 0\n"
+        "alphabet-reuse = 2\nnarrow-sizes = 3\nnotes-top = 0\n"
     )
     rules = policy.read_policy(path)
     assert (
         rules.memory_min_bytes, rules.broadcast_calls, rules.alphabet_distinct,
-        rules.alphabet_reuse, rules.notes_top,
-    ) == (1, 3, 16, 2, 0)  # fmt: skip
+        rules.alphabet_reuse, rules.narrow_sizes, rules.notes_top,
+    ) == (1, 3, 16, 2, 3, 0)  # fmt: skip
     defaults = policy.Policy()
     assert (defaults.memory_min_bytes, defaults.arrays_retain_ratio) == (4096, 4)
     assert (defaults.probes_min_bytes, defaults.broadcast_calls) == (1 << 16, 2)
     assert (defaults.alphabet_reuse, defaults.alphabet_distinct) == (8, 256)
+    assert defaults.narrow_sizes == 2
+    path.write_text("narrow-sizes = 1\n")
+    with pytest.raises(ValueError, match="narrow-sizes = 1: at least 2"):
+        policy.read_policy(path)

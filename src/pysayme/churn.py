@@ -46,8 +46,8 @@ METRICS = ("excess", "over", "kept", "input", "result")
 #: Every metric a ``run`` header states the exactness of (docs/churn.md).
 ALL_METRICS = (
     "peak", "over", "kept", "input", "result", "volume", "mapped", "allocations",
-    "lifetime", "outlived", "byte_seconds", "dtype", "fits", "range", "distinct",
-    "constant_axes", "view_ratio", "replicas", "retained", "void", "partial",
+    "lifetime", "outlived", "byte_seconds", "dtype", "fits", "range", "ranges",
+    "distinct", "constant_axes", "view_ratio", "replicas", "retained", "void", "partial",
     "precision", "faults", "rss_peak", "arena", "copies", "conversions",
 )  # fmt: skip
 
@@ -372,7 +372,8 @@ class Facts:
     (function -> calls, input and excess over every call), and the memray backend's
     `sites` ((line, dependency line) -> its counts and histograms), `volumes` (function ->
     self and inclusive bytes and allocations) and `tests` (node id -> its counts), and the
-    arrays backend's `arrays` ((function, position, dtype) -> what its returns held),
+    arrays backend's `arrays` ((function, position, dtype) -> what its returns held; its
+    ``ranges``, element count -> least and greatest value, the union over processes),
     `replicas` ((function, position, earlier function) -> count and bytes) and `retained`
     ((function, where) -> its views' buffers), and the probes backend's `probes` (each
     ``probe`` record, with its ``worker``) and `skipped` (the tests not probed, and why),
@@ -482,7 +483,7 @@ class Facts:
                 **{k: record[k] for k in ("func", "index", "dtype", "fits")},
                 **dict.fromkeys(ARRAY_SUMS, 0), **dict.fromkeys(ARRAY_MAX),
                 "min": None, "max": None, "bytes": Histogram(), "tests": {},
-                "axes": {},
+                "axes": {}, "ranges": {}, "ranges_dropped": 0,
             }  # fmt: skip
         elif record["fits"] != got["fits"]:
             got["fits"] = wider(got["fits"], record["fits"])
@@ -492,6 +493,11 @@ class Facts:
             got[k] = _most(got[k], record[k], max)
         got["min"] = _most(got["min"], record["min"], min)
         got["max"] = _most(got["max"], record["max"], max)
+        for size, (low, high) in record.get(
+            "ranges", {}
+        ).items():  # older facts have none
+            widen(got["ranges"], int(size), low, high)
+        got["ranges_dropped"] += record.get("ranges_dropped", 0)
         got["bytes"].merge(Histogram.from_json(record["bytes"]))
         for axis, (seen, held) in record["axes"].items():
             was = got["axes"].setdefault(axis, [0, 0])
@@ -712,6 +718,14 @@ def _most(held, new, pick):
     if held is None:
         return new
     return held if new is None else pick(held, new)
+
+
+def widen(ranges: dict, size, low, high) -> None:
+    """Widen ``ranges[size]``, a ``[least, greatest]`` value, to hold `low` and `high`."""
+    held = ranges.get(size)
+    ranges[size] = (
+        [low, high] if held is None else [min(held[0], low), max(held[1], high)]
+    )
 
 
 def wider(one: str, other: str) -> str:
