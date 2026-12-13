@@ -149,12 +149,26 @@ class TraceGate:
         self.worker = hasattr(config, "workerinput")
         self.failed, self.errors = [], []
         self.passed = 0
+        self.deselected = 0
         self.result = None
         self.start = time.monotonic()
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_configure_node(self, node):
         node.workerinput["pysayme_trace"] = str(self.pyproject)
+
+    def pytest_deselected(self, items):
+        """Count tests a selection left out; a worker hands its count to the controller."""
+        self.deselected += len(items)
+        workeroutput = getattr(self.config, "workeroutput", None)
+        if workeroutput is not None:
+            workeroutput["pysayme_deselected"] = self.deselected
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node, error):
+        del error
+        output = getattr(node, "workeroutput", None) or {}
+        self.deselected = max(self.deselected, output.get("pysayme_deselected", 0))
 
     def pytest_runtest_logreport(self, report):
         if report.failed:
@@ -180,7 +194,7 @@ class TraceGate:
         except FileNotFoundError:
             calls = []
         cfg = _config.load_config(self.pyproject, discover=False)
-        self.result = gate.check_trace(cfg, calls)
+        self.result = gate.check_trace(cfg, calls, self.deselected)
         say(
             f"traced {len(calls)} calls: {len(self.result.new)} new repeats, "
             f"{len(self.result.found)} found in {time.monotonic() - self.start:.1f}s"

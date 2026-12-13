@@ -707,7 +707,7 @@ def test_the_plugin_traces_a_run_by_test_collection_and_fixture(pytester, monkey
     calls = tr.read(str(out))
     scopes = {one["scope"] for one in calls}
     assert any(scope.startswith("collect:") for scope in scopes)
-    assert "fixture:built" in scopes
+    assert "fixture:test_work.py::built" in scopes
     assert any(scope.endswith("::test_repeats") for scope in scopes)
     duplicates = tr.analyse(calls)[0]
     assert {(one["op"], one["calls"]) for one in duplicates} == {("numpy:convolve", 2)}

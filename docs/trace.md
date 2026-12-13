@@ -97,7 +97,9 @@ deliberate repeat goes in `[tool.pysayme.allow]` with a reason, as other keys do
 
 - an unallowed finding fails;
 - an allowed `repeat:` key that did not repeat at all in the traced run (at any size, test
-  driven or not) is stale and fails, so the list only shrinks;
+  driven or not) is stale and fails, so the list only shrinks. A partial run, one that
+  deselected tests (`-k`, `-m`, a pytest-split group), may not have run the test that
+  makes the repeat, so there it is a notice instead; a full run still judges it;
 - an entry without a reason fails, `until` works as for other keys, and a `claim` on a
   `repeat:` key is an error.
 
@@ -147,9 +149,12 @@ serials, the process and the wall time. A traced call made inside a traced call,
 outer call's work. pysayme's own files are never project frames.
 
 A test is the unit. Collection has a scope of its own (`collect:<module>`), so work done
-at import is not one pseudo-run with everything else, and a module- or session-scoped
-fixture has one too (`fixture:<name>`), so its work is not counted toward whichever test
-needed it first.
+at import is not one pseudo-run with everything else, and each instance of a module-,
+class-, package- or session-scoped fixture has one too
+(`fixture:<scope node>::<name>[<param index>]`), so its work is not counted toward
+whichever test needed it first. Under xdist both carry the worker (`@gw<N>`): every worker
+collects every module and sets up its own session fixtures, and each of those is one run,
+not a repeat of another worker's, so the verdict does not depend on `-n`.
 
 ### The key
 
@@ -263,7 +268,16 @@ the parent had when it was started, so a pool created once keeps them for its li
 
 Under xdist each worker writes `output.gw<N>` and writes everything it holds in
 `pytest_sessionfinish`, before xdist reports the worker finished, so the controller reads
-complete files.
+complete files. Workers also hand the controller how many tests they deselected, so a
+pytest-split group run with `-n` is judged as the partial run it is.
+
+### Sharded CI
+
+Each shard (a pytest-split group) can trace and gate on its own: a repeat is judged within
+one test or fixture instance, and every test runs in exactly one shard. Only the staleness
+of `repeat:` allowlist entries needs the whole suite, so a shard reports an entry it did
+not see as a notice. Run one unsplit traced job, or keep the full run that already gates
+on the static checks, to catch entries that no longer match.
 
 ## Numba kernels
 

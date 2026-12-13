@@ -358,3 +358,77 @@ def test_direct():
     dsp.smooth(Z)
     dsp.smooth(Z)
 """
+
+
+SHARED = """
+import numpy as np
+import pytest
+
+from pkg import dsp
+
+Y = np.random.default_rng(3).standard_normal(1024)
+
+
+@pytest.fixture(scope="session")
+def ready():
+    return dsp.smooth(Y)
+
+
+@pytest.mark.xdist_group("a")
+def test_a(ready):
+    assert len(ready)
+
+
+@pytest.mark.xdist_group("b")
+def test_b(ready):
+    assert len(ready)
+"""
+
+
+@pytest.mark.parametrize("workers", [[], ["-n", "2", "--dist", "loadgroup"]])
+def test_a_session_fixture_set_up_in_every_worker_is_not_a_repeat(proj, workers):
+    """xdist sets a session fixture up once per worker; that is one run per worker, so
+    the verdict does not depend on how many workers there are."""
+    proj.makepyfile(test_shared=SHARED)
+    edit(proj, allow={KEY: "deliberate", SMALL: "tiny"})
+    res = proj.runpytest_subprocess(*workers, "-p", "no:cacheprovider")
+    res.assert_outcomes(passed=5)
+    assert res.ret == pytest.ExitCode.OK
+    calls = [
+        one
+        for path in (proj.path / ".pysayme").iterdir()
+        for one in trace.read(str(path))
+    ]
+    ready = sorted(c["scope"] for c in calls if "::ready" in c["scope"])
+    want = (
+        ["fixture:::ready@gw0", "fixture:::ready@gw1"]
+        if workers
+        else ["fixture:::ready"]
+    )
+    assert ready == want
+
+
+@pytest.mark.parametrize(
+    "select",
+    [
+        ["-k", "not test_twice"],
+        ["-n", "2", "-k", "not test_twice"],
+        ["-n", "2", "--splits", "2", "--group", "GROUP"],
+    ],
+    ids=["k", "xdist-k", "pytest-split"],
+)
+def test_a_partial_run_leaves_unseen_entries_as_notices(proj, select):
+    """An entry whose repeat comes from a test this run left out is not stale: the
+    run did not exercise it, and a full run still judges it."""
+    edit(proj, allow={KEY: "deliberate", SMALL: "tiny"})
+    seen = []
+    for group in ("1", "2") if "GROUP" in select else ("",):
+        args = [group if a == "GROUP" else a for a in select]
+        res = proj.runpytest_subprocess(*args, "-p", "no:cacheprovider")
+        assert res.ret == pytest.ExitCode.OK
+        res.stdout.no_fnmatch_line("*no longer match*")
+        seen += [line.strip() for line in res.outlines]
+    i = seen.index(
+        next(s for s in seen if s.startswith("not seen in this partial run"))
+    )
+    assert KEY in seen[i + 1 : i + 3]

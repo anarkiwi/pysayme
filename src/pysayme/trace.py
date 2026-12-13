@@ -1488,6 +1488,22 @@ def _output() -> str:
     return settings()["output"] + (f".{worker}" if worker else "")
 
 
+def _process() -> str:
+    """``@<worker>`` under xdist, else empty: a scope that every worker runs on its own,
+    such as collection or a session fixture, is a separate run in each worker."""
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    return f"@{worker}" if worker else ""
+
+
+def fixture_scope(fixturedef, request) -> str:
+    """The scope of one instance of a fixture wider than a test: its scope node, name and
+    parameter index, in this process. Each instance runs once wherever pytest puts it, so
+    its work is never a repeat of another instance's, whatever the order, split or
+    number of workers."""
+    param = f"[{request.param_index}]" if hasattr(request, "param") else ""
+    return f"fixture:{request.node.nodeid}::{fixturedef.argname}{param}{_process()}"
+
+
 def current() -> Trace | None:
     """The trace a pytest run is recording, if any."""
     return _TRACE
@@ -1549,7 +1565,7 @@ def _fixture_scopes():
             if trace is None or fixturedef.scope == "function":
                 return (yield)
             before = trace.scope
-            trace.scope = f"fixture:{fixturedef.argname}"
+            trace.scope = fixture_scope(fixturedef, request)
             try:
                 return (yield)
             finally:
@@ -1562,7 +1578,7 @@ def pytest_collectstart(collector) -> None:
     """Work done while a module is imported or parametrised has a scope of its own, so it is
     not one pseudo-run with every other import."""
     if _TRACE is not None:
-        _TRACE.scope = f"collect:{collector.nodeid}"
+        _TRACE.scope = f"collect:{collector.nodeid}{_process()}"
 
 
 def pytest_collection_finish(session) -> None:
