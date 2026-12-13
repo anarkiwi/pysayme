@@ -140,6 +140,17 @@ survive edits that only move lines. Dependencies are named from their package di
 on (`numpy/_core/numeric.py:232`), the standard library from its directory on
 (`ast.py:50`).
 
+### Which code is the project's
+
+A file is project code for every backend when `pysayme check` would check it: it lies
+under the `pyproject.toml`'s directory, under one of `[tool.pysayme]`'s `roots` (`["."]`
+by default), and no `exclude` glob matches its relative path (`trace.in_scope`). Test
+code (a `tests/` directory, `test_*.py`, `conftest.py`) is still told apart, as tests,
+whether or not a root names it. Anything else, such as `scripts/` outside the roots or a
+module a test writes under `/tmp`, is a dependency: its frames are not watched, and its
+allocations are charged to the project line that called into it. `PYSAYME_ROOTS` and
+`PYSAYME_EXCLUDE` (joined by `os.pathsep`) override the table.
+
 ### What a backend reads of a value
 
 Every backend looks at the arguments and returns of project code, `self` included, and

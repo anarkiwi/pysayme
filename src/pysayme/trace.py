@@ -72,6 +72,7 @@ import contextlib
 import dataclasses
 import decimal
 import enum
+import fnmatch
 import fractions
 import functools
 import glob
@@ -222,6 +223,50 @@ def use(pyproject) -> None:
     directory) from now on."""
     _SOURCE["pyproject"] = str(pyproject)
     settings.cache_clear()
+    project_scope.cache_clear()
+
+
+#: The variables a process's children take `project_scope` from: roots and exclude globs, each
+#: joined by ``os.pathsep``.
+ROOTS, EXCLUDE = "PYSAYME_ROOTS", "PYSAYME_EXCLUDE"
+
+
+@functools.cache
+def project_scope() -> tuple[tuple, tuple]:
+    """``(roots, exclude)`` of ``[tool.pysayme]``, as ``pysayme check`` reads them: the
+    project paths (``["."]`` by default) and the globs left out (a list, or a table's
+    keys), relative to the pyproject's directory. `ROOTS` and `EXCLUDE` override them.
+    """
+    table: dict = {}
+    pyproject = _SOURCE["pyproject"]
+    if os.path.isfile(pyproject):
+        with open(pyproject, "rb") as handle:
+            table = tomllib.load(handle).get("tool", {}).get("pysayme", {})
+    roots = os.environ.get(ROOTS)
+    exclude = os.environ.get(EXCLUDE)
+    found = roots.split(os.pathsep) if roots is not None else table.get("roots", ["."])
+    left = (
+        exclude.split(os.pathsep) if exclude is not None else table.get("exclude", [])
+    )
+    cleaned = tuple(
+        "" if one in (".", "./") else one.removeprefix("./").rstrip("/")
+        for one in found
+    )
+    return cleaned, tuple(one for one in left if one)
+
+
+def in_scope(rel: str) -> bool:
+    """Whether a file at `rel` (relative to the settings' base, `relative`) is the
+    project's for the facts backends: inside the base, matched by no ``exclude`` glob,
+    and under a root, or test code (`testing`), which the backends tell apart."""
+    if rel == ".." or rel.startswith("../"):
+        return False
+    roots, exclude = project_scope()
+    if any(fnmatch.fnmatch(rel, pattern) for pattern in exclude):
+        return False
+    return testing(rel) or any(
+        not root or rel == root or rel.startswith(root + "/") for root in roots
+    )
 
 
 @functools.cache

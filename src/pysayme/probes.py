@@ -264,6 +264,7 @@ class Watch(trace.Tool):
             rel = ""
             if trace.project_file(code.co_filename):
                 rel = trace.relative(code.co_filename, self.base)
+                rel = rel if trace.in_scope(rel) else ""
             self.files[code.co_filename] = rel
         return rel
 
