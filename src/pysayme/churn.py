@@ -100,6 +100,10 @@ ARRAY_MAX = ("distinct", "view_ratio")
 PROCESS_COUNTS = ("minor_faults", "major_faults", "rss_start", "rss_end", "rss_peak")
 #: Counts a ``retain`` record sums, and those it keeps the largest of.
 RETAIN_SUMS = ("calls", "held", "drag")
+#: The `measures` metrics that count events; every other one is in bytes.
+COUNT_METRICS = frozenset(
+    ("calls", "all_calls", "allocations", "count", "minor_faults", "major_faults")
+)
 #: The floor of the size a call's memory is compared with (`ratio`).
 RATIO_FLOOR = 1 << 16
 

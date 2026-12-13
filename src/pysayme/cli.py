@@ -101,6 +101,29 @@ def _churn(sub):
     d.add_argument(
         "--all", action="store_true", help="every measure, not only those that changed"
     )
+    t = verbs.add_parser(
+        "gate",
+        help="fail (exit 1) on measures that grew past the policy's limits between two "
+        "facts files, outside run-to-run noise (runs no test)",
+    )
+    t.add_argument("--policy", help="a TOML file of policy settings")
+    t.add_argument(
+        "--ratio", type=float, help=f"least growth ratio (default {policy.GATE_RATIO})"
+    )
+    t.add_argument(
+        "--min-bytes",
+        type=int,
+        help=f"least growth of a measure in bytes (default {policy.GATE_MIN_BYTES})",
+    )
+    t.add_argument(
+        "--min-count",
+        type=int,
+        help=f"least growth of a measure that counts (default {policy.GATE_MIN_COUNT})",
+    )
+    t.add_argument(
+        "--deltas", help="judge the delta rows churn diff wrote here, not two files"
+    )
+    t.add_argument("facts", nargs="*", help="the facts before and after (two files)")
     g = verbs.add_parser("collect", help="run the tests and write their memory facts")
     g.add_argument(
         "--repeat",
@@ -337,9 +360,9 @@ def _peak(a):
 
 
 def _churn_cmd(a):
-    return {"collect": _churn_collect, "diff": _churn_diff}.get(a.verb, _churn_report)(
-        a
-    )
+    return {
+        "collect": _churn_collect, "diff": _churn_diff, "gate": _churn_gate
+    }.get(a.verb, _churn_report)(a)  # fmt: skip
 
 
 def _backend(a, path):
@@ -428,6 +451,52 @@ def _churn_diff(a):
         file=sys.stderr,
     )  # fmt: skip
     return 0
+
+
+def _churn_gate(a):
+    """``pysayme churn gate A B`` (or ``--deltas``): the regressions among the deltas
+    (`policy.regressions`); exit 1 on any, 2 without facts or deltas to judge."""
+    rules = policy.read_policy(a.policy).but(
+        gate_ratio=a.ratio, gate_min_bytes=a.min_bytes, gate_min_count=a.min_count
+    )
+    if a.deltas and not a.facts:
+        with open(a.deltas, encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+    elif len(a.facts) == 2 and not a.deltas:
+        before, after = (churn.load(one) for one in a.facts)
+        if not before.headers or not after.headers:
+            missing = a.facts[0] if not before.headers else a.facts[1]
+            print(f"pysayme: no facts in {missing}", file=sys.stderr)
+            return 2
+        rows = churn.diff(before, after)
+    else:
+        print("pysayme: churn gate takes two facts files or --deltas", file=sys.stderr)
+        return 2
+    found = policy.regressions(rows, rules)
+
+    def shown(metric, n):
+        return (
+            "-" if n is None else str(n) if metric in churn.COUNT_METRICS else _size(n)
+        )
+
+    for r in found:
+        grown = "new" if r["ratio"] is None else f"{r['ratio']:.2f}x"
+        noise = (
+            "" if r["noise"] is None else f", noise {shown(r['metric'], r['noise'])}"
+        )
+        print(
+            f"  {r['key']} {r['metric']}: {shown(r['metric'], r['a'])} -> "
+            f"{shown(r['metric'], r['b'])} (+{shown(r['metric'], r['delta'])}, {grown}"
+            f"{noise}; limits {r['limit_ratio']:g}x and "
+            f"{shown(r['metric'], r['limit_floor'])})"
+        )
+    known = any(r["noise"] is not None for r in rows)
+    print(
+        f"pysayme: {len(found)} regressions among {len(rows)} deltas"
+        + ("" if known else " (no noise estimate: churn collect --repeat 2 makes one)"),
+        file=sys.stderr,
+    )
+    return 1 if found else 0
 
 
 def _churn_report(a):
