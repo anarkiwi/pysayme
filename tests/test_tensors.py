@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from conftest import collect, write_tree
-from pysayme import arraylike, arrays, churn, probes
+from pysayme import arraylike, arrays, churn, copies, probes, tensorcopies
 
 
 class Fake:
@@ -124,11 +124,32 @@ def test_churn_reads_facts_without_device_fields():
 def test_torch_is_found_only_once_imported(monkeypatch):
     monkeypatch.setattr(arraylike, "_TENSOR", {})
     monkeypatch.delitem(sys.modules, "torch", raising=False)
-    assert arraylike.tensor_type() is None
+    assert arraylike.tensor_type() is None and tensorcopies.callables() == {}
     monkeypatch.setitem(sys.modules, "torch", type(sys)("torch"))  # still importing
     assert arraylike.tensor_type() is None
     monkeypatch.delitem(sys.modules, "numba.core.dispatcher", raising=False)
     assert arraylike.numba_dispatcher() is None
+
+
+def test_directions_between_devices():
+    assert tensorcopies.direction("cpu", "cpu") == "same"
+    assert tensorcopies.direction("cpu", "cuda:0") == "h2d"
+    assert tensorcopies.direction("cuda:0", "cpu") == "d2h"
+    assert tensorcopies.direction("cuda:0", "cuda:1") == "same"
+    assert tensorcopies.direction("cuda:0", "mps") == "d2d"
+
+
+def test_call_arguments_are_read_again_only_when_plain():
+    assert copies.arguments("x.to(torch.float32, copy=True)")[1]["copy"] is not None
+    args, keywords = copies.arguments("x.to(pick(), **more)")
+    assert args == [copies.UNREAD] and keywords["**"] is copies.UNREAD
+    assert copies.arguments("not a call") is copies.UNREAD
+    assert copies.arguments("x.to(") is copies.UNREAD
+    frame = sys._getframe()
+    assert copies._evaluated(copies.UNREAD, frame)[0] == [tensorcopies.UNREAD]
+    found = copies.arguments("f(np, missing, k=missing)")
+    got = copies._evaluated(found, frame)
+    assert got[0] == [np, tensorcopies.UNREAD, tensorcopies.UNREAD]
 
 
 # -- torch, where installed ------------------------------------------------------------------
@@ -172,6 +193,32 @@ def test_torch_views_that_alone_keep_their_storage_are_retained(tmp_path):
     assert got[("m.py:head", "")]["root"] == 8 << 14
     assert got[("m.py:shared", "")]["held"] == 0
     assert arrays.root_bytes(alone) == 8 << 14
+
+
+def test_torch_copies_are_worked_out_from_what_they_ask(tmp_path):
+    torch = pytest.importorskip("torch")
+    x = torch.ones(1024, dtype=torch.float64)
+    event = tensorcopies.event
+    assert event("Tensor.to", x, [torch.float32], {}) == {
+        "from": "<f8", "to": "<f4", "direction": "same", "bytes": 4096
+    }  # fmt: skip
+    assert event("Tensor.to", x, [torch.float64], {})["bytes"] == 0
+    assert event("Tensor.to", x, ["cpu"], {})["bytes"] == 0
+    assert event("Tensor.to", x, [], {"device": "cuda"})["direction"] == "h2d"
+    assert event("Tensor.to", x, [x], {"copy": True})["bytes"] == 8192
+    assert event("Tensor.to", x, [tensorcopies.UNREAD], {})["to"] == "?"
+    assert event("Tensor.clone", x, [], {})["bytes"] == 8192
+    assert event("Tensor.contiguous", x, [], {})["bytes"] == 0
+    assert event("Tensor.contiguous", x.reshape(32, 32).T, [], {})["bytes"] == 8192
+    assert event("Tensor.cpu", x, [], {})["bytes"] == 0
+    assert event("Tensor.half", x, [], {})["to"] == "<f2"
+    assert event("Tensor.numpy", x, [], {})["bytes"] == 0
+    assert event("torch.from_numpy", np.ones(4), [], {})["bytes"] == 0
+    assert event("torch.tensor", np.ones(4), [], {})["bytes"] == 32
+    assert event("torch.tensor", [1.0, 2.0], [], {})["to"] == "?"
+    assert event("torch.as_tensor", np.ones(4), [torch.float32], {})["bytes"] == 16
+    assert set(tensorcopies.callables().values()) >= {("Tensor.to", torch.Tensor.to)}
+    del tmp_path
 
 
 TORCH = {
@@ -224,7 +271,7 @@ TORCH = {
 }
 
 
-@pytest.mark.parametrize("backend", ["arrays", "probes"])
+@pytest.mark.parametrize("backend", ["arrays", "copies", "probes"])
 def test_torch_tensors_under_the_backends(tmp_path, backend):
     pytest.importorskip("torch")
     write_tree(tmp_path, TORCH)
@@ -237,6 +284,12 @@ def test_torch_tensors_under_the_backends(tmp_path, backend):
         assert rows["proj.py:wide"]["fits"] == "<f4"
         assert rows["proj.py:wide"]["device"] == "cpu"
         assert facts.retained[("proj.py:head", "")]["held"] >= 1
+    elif backend == "copies":
+        by = {c["callable"]: c for c in facts.copies.values()}
+        assert by["Tensor.to"]["to"] == "<f4" and by["Tensor.to"]["copied"] == 16384
+        assert by["Tensor.clone"]["copied"] == 16384
+        assert by["Tensor.contiguous"]["copied"] == 0
+        assert by["Tensor.to"]["bytes_from"] == "shape"
     else:
         assert {r["func"] for r in facts.probes} >= {"proj.py:wide"}, facts.skipped
 

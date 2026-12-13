@@ -601,6 +601,8 @@ class Facts:
             }  # fmt: skip
         for k in ("calls", "copied", "none"):
             got[k] += record[k]
+        for k in ("direction", "bytes_from"):  # older facts have neither
+            got[k] = _joined(got.get(k, ""), record.get(k, ""))
         got["bytes"].merge(Histogram.from_json(record["bytes"]))
         for test, size in record["tests"].items():
             got["tests"][test] = got["tests"].get(test, 0) + size
