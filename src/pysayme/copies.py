@@ -32,14 +32,13 @@ import collections
 import linecache
 import sys
 import threading
-import tracemalloc
 
 import numpy as np
 
 from . import __version__, churn, trace
 from .arraylike import isa
 from .allocs import top_tests
-from .peak import _Names
+from .peak import Guard, _is_tracing, _Names, _start, _stop, _traced
 
 ENV = "PYSAYME_COPIES"
 BACKEND = "copies"
@@ -176,6 +175,25 @@ class Watch(trace.Tool):
         self.dtypes: dict = {}  # (id(code), offset) -> the compiled dtype argument
         self.keys: dict = {}  # (filename, lineno) -> line key
         self.started = False  # whether `start` started tracemalloc
+        self.guard = Guard(self)
+
+    @property
+    def scope(self) -> str:
+        return self.facts.scope
+
+    def lost(self) -> None:
+        """A test stopped tracing or cleared its traces: no open call can be measured."""
+        self.open = []
+
+    def fold(self) -> None:
+        """A test resets the peak: nothing here reads it."""
+
+    def resume(self) -> None:
+        """Between tests: tracing a test stopped starts again, and no call is open."""
+        self.guard.resume()
+        self.open = []
+        if not _is_tracing():
+            _start(1)
 
     def called(self, code, offset, function, arg0):
         if _ident() != _MAIN:
@@ -187,7 +205,7 @@ class Watch(trace.Tool):
             watched = _WATCHED.get(id(function))
         except TypeError:  # pragma: no cover - id() takes anything
             return None
-        if watched is None or not tracemalloc.is_tracing():
+        if watched is None or not _is_tracing():
             return None
         name, at = watched
         frame = _frame(1)
@@ -199,7 +217,7 @@ class Watch(trace.Tool):
             line = churn.line_key(code.co_filename, lineno, f"{rel}:{lineno}")
             self.keys[(code.co_filename, lineno)] = line
         key = (line, f"{rel}:{code.co_qualname}", name, source, target)
-        self.open.append((id(code), offset, key, tracemalloc.get_traced_memory()[0]))
+        self.open.append((id(code), offset, key, _traced()[0]))
         return None
 
     def _target(self, code, offset, at, frame, arg0, source) -> str:
@@ -224,8 +242,8 @@ class Watch(trace.Tool):
         if code_id != id(code) or at != offset:
             return None
         self.open.pop()
-        if tracemalloc.is_tracing():
-            self.facts.add(key, tracemalloc.get_traced_memory()[0] - held)
+        if _is_tracing():
+            self.facts.add(key, _traced()[0] - held)
         return None
 
     def raised(self, code, offset, _function, _arg0):
@@ -233,9 +251,10 @@ class Watch(trace.Tool):
             self.open.pop()
 
     def start(self) -> bool:
-        self.started = not tracemalloc.is_tracing()
+        self.started = not _is_tracing()
         if self.started:
-            tracemalloc.start(1)
+            _start(1)
+        self.guard.install()
         events = sys.monitoring.events
         self.tool = trace.watch(
             "pysayme.copies",
@@ -247,8 +266,9 @@ class Watch(trace.Tool):
     def stop(self) -> None:
         """Give the tool id back, and stop ``tracemalloc`` if `start` started it."""
         super().stop()
-        if self.started and tracemalloc.is_tracing():
-            tracemalloc.stop()
+        self.guard.uninstall()
+        if self.started and _is_tracing():
+            _stop()
         self.started = False
 
 
@@ -266,14 +286,13 @@ class Plugin:
     def pytest_runtest_setup(self, item):
         self.count += 1
         self.watch.facts.scope = item.nodeid
-        self.watch.open = []
-        if not tracemalloc.is_tracing():  # a test stopped it
-            tracemalloc.start(1)
+        self.watch.resume()
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         self.watch.stop()
         if self.count:  # not an xdist controller: its workers ran the tests
-            churn.append(self.path, self.watch.facts.records(__version__))
+            lines = self.watch.facts.records(__version__) + self.watch.guard.lines()
+            churn.append(self.path, lines)
 
 
 def pytest_configure(config):
