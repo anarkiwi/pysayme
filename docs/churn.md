@@ -81,7 +81,9 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   to the line that made the call. `--no-focus` skips the reruns.
 - **`churn collect`** runs the tests with one backend and writes facts only. Without
   `--append` it starts the file afresh. `--native` records native stacks (memray);
-  `--keep-captures DIR` keeps memray's capture files.
+  `--keep-captures DIR` keeps memray's capture files. The worker processes tests start
+  write facts too ([Worker processes](#worker-processes)); `--no-children` (or
+  `PYSAYME_CHILDREN=0`) measures the test processes alone.
 - **`churn report`** applies the policy to facts files, merged. It prints the peak
   sections if `tracemalloc` facts are present, the churn sections if memray facts are,
   the returned-array sections if `arrays` facts are, the probe sections if `probes`
@@ -122,6 +124,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
 | `probe_skip` | `probes` | a test not probed, and why: `failed` or `skipped` when observed, `died`, `unstable` (two observed runs returned in a different order), or `threads` (forking was unsafe; `threads` holds the count of `native` threads and the names of the `python` ones started since the first test) |
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
+| `process` (worker) | `tracemalloc`, memray, `arrays`, `copies`, `process` | one worker process a test started: the test's id (`test`), its `pid`, its `parent` pid, how it started (`start`: `spawn` or `fork`), the `backend`, and the counters above over its life |
 | `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), the eight tests with the most bytes, `direction` (`same`, `h2d`, `d2h` or `d2d`) and, for torch's calls, `bytes_from: "shape"` |
 | `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
 
@@ -339,6 +342,12 @@ whole process's, every thread's; each xdist worker writes its own.
   from 128 kB at first, a threshold glibc raises as such blocks are freed. With another C
   library, or glibc before 2.33, `malloc` is `absent`.
 
+Each test's record also has `getrusage(RUSAGE_CHILDREN)`: `children_minor_faults` and
+`children_major_faults`, the faults of the child processes that ended and were waited for
+during the test, and `children_maxrss`, the largest resident high-water mark of any child
+waited for so far in the session (the kernel keeps one maximum, not one per test). A worker
+still running at the end of its test is counted in the test that waits for it.
+
 `Facts.process_tests()` joins each test's counters with the memray backend's `test`
 record of the same test id, when both were loaded.
 
@@ -375,6 +384,41 @@ written as a `tracemalloc` record.
 
 The line key is the memray backend's, so `Facts.copy_lines()` joins each line with the heap
 volume memray charged to it, when both were loaded.
+
+### Worker processes
+
+The `tracemalloc`, memray, `arrays`, `copies` and `process` backends follow the processes a
+test starts: a torch `DataLoader`'s workers, a `multiprocessing` pool, a
+`ProcessPoolExecutor`, a `subprocess` running Python (`pysayme.workers`). The probes
+backend does not: it forks its own children.
+- **Spawned** (the `spawn` and `forkserver` start methods, `subprocess`): while a test runs,
+  `PYSAYME_CHILD` names the backend, the facts file and the test, and `PYTHONPATH` starts
+  with `pysayme/_child`, whose `sitecustomize.py` (the bootstrap `trace-children` uses)
+  starts the backend before the child imports anything else.
+- **Forked** (the `fork` start method, `DataLoader`'s default on Linux): an
+  `os.register_at_fork` hook starts the collection in the child from the parent's watch as
+  it was at the fork, its records dropped. memray cannot start a second tracker in a
+  forked child, so the test's tracker follows the fork (memray's `follow_fork`), and the
+  child's capture, as far as it got by the end of the test, is folded into facts of their
+  own after the test.
+
+Each worker appends, as it exits, its own `run` header, its backend's records scoped to the
+test that started it, and a `process` record naming its `parent` pid. `Facts.workers`
+holds those records, apart from the tests' own. `churn collect` counts them.
+
+Limits:
+- A worker writes as it exits normally, or through `multiprocessing`'s finalizers (its
+  workers leave through `os._exit`). One that is killed (`Pool.terminate`, which `with
+  Pool(...)` calls on exit, a `DataLoader` worker killed after a timeout) or calls
+  `os._exit` itself writes nothing.
+- A persistent worker (`persistent_workers=True`, a pool kept by a fixture) is scoped to
+  the test that started it, though it works for later tests too.
+- Every spawned Python interpreter imports pysayme and its backend first, which adds about
+  a second to each. A worker whose interpreter cannot import pysayme runs unmeasured.
+- The arrays, copies and survey watches see the worker's main thread only, as in the test
+  process.
+- memray prints `Invalid record type` for a forked child's capture cut off by the end of
+  the test; what was read is kept.
 
 ### Joining the two
 

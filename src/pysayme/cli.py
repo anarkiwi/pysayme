@@ -27,6 +27,7 @@ from . import (
     sources,
     trace,
     vectorize,
+    workers,
 )
 from .config import load_config
 
@@ -154,6 +155,12 @@ def _churn(sub):
         help="tracemalloc: the smallest excess a call record is kept for; arrays: "
         f"the smallest array measured (default {arrays.MIN_BYTES}); probes: the "
         f"smallest array probed (default {probes.MIN_BYTES})",
+    )
+    g.add_argument(
+        "--no-children",
+        action="store_true",
+        help="measure the test processes alone, not the worker processes tests start "
+        "(DataLoader, multiprocessing; PYSAYME_CHILDREN=0)",
     )
     g.add_argument("--native", action="store_true", help="memray: native stacks too")
     g.add_argument("--keep-captures", help="memray: keep each test's capture here")
@@ -369,6 +376,8 @@ def _backend(a, path):
     """The environment and plugin that run backend `a.backend` into the facts at `path`."""
     env = {**os.environ}
     path = os.path.abspath(path)
+    if a.no_children:
+        env[workers.FOLLOW] = "0"
     if a.backend == "memray":
         env[allocs.ENV] = path
         if a.native:
@@ -421,7 +430,8 @@ def _churn_collect(a):
         f"pysayme: {a.facts}: {len(facts.headers)} processes, {len(facts.funcs)} "
         f"functions surveyed, {len(facts.sites)} allocation sites, {len(facts.tests)} "
         f"tests, {len(facts.arrays)} returned arrays, {len(facts.probes)} probes, "
-        f"{len(facts.copies)} copy sites, {len(facts.noise)} noisy measures over "
+        f"{len(facts.copies)} copy sites, {len(facts.workers)} worker processes, "
+        f"{len(facts.noise)} noisy measures over "
         f"{facts.noise_runs} runs (pytest exited {done.returncode})"
     )
     return 0 if facts.headers else 2
