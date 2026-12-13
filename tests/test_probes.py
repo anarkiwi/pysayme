@@ -119,6 +119,18 @@ def test_the_policy_reports_void_partial_and_precision(probed, capsys):
     assert "  tests/test_proj.py::test_fails: failed" in text
 
 
+def test_the_sensitivity_verdict_of_a_probed_run(probed):
+    found, _, notes = policy.sensitivity_verdict(
+        churn.load(probed), policy.Policy(probes_min_bytes=4096)
+    )
+    assert "void:proj.py:unused" in found
+    assert "partial:proj.py:spectrum -> axis 0 second half" in found
+    assert "partial:proj.py:spectrum -> axis 0 first half" not in found
+    assert "[precision:proj.py:smooth -> float64:float32]" in notes
+    assert not any(k.startswith(("precision:", "void:proj.py:spectrum")) for k in found)
+    assert not any("dither" in k for k in found)
+
+
 def test_perturb_changes_only_what_it_may():
     a = np.arange(8.0).reshape(2, 4)
     assert probes.perturb(a, "half:1:hi@nan")

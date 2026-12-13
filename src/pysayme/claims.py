@@ -14,7 +14,12 @@ from packaging.version import InvalidVersion, Version
 
 from . import config, extract, sources
 from .behaviour import importable
+from .policy import KEYS as _FACT_KEYS
 from .trace import REPEAT
+
+#: Prefixes of the keys a run judges rather than the code: a traced run's repeats, and the
+#: memory facts' verdicts (`pysayme.policy.verdict`).
+JUDGED = (REPEAT,) + tuple(p for ps in _FACT_KEYS.values() for p in ps)
 
 CLAIMS = ("downstream", "optional-extra", "parity", "reference")
 KEYS = frozenset(("reason", "claim", "until"))
@@ -25,6 +30,11 @@ def repeat(key):
     """Whether allowlist `key` names computation a traced run repeated
     (``repeat:path:qualname -> op``) rather than duplicated code."""
     return key.startswith(REPEAT)
+
+
+def judged(key):
+    """Whether allowlist `key` names what a run judged (`JUDGED`), not duplicated code."""
+    return key.startswith(JUDGED)
 
 
 def reason(entry):
@@ -58,8 +68,9 @@ def malformed(entry, key=""):
 
 def _claimed(claim, key):
     """Why `claim` cannot be made of `key`, or None."""
-    if repeat(key):
-        return f"claim {claim!r} cannot apply to a {REPEAT} key; give only a reason"
+    if judged(key):
+        prefix = key.partition(":")[0] + ":"
+        return f"claim {claim!r} cannot apply to a {prefix} key; give only a reason"
     if claim not in CLAIMS:
         return f"unknown claim {claim!r}; use one of {', '.join(CLAIMS)}"
     return None
@@ -103,7 +114,7 @@ class Verifier:
         out = []
         if entry.get("until") is not None:
             out += self._until(Requirement(entry["until"]))
-        claim = None if repeat(key) else entry.get("claim")
+        claim = None if judged(key) else entry.get("claim")
         if found and claim in ("downstream", "optional-extra"):
             out += self._dependency(key, claim)
         elif found and claim == "reference":

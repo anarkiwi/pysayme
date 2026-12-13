@@ -458,7 +458,23 @@ def _churn_report(a):
         _process_notes(facts, rules)
     if "copies" in backends:
         _copy_notes(facts, rules)
+    if policy.judged_keys(facts):
+        _verdict_notes(facts, rules)
     return 0
+
+
+def _verdict_notes(facts, rules):
+    """The findings a gate fails on (`gate.check_facts`), with their allowlist keys, and
+    the verdicts' notes."""
+    found, _, notes = policy.verdict(facts, rules)
+    print(
+        f"\npysayme: {len(found)} findings a gate fails on (gate.check_facts; each key "
+        "in brackets, for [tool.pysayme.allow]):"
+    )
+    for line in sorted(found.values()):
+        print(f"  {line}")
+    if notes:
+        print("\n" + notes)
 
 
 def _share(x):

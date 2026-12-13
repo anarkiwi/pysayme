@@ -153,6 +153,11 @@ def line_key(filename: str, lineno: int, shown: str) -> str:
     return f"{shown}#{digest}"
 
 
+def mb(n) -> str:
+    """Bytes as megabytes, or kilobytes under 0.1 MB."""
+    return f"{n / 1e6:.1f} MB" if abs(n) >= 1e5 else f"{n / 1e3:.0f} kB"
+
+
 def bucket(n: int) -> int:
     """The input-size bucket of `n` bytes: 0 for none, else ``bit_length`` (powers of 2)."""
     return int(n).bit_length() if n > 0 else 0
