@@ -131,3 +131,23 @@ def test_churn_report_judges_a_saved_facts_file(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "proj.py:planned:" in out and "one-time costs" not in out
     assert main(["churn", "report", str(tmp_path / "none.jsonl")]) == 2
+
+
+@pytest.mark.parametrize(
+    "text, settings",
+    [
+        (
+            "probes-min-bytes = 10\nprobes-top = 2\n",
+            {"probes_min_bytes": 10, "probes_top": 2},
+        ),
+        (
+            "copies-min-bytes = 10\ncopies-top = 2\n",
+            {"copies_min_bytes": 10, "copies_top": 2},
+        ),
+    ],
+)
+def test_a_policy_file_names_each_backend_s_settings(tmp_path, text, settings):
+    path = tmp_path / "p.toml"
+    path.write_text(text)
+    rules = policy.read_policy(path)
+    assert {k: getattr(rules, k) for k in settings} == settings

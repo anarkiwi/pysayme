@@ -91,6 +91,7 @@ pysayme churn collect --backend memray --facts f.jsonl -- -n 4 tests  # every al
 pysayme churn collect --backend arrays --append --facts f.jsonl -- -n 4 tests  # returned arrays
 pysayme churn collect --backend probes --append --facts f.jsonl -- -n 4 tests  # change them, watch
 pysayme churn collect --backend process --append --facts f.jsonl -- -n 4 tests # faults, RSS, arena
+pysayme churn collect --backend copies --append --facts f.jsonl -- -n 4 tests  # copies, conversions
 pysayme churn report f.jsonl --policy p.toml  # judge saved facts with your own settings
 ```
 
@@ -110,7 +111,9 @@ keep a larger buffer alive, and the arrays that repeat the values of one still l
 array at a time (filled, half filled, rounded to `float32`), and records whether anything
 project code returned afterwards, or the test's outcome, changed.
 `churn collect --backend process` records each test's page faults, resident high-water
-mark and glibc malloc arena.
+mark and glibc malloc arena. `churn collect --backend copies` records the bytes numpy's
+copying and converting calls (`astype`, `copy`, `asarray`, ...) left held, and the dtypes
+they converted between, by project line.
 
 Each backend writes a facts file. `churn report` judges the facts with the default policy, whose
 settings a TOML file overrides, and `pysayme.churn.load` reads them for a policy of your

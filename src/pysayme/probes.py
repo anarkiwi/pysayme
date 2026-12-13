@@ -238,7 +238,7 @@ def perturb(value: np.ndarray, probe: str) -> bool:
 # -- the watch -------------------------------------------------------------------------------
 
 
-class Watch:
+class Watch(trace.Tool):
     """``PY_RETURN`` of project code: every value returned is digested, the arrays returned
     to project callers are noted (the candidates), and given a `target` ``(func, index,
     probe)``, the target's returns are changed."""
@@ -306,10 +306,6 @@ class Watch:
         events = sys.monitoring.events
         self.tool = trace.watch("pysayme.probes", {events.PY_RETURN: self.returned})
         return self.tool is not None
-
-    def stop(self) -> None:
-        trace.release_tool(self.tool)
-        self.tool = None
 
 
 def _own(frame, code, value) -> bool:

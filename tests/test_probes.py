@@ -310,10 +310,3 @@ def test_the_watch_notes_candidates_and_changes_its_target(here):
     finally:
         target.stop()
     assert target.applied == 1 and not target.candidates
-
-
-def test_a_policy_file_names_the_probe_settings(tmp_path):
-    path = tmp_path / "p.toml"
-    path.write_text("probes-min-bytes = 10\nprobes-top = 2\n")
-    rules = policy.read_policy(path)
-    assert (rules.probes_min_bytes, rules.probes_top) == (10, 2)
