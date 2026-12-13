@@ -39,7 +39,6 @@ from __future__ import annotations
 # pylint: disable=too-many-instance-attributes
 
 import collections
-import os
 import sys
 import threading
 import types
@@ -473,16 +472,9 @@ class Watch:
         return None
 
     def start(self) -> bool:
-        self.tool = trace.claim_tool("pysayme.arrays")
-        if self.tool is None:
-            return False
-        monitoring = sys.monitoring
-        monitoring.register_callback(
-            self.tool, monitoring.events.PY_RETURN, self.returned
-        )
-        monitoring.set_events(self.tool, monitoring.events.PY_RETURN)
-        monitoring.restart_events()
-        return True
+        events = sys.monitoring.events
+        self.tool = trace.watch("pysayme.arrays", {events.PY_RETURN: self.returned})
+        return self.tool is not None
 
     def stop(self) -> None:
         trace.release_tool(self.tool)
@@ -513,7 +505,4 @@ class Plugin:
 
 
 def pytest_configure(config):
-    path = os.environ.get(ENV)
-    if path:
-        floor = int(os.environ.get(ENV + "_MIN_BYTES", MIN_BYTES))
-        config.pluginmanager.register(Plugin(path, floor), "pysayme-arrays")
+    churn.configure(config, ENV, MIN_BYTES, Plugin, "pysayme-arrays")

@@ -89,6 +89,7 @@ pysayme peak -- -n 4 tests                 # rank calls by peak memory, name the
 pysayme peak --facts f.jsonl -- -n 4 tests # ... and keep the facts it was judged on
 pysayme churn collect --backend memray --facts f.jsonl -- -n 4 tests  # every allocation (pysayme[churn])
 pysayme churn collect --backend arrays --append --facts f.jsonl -- -n 4 tests  # returned arrays
+pysayme churn collect --backend probes --append --facts f.jsonl -- -n 4 tests  # change them, watch
 pysayme churn report f.jsonl --policy p.toml  # judge saved facts with your own settings
 ```
 
@@ -104,6 +105,9 @@ its peak, inside dependencies too. `churn collect --backend memray` (needs the
 `churn collect --backend arrays` measures the arrays project functions return: the
 narrowest dtype that holds their values, the axes they repeat along, the views that alone
 keep a larger buffer alive, and the arrays that repeat the values of one still live.
+`churn collect --backend probes` reruns each test in forked children, changing one returned
+array at a time (filled, half filled, rounded to `float32`), and records whether anything
+project code returned afterwards, or the test's outcome, changed.
 
 Each backend writes a facts file. `churn report` judges the facts with the default policy, whose
 settings a TOML file overrides, and `pysayme.churn.load` reads them for a policy of your

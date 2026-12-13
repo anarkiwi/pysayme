@@ -521,6 +521,23 @@ def release_tool(tool: int | None) -> None:
         monitoring.free_tool_id(tool)
 
 
+def watch(name: str, callbacks: dict) -> int | None:
+    """A tool id claimed under `name` with `callbacks` (``event -> callable``) registered
+    and their events on; None when no id is free. `release_tool` undoes it."""
+    tool = claim_tool(name)
+    if tool is None:
+        return None
+    monitoring = sys.monitoring
+    events = 0
+    for event, callback in callbacks.items():
+        monitoring.register_callback(tool, event, callback)
+        events |= event
+    monitoring.set_events(tool, events)
+    # Code a disabled event left silent under an earlier watch reports again.
+    monitoring.restart_events()
+    return tool
+
+
 def sole_counts() -> tuple[int, int]:
     """The reference counts a reader of a frame's ``f_locals`` sees for an array only that
     frame's locals hold, and for the buffer only such a view holds. Measured, with the loop

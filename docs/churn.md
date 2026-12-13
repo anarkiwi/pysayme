@@ -19,7 +19,8 @@ they find.
 
 Each has its own backend, and both write to the same facts file. A third backend,
 `arrays`, measures what project functions return: how wide their arrays are for the values
-they hold, and whether they repeat memory already held.
+they hold, and whether they repeat memory already held. A fourth, `probes`, changes a
+returned array and records what changed downstream.
 
 | Metric | `tracemalloc` backend (`peak`) | memray backend (`pysayme[churn]`) |
 |---|---|---|
@@ -51,6 +52,9 @@ pysayme churn collect --backend tracemalloc --append --facts f.jsonl -- -n 4 tes
 pysayme churn collect --backend arrays --append --facts f.jsonl -- -n 4 tests
 ```
 ```bash
+pysayme churn collect --backend probes --append --facts f.jsonl -- -n 4 tests
+```
+```bash
 pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no test
 ```
 
@@ -64,7 +68,8 @@ pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no t
   `--keep-captures DIR` keeps memray's capture files.
 - **`churn report`** applies the policy to facts files, merged. It prints the peak
   sections if `tracemalloc` facts are present, the churn sections if memray facts are,
-  and the returned-array sections if `arrays` facts are.
+  the returned-array sections if `arrays` facts are, and the probe sections if `probes`
+  facts are.
 
 memray is an optional dependency: `pip install 'pysayme[churn]'` (Linux and macOS).
 Under pytest-xdist each worker appends its own records to the file, under a lock.
@@ -86,6 +91,8 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `test` | memray | one test: whether it was tracked, its volume, mapped bytes, allocations, peak and bytes left allocated |
 | `array` | `arrays` | one function, return position and dtype in one process: calls, a histogram of bytes, `fits`, `min`, `max`, `nonfinite`, `distinct`, `inherited`, `constant`, `axes`, `views`, `view_ratio`, and the eight tests that returned the most bytes |
 | `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
+| `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
+| `probe_skip` | `probes` | a test not probed, and why: `failed` when observed, `died`, or `unstable` (two observed runs returned in a different order) |
 | `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
 
 The fields, in short:
@@ -178,6 +185,33 @@ measured:
 Comparing and digesting arrays allocates and takes time, so this backend runs in its own
 pass, never with the `tracemalloc` or memray backends.
 
+### How the probes backend changes arrays
+
+Each test is first run in forked children, then as usual. The children fork after
+collection and after the test's session and module fixtures are set up, so nothing a probe
+does reaches the run that counts. One child observes the test: `sys.monitoring` digests
+every value project code returns, in order. A float is digested twice: in full, and in a
+`decisions` digest that keeps only its dtype and shape, so a change to floats alone shows
+apart from a change to an index, a count, a mask or a shape. The arrays of at least 64 kB
+(`--min-bytes`) that a project function returned, as its own memory, to a project caller
+are candidates. A test whose observed run failed is not probed.
+
+Up to six candidates a test, the largest first, each in at most two tests, are probed. A
+second observed run finds the functions whose digests differ run to run; they are left
+out of every comparison, and a test whose returns come in another order is not probed.
+Each probe is a child of its own, in which the target's return is changed in place:
+- **Whole** (`void`): filled with NaN, then zero, then a huge finite value, then a comb
+  (huge every seventh element, zero between), each while the last left the run as
+  observed. NaN alone is not enough: it makes every comparison false, so a threshold that
+  was false anyway holds. The comb defeats a test of a peak against the median.
+- **Halves** (`halves`): the first or second half along each of the first three axes,
+  with the same fills.
+- **Rounded** (`round`): a `float64` through `float32`, a `complex128` through
+  `complex64`.
+
+The header lists the fills used. Each verdict is what one test showed; the policy asks for
+it in every test the array was probed in.
+
 ### Joining the two
 
 `Facts.functions()` joins memray's `volume` records with the survey's `totals`, of the
@@ -217,6 +251,8 @@ include-test-lines = false
 arrays-min-bytes = 1048576     # returned arrays: least bytes named
 arrays-top = 10                # returned arrays: rows per section; 0 for all
 arrays-retain-ratio = 4        # retention: least buffer-to-views ratio named
+probes-min-bytes = 65536       # probes: least bytes an array named holds
+probes-top = 10                # probes: rows per section; 0 for all
 ```
 
 The peak rules:
@@ -249,6 +285,15 @@ The returned-array rules, each over arrays of at least `arrays-min-bytes`, large
 - **Replicas:** a return repeated a live array another call returned, in other memory.
 - **Retained buffers:** views that were found to be the only holders of a buffer at least
   `arrays-retain-ratio` times their size.
+
+The probe rules, each over arrays of at least `probes-min-bytes`, largest first, and
+only where something project code returned after the array could have changed:
+- **Changed nothing:** under every fill, every value returned downstream and the outcome
+  were the same, in every test the array was probed in.
+- **Half unread:** the same, for one half along an axis.
+- **Precision the tests do not ask for:** rounded, every non-float value downstream and
+  the outcome were the same in every test. The tests are the only oracle here, so this may
+  be their blind spot rather than the code's waste.
 
 These are advice: `churn report` exits 0 whatever they find.
 
