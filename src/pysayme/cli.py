@@ -17,6 +17,7 @@ from . import (
     allocs,
     arrays,
     churn,
+    copies,
     gate,
     peak,
     policy,
@@ -93,14 +94,15 @@ def _churn(sub):
     g = verbs.add_parser("collect", help="run the tests and write their memory facts")
     g.add_argument(
         "--backend",
-        choices=("tracemalloc", "memray", "arrays", "probes", "process"),
+        choices=("tracemalloc", "memray", "arrays", "probes", "process", "copies"),
         default="tracemalloc",
         help="tracemalloc: each call's peak (the peak survey); memray: every "
         "allocation's volume and lifetime, by line (needs pysayme[churn]); arrays: "
         "what the arrays project functions return hold (dtype, values, views, "
         "replicas); probes: what changing a returned array changes downstream (each "
         "test rerun in forked children); process: each test's page faults, resident "
-        "high-water mark and malloc arena",
+        "high-water mark and malloc arena; copies: the bytes numpy's copying and "
+        "converting calls left held, and their dtypes, by project line",
     )
     g.add_argument("--facts", required=True, help="the facts file to write")
     g.add_argument(
@@ -340,9 +342,10 @@ def _churn_collect(a):
             module.MIN_BYTES if a.min_bytes is None else a.min_bytes
         )
         plugin = module.__name__
-    elif a.backend == "process":
-        env[process.ENV] = os.path.abspath(a.facts)
-        plugin = process.__name__
+    elif a.backend in ("process", "copies"):
+        module = process if a.backend == "process" else copies
+        env[module.ENV] = os.path.abspath(a.facts)
+        plugin = module.__name__
     else:
         env.update(
             {
@@ -364,7 +367,8 @@ def _churn_collect(a):
     print(
         f"pysayme: {a.facts}: {len(facts.headers)} processes, {len(facts.funcs)} "
         f"functions surveyed, {len(facts.sites)} allocation sites, {len(facts.tests)} "
-        f"tests, {len(facts.arrays)} returned arrays, {len(facts.probes)} probes "
+        f"tests, {len(facts.arrays)} returned arrays, {len(facts.probes)} probes, "
+        f"{len(facts.copies)} copy sites "
         f"(pytest exited {done.returncode})"
     )
     return 0 if facts.headers else 2
@@ -396,6 +400,8 @@ def _churn_report(a):
         _probe_notes(facts, rules)
     if "process" in backends:
         _process_notes(facts, rules)
+    if "copies" in backends:
+        _copy_notes(facts, rules)
     return 0
 
 
@@ -576,6 +582,29 @@ def _process_notes(facts, rules):
             f"{r['minor_faults']} minor and {r['major_faults']} major page faults"
             f"{arena}{memray}"
         )
+
+
+def _copy_notes(facts, rules):
+    """The copies backend's facts through the policy (advice)."""
+    rows = policy.copy_lines(facts, rules)
+    print(
+        f"\npysayme: the {len(rows)} project lines whose copies and dtype conversions "
+        f"left the most bytes held (at least {peak.mb(rules.copies_min_bytes)}):"
+    )
+    for r in rows:
+        memray = ""
+        if r["volume"] is not None:
+            memray = f"; memray: {peak.mb(r['volume'])} allocated at the line"
+        print(
+            f"  {r['line']} ({r['func']}): {peak.mb(r['copied'])} in "
+            f"{trace.plural(r['calls'], 'call')}{memray}"
+        )
+        for c in r["copies"][:3]:
+            none = f", {c['none']} copied nothing" if c["none"] else ""
+            print(
+                f"    {c['callable']} {c['from']} -> {c['to']}: "
+                f"{peak.mb(c['copied'])} in {trace.plural(c['calls'], 'call')}{none}"
+            )
 
 
 def _peak_notes(facts, rules):

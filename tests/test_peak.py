@@ -390,12 +390,14 @@ def test_the_survey_and_a_trace_run_together_on_their_own_tool_ids(here):
     survey = peak.Survey(min_bytes=1)
     assert survey.start()
     try:
-        with trace.Trace():
-            held = trace._MONITOR["tool"]
-            assert held is not None and held != survey.tool
-            assert trace.TOOLS[survey.tool] == "pysayme.peak"
-            survey.resume()
-            here.lean(np.ones(4))
+        # What a trace holds while entered, without patching every module under tracing.
+        assert trace._monitor()
+        held = trace._MONITOR["tool"]
+        assert held is not None and held != survey.tool
+        assert trace.TOOLS[survey.tool] == "pysayme.peak"
+        survey.resume()
+        here.lean(np.ones(4))
     finally:
+        trace._unmonitor()
         survey.stop()
     assert survey.tool is None and not trace.TOOLS

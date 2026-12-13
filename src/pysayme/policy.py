@@ -44,6 +44,10 @@ The rules:
   the most `process-by`: resident growth (the high-water mark over the start), minor or
   major page faults, or malloc arena growth; joined with the memray backend's test
   record where it was loaded too. Advice only.
+- **Copies and conversions** (the copies backend's facts): the `copies-top` project lines
+  whose calls to numpy's copying and converting callables left the most bytes held, at
+  least `copies-min-bytes` over the run, with memray's volume at the same line where it
+  was loaded too. Advice only.
 """
 
 from __future__ import annotations
@@ -95,6 +99,8 @@ class Policy:
     probes_top: int = 10
     process_by: str = "rss_growth"
     process_top: int = 10
+    copies_min_bytes: int = CHURN_MIN_BYTES
+    copies_top: int = 10
 
     def but(self, **changes) -> "Policy":
         """This policy with the changes that are not None."""
@@ -355,3 +361,12 @@ def process_tests(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
             rows.append(row)
     rows.sort(key=lambda r: (-r[policy.process_by], r["test"]))
     return _top(rows, policy.process_top)
+
+
+def copy_lines(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
+    """The project lines whose copies and conversions left the most bytes held, at least
+    `policy.copies_min_bytes`, the largest first, as `churn.Facts.copy_lines` gives
+    them."""
+    rows = [r for r in facts.copy_lines() if r["copied"] >= policy.copies_min_bytes]
+    rows.sort(key=lambda r: (-r["copied"], r["line"]))
+    return _top(rows, policy.copies_top)

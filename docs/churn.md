@@ -21,7 +21,9 @@ Each has its own backend, and both write to the same facts file. A third backend
 `arrays`, measures what project functions return: how wide their arrays are for the values
 they hold, and whether they repeat memory already held. A fourth, `probes`, changes a
 returned array and records what changed downstream. A fifth, `process`, records what each
-test cost the process: page faults, its resident high-water mark and the malloc arena.
+test cost the process: page faults, its resident high-water mark and the malloc arena. A
+sixth, `copies`, records the bytes numpy's copying and converting calls left held, and the
+dtypes they converted between, by the project line that made them.
 
 | Metric | `tracemalloc` backend (`peak`) | memray backend (`pysayme[churn]`) |
 |---|---|---|
@@ -59,6 +61,9 @@ pysayme churn collect --backend probes --append --facts f.jsonl -- -n 4 tests
 pysayme churn collect --backend process --append --facts f.jsonl -- -n 4 tests
 ```
 ```bash
+pysayme churn collect --backend copies --append --facts f.jsonl -- -n 4 tests
+```
+```bash
 pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no test
 ```
 
@@ -73,8 +78,9 @@ pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no t
 - **`churn report`** applies the policy to facts files, merged. It prints the peak
   sections if `tracemalloc` facts are present, the churn sections if memray facts are,
   the returned-array sections if `arrays` facts are, the probe sections if `probes`
-  facts are, and the tests' process counters if `process` facts are, joined by test id
-  with memray's `test` records where both were loaded.
+  facts are, the tests' process counters if `process` facts are (joined by test id with
+  memray's `test` records where both were loaded), and the copy sections if `copies`
+  facts are (joined by line key with memray's `site` records).
 
 memray is an optional dependency: `pip install 'pysayme[churn]'` (Linux and macOS).
 Under pytest-xdist each worker appends its own records to the file, under a lock.
@@ -99,6 +105,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
 | `probe_skip` | `probes` | a test not probed, and why: `failed` when observed, `died`, or `unstable` (two observed runs returned in a different order) |
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
+| `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), and the eight tests with the most bytes |
 | `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
 
 The fields, in short:
@@ -239,6 +246,26 @@ whole process's, every thread's; each xdist worker writes its own.
 `Facts.process_tests()` joins each test's counters with the memray backend's `test`
 record of the same test id, when both were loaded.
 
+### How the copies backend sees a copy
+
+`sys.monitoring` watches the calls project lines make (not tests', main thread only) to
+`ndarray.astype`, `ndarray.copy`, `numpy.copy`, `numpy.ascontiguousarray`,
+`numpy.asfortranarray`, `numpy.asarray`, `numpy.asanyarray` and `numpy.array`. Each is seen
+at `CALL`, where the line and the first argument (a method's array) are read, and at
+`C_RETURN`. `C_RETURN` carries no return value, so:
+- **Bytes** are what `tracemalloc`, to which numpy reports its buffers, says the call left
+  held: the new buffer, and the array object's own few hundred bytes. A call that left
+  under 1 kB held copied nothing (`none`), as `asarray` of an array of its dtype does.
+- **From** is the first argument's dtype, or its type (`list`, `float`) if it is no array.
+- **To** is read from the call's own source, through the positions CPython keeps for each
+  instruction. Its `dtype` argument, by keyword or in the place the callable takes it
+  (first for `astype`, second for the functions), is evaluated again in the calling frame
+  when it is a plain name, attribute or constant (`np.float32`, `"i2"`, `x.dtype`). With
+  no `dtype` argument, a call on an array keeps its dtype. Anything else is `?`.
+
+The line key is the memray backend's, so `Facts.copy_lines()` joins each line with the heap
+volume memray charged to it, when both were loaded.
+
 ### Joining the two
 
 `Facts.functions()` joins memray's `volume` records with the survey's `totals`, of the
@@ -282,6 +309,8 @@ probes-min-bytes = 65536       # probes: least bytes an array named holds
 probes-top = 10                # probes: rows per section; 0 for all
 process-by = "rss_growth"      # tests: rss_growth, minor_faults, major_faults or arena_grown
 process-top = 10               # tests: rows; 0 for all
+copies-min-bytes = 16777216    # copies: least bytes a line's copies left held
+copies-top = 10                # copies: lines; 0 for all
 ```
 
 The peak rules:
@@ -327,6 +356,10 @@ only where something project code returned after the array could have changed:
 The process rule names the `process-top` tests with the most `process-by`, where it was
 measured: `rss_growth` is the high-water mark over the resident set at the test's start.
 Each is printed with memray's volume and peak for the same test, where loaded.
+
+The copies rule names the `copies-top` project lines whose copies and conversions left
+the most bytes held over the run, at least `copies-min-bytes`, each with its three largest
+callable and dtype pairs and memray's volume at the line where loaded.
 
 These are advice: `churn report` exits 0 whatever they find.
 

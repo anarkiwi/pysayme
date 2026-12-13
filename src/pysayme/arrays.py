@@ -442,7 +442,7 @@ class Recorder:
 # -- the watch -------------------------------------------------------------------------------
 
 
-class Watch:
+class Watch(trace.Tool):
     """``PY_RETURN`` of project functions, on the main thread, into a `Recorder`."""
 
     def __init__(self, floor: int = MIN_BYTES):
@@ -475,10 +475,6 @@ class Watch:
         events = sys.monitoring.events
         self.tool = trace.watch("pysayme.arrays", {events.PY_RETURN: self.returned})
         return self.tool is not None
-
-    def stop(self) -> None:
-        trace.release_tool(self.tool)
-        self.tool = None
 
 
 class Plugin:

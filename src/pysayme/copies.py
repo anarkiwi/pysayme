@@ -1,0 +1,279 @@
+"""The copies backend of the memory facts (docs/churn.md): copies and dtype conversions,
+by the project line that asked for them.
+
+``PYSAYME_COPIES=<facts>`` and ``-p pysayme.copies`` watch calls made at project lines (not
+tests', main thread only) to numpy's copying and converting callables (`CALLABLES`:
+``ndarray.astype``, ``ndarray.copy``, ``numpy.copy``, ``numpy.ascontiguousarray``,
+``numpy.asfortranarray``, ``numpy.asarray``, ``numpy.asanyarray``, ``numpy.array``). Each call
+is seen twice through ``sys.monitoring``: at ``CALL``, where its first argument (the array
+of a method) and the line are read, and at ``C_RETURN``, when it is done. Between the two,
+``tracemalloc`` (to which numpy reports its buffers) says how many bytes the call left
+held: the new buffer, and the array object's own few hundred bytes; none when nothing was
+copied.
+
+The dtype converted from is the first argument's (or its type, for a list or a scalar).
+The dtype converted to is read from the call's own source: its ``dtype`` argument (by
+keyword, or in the position the callable takes it), when that is a name, an attribute or
+a constant, evaluated in the calling frame. Without a ``dtype`` argument, a call on an
+array keeps its dtype. Otherwise it is ``?``.
+
+Facts, per process: one ``copy`` record per line key (as the memray backend's ``site``
+records name a line: ``path:lineno#hash``), callable, and dtype pair, with the calls, a
+`churn.Histogram` of the bytes each left held, the calls that copied nothing (under
+`NONE` bytes), and the tests with the most bytes.
+"""
+
+from __future__ import annotations
+
+# pylint: disable=too-many-instance-attributes
+
+import ast
+import collections
+import linecache
+import sys
+import threading
+import tracemalloc
+
+import numpy as np
+
+from . import __version__, churn, trace
+from .allocs import top_tests
+from .peak import _Names
+
+ENV = "PYSAYME_COPIES"
+BACKEND = "copies"
+#: Bytes under which a call counts as having copied nothing (an array object's own size).
+NONE = 1024
+#: ``name -> (callable, position of its dtype argument or None, method)``.
+CALLABLES = {
+    "ndarray.astype": (np.ndarray.astype, 0, True),
+    "ndarray.copy": (np.ndarray.copy, None, True),
+    "numpy.copy": (np.copy, None, False),
+    "numpy.ascontiguousarray": (np.ascontiguousarray, 1, False),
+    "numpy.asfortranarray": (np.asfortranarray, 1, False),
+    "numpy.asarray": (np.asarray, 1, False),
+    "numpy.asanyarray": (np.asanyarray, 1, False),
+    "numpy.array": (np.array, 1, False),
+}
+_WATCHED = {id(one): (name, at) for name, (one, at, _) in CALLABLES.items()}
+_MAIN = threading.main_thread().ident
+_ident = threading.get_ident
+_frame = sys._getframe  # pylint: disable=protected-access
+#: The node types a dtype argument may be made of to be evaluated again.
+_PLAIN = (ast.Expression, ast.Name, ast.Attribute, ast.Constant, ast.Load)
+EXACTNESS = churn.exactness(
+    {
+        # The net bytes held at the call's return: the buffer, and the array object.
+        "copies": "exact",
+        # Read from the call's source; `?` where its dtype argument is no plain name.
+        "conversions": "resolved",
+    }
+)
+
+
+def header(tool: str) -> dict:
+    return {
+        "kind": "run", "schema": churn.SCHEMA, "tool": tool,
+        "versions": churn.versions(), "backend": BACKEND, "floor": 0,
+        "caps": {"none": NONE, "callables": sorted(CALLABLES)},
+        "exactness": EXACTNESS, "metrics": ["copies", "conversions"],
+    }  # fmt: skip
+
+
+def _span(code, offset: int) -> str | None:
+    """The source of the call at `offset` in `code`, from its positions."""
+    for at, (lo, hi, start, end) in enumerate(code.co_positions()):
+        if at == offset // 2:
+            break
+    else:
+        return None
+    if lo is None or hi is None or start is None or end is None:
+        return None
+    lines = [linecache.getline(code.co_filename, n).encode() for n in range(lo, hi + 1)]
+    if not lines or not lines[0]:
+        return None
+    if lo == hi:
+        return lines[0][start:end].decode(errors="replace")
+    text = lines[0][start:] + b"".join(lines[1:-1]) + lines[-1][:end]
+    return text.decode(errors="replace")
+
+
+#: What `dtype_argument` found: no dtype argument, or one that cannot be read again.
+ABSENT, UNREAD = "absent", "unread"
+
+
+def dtype_argument(text: str | None, at: int | None):
+    """The dtype argument of the call `text` (by keyword, else in position `at`), compiled
+    to evaluate again in its frame; `ABSENT` without one; `UNREAD` when the source cannot
+    be read or the argument is no plain name, attribute or constant (evaluating it again
+    could do something)."""
+    try:
+        call = ast.parse((text or "").strip(), mode="eval").body
+    except SyntaxError:
+        return UNREAD
+    if not isinstance(call, ast.Call):
+        return UNREAD
+    found = next((k.value for k in call.keywords if k.arg == "dtype"), None)
+    if found is None and at is not None and len(call.args) > at:
+        found = call.args[at]
+    if found is None:
+        return UNREAD if any(k.arg is None for k in call.keywords) else ABSENT
+    expression = ast.Expression(found)
+    if not all(isinstance(node, _PLAIN) for node in ast.walk(expression)):
+        return UNREAD
+    return compile(expression, "<dtype>", "eval")
+
+
+def _source(value) -> str:
+    dtype = getattr(value, "dtype", None)
+    if isinstance(value, np.ndarray) and dtype is not None:
+        return dtype.str
+    return type(value).__name__
+
+
+class Recorder:
+    """The facts of a process's copies, as they are made."""
+
+    def __init__(self):
+        self.scope = "-"
+        self.lines: dict = {}  # (line, func, callable, from, to) -> entry
+
+    def add(self, key: tuple, size: int) -> None:
+        got = self.lines.get(key)
+        if got is None:
+            got = self.lines[key] = {
+                "calls": 0, "copied": 0, "none": 0, "bytes": churn.Histogram(),
+                "tests": collections.Counter(),
+            }  # fmt: skip
+        size = max(size, 0)
+        got["calls"] += 1
+        got["copied"] += size
+        got["none"] += size < NONE
+        got["bytes"].add(size, self.scope)
+        got["tests"][self.scope] += size
+
+    def records(self, tool: str) -> list[dict]:
+        out = [header(tool)]
+        for (line, func, name, source, target), got in sorted(self.lines.items()):
+            out.append(
+                {"kind": "copy", "line": line, "func": func, "callable": name,
+                 "from": source, "to": target, "calls": got["calls"],
+                 "copied": got["copied"], "none": got["none"],
+                 "bytes": got["bytes"].to_json(), "tests": top_tests(got["tests"])}
+            )  # fmt: skip
+        return out
+
+
+class Watch(trace.Tool):
+    """``CALL`` and ``C_RETURN`` at project lines, into a `Recorder`."""
+
+    def __init__(self):
+        self.names = _Names()
+        self.facts = Recorder()
+        self.tool = None
+        self.open: list = []  # [(id(code), offset, key, held at the call)]
+        self.dtypes: dict = {}  # (id(code), offset) -> the compiled dtype argument
+        self.keys: dict = {}  # (filename, lineno) -> line key
+        self.started = False  # whether `start` started tracemalloc
+
+    def called(self, code, offset, function, arg0):
+        if _ident() != _MAIN:
+            return None
+        rel = self.names.project(code.co_filename)
+        if not rel:
+            return sys.monitoring.DISABLE
+        try:
+            watched = _WATCHED.get(id(function))
+        except TypeError:  # pragma: no cover - id() takes anything
+            return None
+        if watched is None or not tracemalloc.is_tracing():
+            return None
+        name, at = watched
+        frame = _frame(1)
+        source = _source(arg0)
+        target = self._target(code, offset, at, frame, arg0, source)
+        lineno = frame.f_lineno
+        line = self.keys.get((code.co_filename, lineno))
+        if line is None:
+            line = churn.line_key(code.co_filename, lineno, f"{rel}:{lineno}")
+            self.keys[(code.co_filename, lineno)] = line
+        key = (line, f"{rel}:{code.co_qualname}", name, source, target)
+        self.open.append((id(code), offset, key, tracemalloc.get_traced_memory()[0]))
+        return None
+
+    def _target(self, code, offset, at, frame, arg0, source) -> str:
+        site = (id(code), offset)
+        found = self.dtypes.get(site)
+        if found is None:
+            found = self.dtypes[site] = dtype_argument(_span(code, offset), at)
+        if found is ABSENT:
+            return source if isinstance(arg0, np.ndarray) else "?"
+        if found is UNREAD:
+            return "?"
+        try:
+            # pylint: disable-next=eval-used
+            return np.dtype(eval(found, frame.f_globals, frame.f_locals)).str
+        except Exception:  # pylint: disable=broad-exception-caught
+            return "?"
+
+    def returned(self, code, offset, _function, _arg0):
+        if not self.open or _ident() != _MAIN:
+            return None
+        code_id, at, key, held = self.open[-1]
+        if code_id != id(code) or at != offset:
+            return None
+        self.open.pop()
+        if tracemalloc.is_tracing():
+            self.facts.add(key, tracemalloc.get_traced_memory()[0] - held)
+        return None
+
+    def raised(self, code, offset, _function, _arg0):
+        if self.open and self.open[-1][:2] == (id(code), offset):
+            self.open.pop()
+
+    def start(self) -> bool:
+        self.started = not tracemalloc.is_tracing()
+        if self.started:
+            tracemalloc.start(1)
+        events = sys.monitoring.events
+        self.tool = trace.watch(
+            "pysayme.copies",
+            {events.CALL: self.called, events.C_RETURN: self.returned,
+             events.C_RAISE: self.raised},
+        )  # fmt: skip
+        return self.tool is not None
+
+    def stop(self) -> None:
+        """Give the tool id back, and stop ``tracemalloc`` if `start` started it."""
+        super().stop()
+        if self.started and tracemalloc.is_tracing():
+            tracemalloc.stop()
+        self.started = False
+
+
+class Plugin:
+    """Copies watched from the session's start; the facts written at its end."""
+
+    def __init__(self, path: str, _floor: int = 0):
+        self.path = path
+        self.watch = Watch()
+        self.count = 0
+
+    def pytest_sessionstart(self, session):  # pylint: disable=unused-argument
+        self.watch.start()
+
+    def pytest_runtest_setup(self, item):
+        self.count += 1
+        self.watch.facts.scope = item.nodeid
+        self.watch.open = []
+        if not tracemalloc.is_tracing():  # a test stopped it
+            tracemalloc.start(1)
+
+    def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
+        self.watch.stop()
+        if self.count:  # not an xdist controller: its workers ran the tests
+            churn.append(self.path, self.watch.facts.records(__version__))
+
+
+def pytest_configure(config):
+    churn.configure(config, ENV, 0, Plugin, "pysayme-copies")

@@ -538,6 +538,16 @@ def watch(name: str, callbacks: dict) -> int | None:
     return tool
 
 
+class Tool:  # pylint: disable=too-few-public-methods
+    """A watcher that holds one tool id (`tool`, from `watch`); `stop` gives it back."""
+
+    tool: int | None = None
+
+    def stop(self) -> None:
+        release_tool(self.tool)
+        self.tool = None
+
+
 def sole_counts() -> tuple[int, int]:
     """The reference counts a reader of a frame's ``f_locals`` sees for an array only that
     frame's locals hold, and for the buffer only such a view holds. Measured, with the loop

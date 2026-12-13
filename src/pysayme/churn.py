@@ -46,7 +46,7 @@ ALL_METRICS = (
     "peak", "over", "kept", "input", "result", "volume", "mapped", "allocations",
     "lifetime", "outlived", "byte_seconds", "dtype", "fits", "range", "distinct",
     "constant_axes", "view_ratio", "replicas", "retained", "void", "partial",
-    "precision", "faults", "rss_peak", "arena",
+    "precision", "faults", "rss_peak", "arena", "copies", "conversions",
 )  # fmt: skip
 
 
@@ -365,7 +365,8 @@ class Facts:
     `replicas` ((function, position, earlier function) -> count and bytes) and `retained`
     ((function, where) -> its views' buffers), and the probes backend's `probes` (each
     ``probe`` record, with its ``worker``) and `skipped` (the tests not probed, and why),
-    and the process backend's `processes` (node id -> its counters).
+    and the process backend's `processes` (node id -> its counters), and the copies
+    backend's `copies` ((line, function, callable, from, to) -> calls and bytes).
     """
 
     def __init__(self):
@@ -383,6 +384,7 @@ class Facts:
         self.probes: list = []
         self.skipped: list = []
         self.processes: dict = {}
+        self.copies: dict = {}
 
     def backends(self) -> set:
         return {h.get("backend") for h in self.headers}
@@ -396,6 +398,7 @@ class Facts:
             "array": self._array, "replica": self._replica, "retain": self._retain,
             "probe": lambda r: self.probes.append({**r, "worker": worker}),
             "probe_skip": self.skipped.append, "process": self._process,
+            "copy": self._copy,
         }.get(record.get("kind"))  # fmt: skip
         if handle is not None:  # a kind a later schema adds is skipped
             handle(record)
@@ -538,6 +541,44 @@ class Facts:
                 got[k] = max(got[k], record[k])
             elif isinstance(record[k], int):
                 got[k] = record[k]
+
+    def _copy(self, record: dict) -> None:
+        key = tuple(record[k] for k in ("line", "func", "callable", "from", "to"))
+        got = self.copies.get(key)
+        if got is None:
+            got = self.copies[key] = {
+                **{k: record[k] for k in ("line", "func", "callable", "from", "to")},
+                "calls": 0, "copied": 0, "none": 0, "bytes": Histogram(), "tests": {},
+            }  # fmt: skip
+        for k in ("calls", "copied", "none"):
+            got[k] += record[k]
+        got["bytes"].merge(Histogram.from_json(record["bytes"]))
+        for test, size in record["tests"].items():
+            got["tests"][test] = got["tests"].get(test, 0) + size
+
+    def copy_lines(self) -> list[dict]:
+        """Per project line the copies backend saw: its function, the bytes copied and
+        the calls over every callable and dtype pair (``copies``, each a merged ``copy``
+        fact), and ``volume``, the heap bytes the memray backend charged to the same line
+        key (None without memray's facts)."""
+        lines: dict = {}
+        for got in self.copies.values():
+            row = lines.setdefault(
+                got["line"],
+                {"line": got["line"], "func": got["func"], "copied": 0, "calls": 0,
+                 "copies": []},
+            )  # fmt: skip
+            row["copied"] += got["copied"]
+            row["calls"] += got["calls"]
+            row["copies"].append(got)
+        volume: dict = {}
+        for site in self.sites.values():
+            volume[site["line"]] = volume.get(site["line"], 0) + site["volume"]
+        memray = "memray" in self.backends()
+        for line, row in lines.items():
+            row["copies"].sort(key=lambda c: (-c["copied"], c["callable"]))
+            row["volume"] = volume.get(line, 0) if memray else None
+        return [lines[line] for line in sorted(lines)]
 
     def process_tests(self) -> list[dict]:
         """Per test the process backend saw: its counters, ``rss_growth`` (its resident
