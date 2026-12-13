@@ -467,6 +467,22 @@ def project_file(name: str) -> bool:
     )
 
 
+#: The methods Python runs on an attribute access, not on a call: a project's own
+#: ``__getattribute__``, ``__getattr__``, ``__setattr__``, ``__delattr__`` and a descriptor's
+#: ``__get__``, ``__set__``, ``__delete__``.
+ACCESSORS = frozenset(
+    ("__getattribute__", "__getattr__", "__setattr__", "__delattr__", "__get__",
+     "__set__", "__delete__")
+)  # fmt: skip
+
+
+def accessor(code) -> bool:
+    """Whether `code` is an attribute accessor (`ACCESSORS`). The facts backends leave
+    them unwatched: one runs on every attribute access, which no project call makes, and
+    what a getter returns is held already, not made."""
+    return code.co_name in ACCESSORS
+
+
 # -- sys.monitoring tool ids and refcounts, shared by every watcher --------------------------
 #
 # pysayme's watchers (this trace, the peak survey and focus, the other facts backends) take

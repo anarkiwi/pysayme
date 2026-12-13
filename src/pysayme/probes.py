@@ -264,7 +264,7 @@ class Watch(trace.Tool):
     def returned(self, code, _offset, value):
         try:
             rel = self.name(code)
-            if not rel:
+            if not rel or trace.accessor(code):
                 return sys.monitoring.DISABLE
             func = f"{rel}:{code.co_qualname}"
             frame = sys._getframe(1)

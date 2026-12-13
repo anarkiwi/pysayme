@@ -274,7 +274,7 @@ class Survey:
         self.tracing = True
 
     def _func(self, code) -> str:
-        if code.co_flags & _GENERATOR:
+        if code.co_flags & _GENERATOR or trace.accessor(code):
             return ""
         rel = self.names.project(code.co_filename)
         return f"{rel}:{code.co_qualname}" if rel else ""
