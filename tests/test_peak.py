@@ -381,6 +381,6 @@ def test_a_frame_s_own_arrays_and_a_view_s_buffer_are_counted_as_dying():
 
     def handed(given):
         mine = np.ones(100)
-        return peak._dying(sys._getframe(), None), mine
+        return peak._dying(sys._getframe(), None), mine, given.size
 
     assert handed(np.ones(4000))[0] == 800  # a temporary handed in is no part of it
