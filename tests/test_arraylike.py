@@ -124,3 +124,72 @@ def test_a_class_whose_getattribute_raises_runs_under_every_backend(tmp_path, ba
         assert not facts.skipped, facts.skipped
     if backend == "copies":
         assert any(c["func"] == "proj.py:build" for c in facts.copies.values())
+
+
+ACCESSED = {
+    "proj.py": """
+        import numpy as np
+
+
+        class Field:
+            def __set_name__(self, owner, name):
+                self.name = "_" + name
+
+            def __get__(self, obj, owner=None):
+                return obj.__dict__[self.name]
+
+            def __set__(self, obj, value):
+                obj.__dict__[self.name] = value
+
+
+        class Record:
+            data = Field()
+
+            def __init__(self, n):
+                self.data = np.arange(float(n))
+                self.extra = {"wide": np.ones(n)}
+
+            def __getattribute__(self, key):
+                return super().__getattribute__(key)
+
+            def __getattr__(self, key):
+                return self.extra[key]
+
+            def __setattr__(self, key, value):
+                super().__setattr__(key, value)
+
+
+        def total(n):
+            record = Record(n)
+            return sum(float(record.data[0] + record.wide[0]) for _ in range(50))
+    """,
+    "tests/test_proj.py": """
+        from proj import total
+
+
+        def test_total():
+            assert total(1 << 12) == 50.0
+    """,
+}
+
+
+@pytest.mark.parametrize("backend", ["tracemalloc", "arrays", "probes"])
+def test_attribute_accessors_are_not_watched_as_calls(tmp_path, backend):
+    write_tree(tmp_path, ACCESSED)
+    facts = collect(
+        tmp_path,
+        tmp_path / "f.jsonl",
+        "--backend",
+        backend,
+        "--min-bytes",
+        "1",
+        passed=True,
+    )
+    named = set(facts.totals) | {f for f, _, _ in facts.arrays}
+    named |= {r["func"] for r in facts.probes} | {h for _, _, h in facts.replicas}
+    assert not [f for f in named if f.rsplit(".", 1)[-1] in ACCESSORS], named
+    if backend == "tracemalloc":
+        assert "proj.py:total" in facts.totals
+
+
+ACCESSORS = {"__getattribute__", "__getattr__", "__setattr__", "__get__", "__set__"}

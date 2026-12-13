@@ -462,7 +462,7 @@ class Watch(trace.Tool):
         self.busy = False
 
     def returned(self, code, _offset, value):
-        if code.co_flags & _GENERATOR:
+        if code.co_flags & _GENERATOR or trace.accessor(code):
             return sys.monitoring.DISABLE
         rel = self.names.project(code.co_filename)
         if not rel:

@@ -153,6 +153,14 @@ which asks for `__class__`:
 - a property, a descriptor with a Python `__get__`, and an attribute only
   `__getattr__` serves read as absent.
 
+A project's attribute accessors (`__getattribute__`, `__getattr__`, `__setattr__`,
+`__delattr__`, and a descriptor's `__get__`, `__set__` and `__delete__`;
+`trace.ACCESSORS`) are not watched by the `tracemalloc` survey, the arrays, probes or copies
+backends. One runs on every attribute access, so watching it as a call multiplies a
+survey's cost by the accesses made, and a getter that returns an array it holds made
+nothing: its returns would read as replicas of the array it holds. What an accessor
+allocates is charged to the call that made the access.
+
 The copies backend still evaluates a call's `dtype` argument again in the calling frame,
 as the line itself did (see below); a hook that raises there makes the dtype `?`.
 

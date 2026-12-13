@@ -181,7 +181,7 @@ class Watch(trace.Tool):
         if _ident() != _MAIN:
             return None
         rel = self.names.project(code.co_filename)
-        if not rel:
+        if not rel or trace.accessor(code):
             return sys.monitoring.DISABLE
         try:
             watched = _WATCHED.get(id(function))
