@@ -78,6 +78,12 @@ repeating each other's work, two processes) fall back to the innermost project f
 of the repeating call. If no `sys.monitoring` tool id is free, every repeat falls back to
 that key, and a notice says so once.
 
+Every pysayme watcher (this trace, the peak survey and focus, the facts backends) takes its
+tool id from one registry (`trace.claim_tool`, `trace.release_tool`), so any of them run
+together in one process, each on its own id. Ids 3 and 4 (assigned to no one) are taken
+first, then 2 and 5 (the profiler's and the optimizer's); 0 and 1 never, so pdb and coverage
+can still register.
+
 Findings with one key are folded across tests. Each line names the shared function, the
 op, the innermost functions that made the repeated calls when they differ from it, the
 repeated calls, the tests, the repeated time (also as a share of all traced time;

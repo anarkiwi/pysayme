@@ -10,7 +10,7 @@ import pytest
 
 import numpy as np
 
-from pysayme import churn, peak, policy
+from pysayme import churn, peak, policy, trace
 from pysayme.policy import Policy
 from pysayme.cli import _flags
 
@@ -384,3 +384,18 @@ def test_a_frame_s_own_arrays_and_a_view_s_buffer_are_counted_as_dying():
         return peak._dying(sys._getframe(), None), mine, given.size
 
     assert handed(np.ones(4000))[0] == 800  # a temporary handed in is no part of it
+
+
+def test_the_survey_and_a_trace_run_together_on_their_own_tool_ids(here):
+    survey = peak.Survey(min_bytes=1)
+    assert survey.start()
+    try:
+        with trace.Trace():
+            held = trace._MONITOR["tool"]
+            assert held is not None and held != survey.tool
+            assert trace.TOOLS[survey.tool] == "pysayme.peak"
+            survey.resume()
+            here.lean(np.ones(4))
+    finally:
+        survey.stop()
+    assert survey.tool is None and not trace.TOOLS

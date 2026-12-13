@@ -210,10 +210,6 @@ _WRAPPED: dict[str, object] = {}
 _INHERITED = object()
 #: The ``sys.monitoring`` tool id held while a trace is entered, or None.
 _MONITOR: dict = {"tool": None}
-#: Tool ids tried in turn: those CPython assigns to no one, then the profiler's and the
-#: optimizer's. The debugger's (0) and coverage's (1) are never taken, so a traced run
-#: leaves pdb and coverage free to register.
-_TOOL_IDS = (3, 4, 2, 5)
 #: The serial of each invocation of a project function: its ``id(frame)`` on each thread.
 _INVOKED = threading.local()
 _SERIALS = itertools.count(1)
@@ -471,6 +467,85 @@ def project_file(name: str) -> bool:
     )
 
 
+# -- sys.monitoring tool ids and refcounts, shared by every watcher --------------------------
+#
+# pysayme's watchers (this trace, the peak survey and focus, the other facts backends) take
+# ``sys.monitoring`` tool ids here and give them back here, so any of them run together in
+# one process: each gets its own id, or None when none is free. It lives in this module
+# because a traced child interpreter loads this file alone (``_child/sitecustomize.py``).
+
+#: Tool ids taken, in order: those CPython assigns to no one, then the profiler's and the
+#: optimizer's. The debugger's (0) and coverage's (1) are never taken, so a watched run
+#: leaves pdb and coverage free to register.
+TOOL_IDS = (3, 4, 2, 5)
+#: The tool ids pysayme holds: ``id -> name``.
+TOOLS: dict[int, str] = {}
+_TOOLS_LOCK = threading.Lock()
+
+
+def _tool_events() -> tuple:
+    events = sys.monitoring.events
+    return (
+        events.PY_START, events.PY_RESUME, events.PY_RETURN, events.PY_YIELD,
+        events.PY_UNWIND, events.CALL, events.C_RETURN, events.C_RAISE,
+    )  # fmt: skip
+
+
+def claim_tool(name: str) -> int | None:
+    """A free tool id, taken under `name`; None when every id in `TOOL_IDS` is in use, by
+    pysayme or anyone else."""
+    with _TOOLS_LOCK:
+        for tool in TOOL_IDS:
+            if tool in TOOLS:
+                continue
+            try:
+                sys.monitoring.use_tool_id(tool, name)
+            except ValueError:
+                continue
+            TOOLS[tool] = name
+            return tool
+    return None
+
+
+def release_tool(tool: int | None) -> None:
+    """Turn off `tool`'s events, drop its callbacks and free it. Nothing for None or for an
+    id pysayme does not hold."""
+    with _TOOLS_LOCK:
+        if tool is None or tool not in TOOLS:
+            return
+        del TOOLS[tool]
+        monitoring = sys.monitoring
+        monitoring.set_events(tool, 0)
+        for event in _tool_events():
+            monitoring.register_callback(tool, event, None)
+        monitoring.free_tool_id(tool)
+
+
+def sole_counts() -> tuple[int, int]:
+    """The reference counts a reader of a frame's ``f_locals`` sees for an array only that
+    frame's locals hold, and for the buffer only such a view holds. Measured, with the loop
+    the readers use (`pysayme.peak`), since they differ by version: ``f_locals`` caches a
+    dict on the frame before 3.13 (PEP 667), and 3.14 borrows references on the stack.
+    """
+
+    def probe():
+        held = np.empty(4)[1:]
+        counts = (0, 0)
+        for _, one in list(sys._getframe().f_locals.items()):
+            if one is held:
+                base = one.base
+                counts = (sys.getrefcount(one), sys.getrefcount(base))
+                del base
+                break
+        return counts
+
+    return probe()
+
+
+#: `sole_counts`, measured once at import.
+SOLE, SOLE_BASE = sole_counts()
+
+
 # -- invocations -----------------------------------------------------------------------------
 
 
@@ -503,32 +578,23 @@ def _monitor() -> bool:
     global _INVOKED  # pylint: disable=global-statement
     if _MONITOR["tool"] is not None:
         return True
+    tool = claim_tool("pysayme.trace")  # never the debugger's or coverage's id
+    if tool is None:
+        return False
     monitoring = sys.monitoring
-    for tool in _TOOL_IDS:
-        try:
-            monitoring.use_tool_id(tool, "pysayme.trace")
-        except ValueError:
-            continue
-        _INVOKED = threading.local()
-        _PROJECT_FILES.clear()
-        monitoring.register_callback(tool, monitoring.events.PY_START, _started)
-        monitoring.set_events(tool, monitoring.events.PY_START)
-        # Code a disabled event left silent under an earlier trace reports again.
-        monitoring.restart_events()
-        _MONITOR["tool"] = tool
-        return True
-    return False
+    _INVOKED = threading.local()
+    _PROJECT_FILES.clear()
+    monitoring.register_callback(tool, monitoring.events.PY_START, _started)
+    monitoring.set_events(tool, monitoring.events.PY_START)
+    # Code a disabled event left silent under an earlier trace reports again.
+    monitoring.restart_events()
+    _MONITOR["tool"] = tool
+    return True
 
 
 def _unmonitor() -> None:
     """Stop numbering invocations and free the tool id."""
-    tool = _MONITOR["tool"]
-    if tool is None:
-        return
-    monitoring = sys.monitoring
-    monitoring.set_events(tool, 0)
-    monitoring.register_callback(tool, monitoring.events.PY_START, None)
-    monitoring.free_tool_id(tool)
+    release_tool(_MONITOR["tool"])
     _MONITOR["tool"] = None
 
 
