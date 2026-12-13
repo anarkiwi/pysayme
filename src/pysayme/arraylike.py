@@ -37,6 +37,8 @@ _MISSING = object()
 #: Types classified; cleared when it holds this many.
 _CACHE_SIZE = 4096
 _PLAIN_DICT: dict = {}
+#: (type, name) -> whether the type declares the protocol method `name` (`declares`).
+_DECLARES: dict = {}
 
 
 def isa(value, cls) -> bool:
@@ -54,15 +56,31 @@ def on_type(tp: type, name: str, default=None):
     return default
 
 
+def _remembered(store: dict, key, make):
+    """``store[key]``, made by ``make()`` the first time; `store` is emptied when it holds
+    `_CACHE_SIZE` entries."""
+    got = store.get(key)
+    if got is None:
+        if len(store) >= _CACHE_SIZE:
+            store.clear()
+        got = store[key] = make()
+    return got
+
+
+def declares(tp: type, name: str) -> bool:
+    """Whether `tp` (or a class in its MRO) defines `name`, which is not None: whether it
+    takes part in a protocol (``__array_namespace__``, ``__dlpack__``). Remembered per
+    type, as the backends ask it of every value they walk."""
+    return _remembered(_DECLARES, (tp, name), lambda: on_type(tp, name) is not None)
+
+
 def _plain_dict(tp: type) -> bool:
     """Whether instances of `tp` keep their attributes in CPython's own ``__dict__`` slot."""
-    got = _PLAIN_DICT.get(tp)
-    if got is None:
-        if len(_PLAIN_DICT) >= _CACHE_SIZE:
-            _PLAIN_DICT.clear()
-        slot = on_type(tp, "__dict__")
-        got = _PLAIN_DICT[tp] = type(slot) is types.GetSetDescriptorType
-    return got
+    return _remembered(
+        _PLAIN_DICT,
+        tp,
+        lambda: type(on_type(tp, "__dict__")) is types.GetSetDescriptorType,
+    )
 
 
 def fields(value) -> dict | None:
@@ -135,26 +153,49 @@ def numba_dispatcher():
     return held if isa(held, type) else None
 
 
+#: type -> what kind of array its instances are (`kind`).
+_KINDS: dict = {}
+NDARRAY, TENSOR, OTHER = "ndarray", "tensor", "other"
+
+
+def kind(tp: type) -> str:
+    """What kind of array instances of `tp` are: `NDARRAY`, `TENSOR` (torch's),
+    `OTHER` (a type that declares the array API or DLPack), or ``""``: none. Remembered
+    per type, as the backends ask it of every value they walk; not while torch is half
+    imported, when its ``Tensor`` cannot yet be told."""
+    got = _KINDS.get(tp)
+    if got is not None:
+        return got
+    tensor = tensor_type()
+    if issubclass(tp, np.ndarray):
+        got = NDARRAY
+    elif tensor is not None and issubclass(tp, tensor):
+        got = TENSOR
+    elif declares(tp, "__array_namespace__") or declares(tp, "__dlpack__"):
+        got = OTHER
+    else:
+        got = ""
+    if tensor is not None or "torch" not in sys.modules:
+        if len(_KINDS) >= _CACHE_SIZE:
+            _KINDS.clear()
+        _KINDS[tp] = got
+    return got
+
+
 def is_tensor(value) -> bool:
     """Whether `value` is a torch ``Tensor``."""
-    tensor = tensor_type()
-    return tensor is not None and issubclass(type(value), tensor)
+    return kind(type(value)) == TENSOR
 
 
 def is_array_api(value) -> bool:
     """Whether `value`'s type declares the array API (``__array_namespace__``)."""
-    return on_type(type(value), "__array_namespace__") is not None
+    return declares(type(value), "__array_namespace__")
 
 
 def is_array(value) -> bool:
     """Whether `value` is an array: numpy's, a torch tensor, or one whose type declares
     the array API or DLPack."""
-    return (
-        isa(value, np.ndarray)
-        or is_tensor(value)
-        or is_array_api(value)
-        or on_type(type(value), "__dlpack__") is not None
-    )
+    return kind(type(value)) != ""
 
 
 def device(value) -> str:
@@ -166,9 +207,9 @@ def device(value) -> str:
     try:
         if is_tensor(value):
             return str(value.device)
-        if on_type(type(value), "__dlpack_device__") is not None:
-            kind, at = value.__dlpack_device__()
-            name = DLPACK_DEVICES.get(int(kind), str(kind))
+        if declares(type(value), "__dlpack_device__"):
+            code, at = value.__dlpack_device__()
+            name = DLPACK_DEVICES.get(int(code), str(code))
             return name if name == "cpu" else f"{name}:{int(at)}"
     except Exception:  # pylint: disable=broad-exception-caught
         pass
@@ -233,15 +274,16 @@ def shape(value) -> tuple:
 def nbytes(value) -> int | None:
     """The bytes of an array (`is_array`): a tensor's ``numel * element_size``, wherever
     its memory is; None for anything else."""
-    if isa(value, np.ndarray):
+    of = kind(type(value))
+    if not of:
+        return None
+    if of == NDARRAY:
         return value.nbytes
-    if is_tensor(value):
+    if of == TENSOR:
         try:
             return int(value.numel()) * int(value.element_size())
         except Exception:  # pylint: disable=broad-exception-caught
             return 0
-    if not is_array(value):
-        return None
     size = static(value, "nbytes")
     if isa(size, int):
         return size
