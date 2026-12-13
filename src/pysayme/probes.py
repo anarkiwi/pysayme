@@ -23,8 +23,9 @@ only when its observed run passed (a ``probe_skip`` says ``failed`` or ``skipped
 otherwise). Forking while other threads run can deadlock the child (a thread pool's lock,
 held by a thread the child does not have): a test is not probed, and ``probe_skip`` says
 ``threads``, when the process runs threads it did not run before the first test, Python's
-(`threading`) or native ones (``/proc/self/task``), such as torch's or OpenMP's pools. Up to `PER_TEST` arrays a test (the largest first), and
-each array in up to `PER_FUNC` tests, are probed.
+(`threading`) or native ones (``/proc/self/task``), such as torch's or OpenMP's pools.
+Up to `PER_TEST` arrays a test (the largest first), and each array in up to `PER_FUNC`
+tests, are probed.
 """
 
 from __future__ import annotations
