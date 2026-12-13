@@ -151,7 +151,7 @@ def test_the_watch_records_a_call_between_its_events(here):
             tracemalloc.stop()
     assert len(watch.facts.lines) == 1
     key, got = next(iter(watch.facts.lines.items()))
-    assert key[2:] == ("ndarray.astype", "<f8", "<f4") and got["calls"] == 1
+    assert key[2:] == ("ndarray.astype", "<f8", "<f4", "same") and got["calls"] == 1
     assert got["copied"] >= held.nbytes
     assert watch.called(json.dumps.__code__, 0, len, None) is sys.monitoring.DISABLE
     assert copies._span(code, 10**6) is None

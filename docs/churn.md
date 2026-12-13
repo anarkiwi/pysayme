@@ -122,7 +122,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
 | `probe_skip` | `probes` | a test not probed, and why: `failed` or `skipped` when observed, `died`, `unstable` (two observed runs returned in a different order), or `threads` (forking was unsafe; `threads` holds the count of `native` threads and the names of the `python` ones started since the first test) |
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
-| `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), and the eight tests with the most bytes |
+| `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), the eight tests with the most bytes, `direction` (`same`, `h2d`, `d2h` or `d2d`) and, for torch's calls, `bytes_from: "shape"` |
 | `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
 
 The fields, in short:
@@ -358,6 +358,16 @@ at `CALL`, where the line and the first argument (a method's array) are read, an
   (first for `astype`, second for the functions), is evaluated again in the calling frame
   when it is a plain name, attribute or constant (`np.float32`, `"i2"`, `x.dtype`). With
   no `dtype` argument, a call on an array keeps its dtype. Anything else is `?`.
+
+torch's calls are watched too: `Tensor.to`, `.clone`, `.contiguous`, `.cpu`, `.cuda`,
+`.numpy`, `.double`, `.float`, `.half`, and `torch.from_numpy`, `torch.as_tensor` and
+`torch.tensor`. `tracemalloc` cannot see torch's allocator, so their bytes are worked
+out at the call (`bytes_from: "shape"`): whether it copies at all (`.to` the dtype and
+device a tensor has returns it as it is; `.contiguous()` of a contiguous tensor too;
+`.numpy()` and `from_numpy` share memory), the dtype and device it asks for (its
+arguments, evaluated again as the `dtype` argument above is), and `numel` times the target's
+element size. `direction` is `h2d` (host to device), `d2h`, `d2d` or `same`. A call made
+through a bound method kept in a variable is not seen.
 
 `tracemalloc` runs through the whole session, guarded as the survey guards it: a test
 that starts, measures and stops it itself sees its own numbers, and what it did is
