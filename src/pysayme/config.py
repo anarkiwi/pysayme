@@ -93,6 +93,7 @@ class Config:
     trace_forwarders: list = field(default_factory=list)
     trace_ignore: list = field(default_factory=list)
     trace_children: bool = True
+    trace_memory: bool = False
     trace_output: str = OUTPUT
     trace_min_bytes: int = MIN_BYTES
     trace_tests: bool = False

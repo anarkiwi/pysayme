@@ -233,6 +233,7 @@ hands its settings to the interpreters it spawns.
 | `trace-ignore` | `REDUNDANCY_IGNORE` | more argument names to leave out of every key |
 | `trace-output` | `REDUNDANCY_TRACE` | the trace file, relative to the pyproject's directory; `.pysayme/trace.jsonl` |
 | `trace-children` | `REDUNDANCY_CHILDREN` | trace the interpreters a traced process spawns; `true` (`0` turns it off) |
+| `trace-memory` | `REDUNDANCY_MEMORY` | also run the arrays backend beside the trace and write its facts to `<trace-output>.arrays.jsonl`; `false` (`1` turns it on). Facts only: nothing in them is judged |
 
 A `trace-pure` or `trace-primitives` name that does not resolve stops the run with an
 error, so a mistyped entry cannot silently trace nothing. A built-in primitive that is not

@@ -605,7 +605,8 @@ class Watch(trace.Tool):
             given = handed(frame, code) if returned(value) else ()
             kernels = self.calling.pop(id(frame), ()) if self.calling else ()
             del frame
-            self.facts.add(f"{rel}:{code.co_qualname}", value, given, kernels)
+            with trace.paused():  # a running trace records none of the measuring
+                self.facts.add(f"{rel}:{code.co_qualname}", value, given, kernels)
         except Exception:  # pylint: disable=broad-exception-caught
             pass  # a watch is never the reason a test fails
         finally:
@@ -635,14 +636,17 @@ class Plugin:
     def pytest_runtest_setup(self, item):
         self.count += 1
         if self.watch.facts.pending:
-            self.watch.facts.check()
+            with trace.paused():
+                self.watch.facts.check()
         self.watch.facts.scope = item.nodeid
         self.watch.calling.clear()
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         self.watch.stop()
         if self.count:  # not an xdist controller: its workers ran the tests
-            churn.append(self.path, self.watch.facts.lines(__version__))
+            with trace.paused():
+                lines = self.watch.facts.lines(__version__)
+            churn.append(self.path, lines)
 
 
 def pytest_configure(config):

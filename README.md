@@ -165,6 +165,7 @@ own. The arrays and probes facts also give findings keyed for the allowlist (`na
 | `trace-forwarders` | `[]` | file names of modules that only forward to a primitive; keys name their caller |
 | `trace-ignore` | `[]` | more argument names left out of a call's key |
 | `trace-children` | `true` | trace the interpreters a traced run spawns |
+| `trace-memory` | `false` | also write the arrays backend's facts beside the trace (`<trace-output>.arrays.jsonl`; facts only, never judged) |
 | `trace-output` | `.pysayme/trace.jsonl` | trace files, relative to `pyproject.toml` |
 | `trace-pytest-args` | `[]` | pytest arguments for `check --trace` |
 

@@ -497,6 +497,7 @@ def test_settings_default_to_nothing_named(fresh):
         "ignore": (),
         "output": str(fresh / ".pysayme" / "trace.jsonl"),
         "children": True,
+        "memory": False,
         "base": str(fresh),
     }
 
@@ -523,6 +524,7 @@ def test_settings_come_from_pyproject_and_the_environment_overrides_them(
         "ignore": (),
         "output": str(fresh / "sub" / "out" / "from-file.jsonl"),
         "children": False,
+        "memory": False,
         "base": str(fresh / "sub"),
     }
     monkeypatch.setenv("REDUNDANCY_PURE", "a:b,c:d")
