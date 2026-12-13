@@ -21,7 +21,9 @@ The memray backend (`pysayme.allocs`) writes its own header and the ``site``, ``
 `load` merges, for the same tests run twice.
 
 `load` merges any number of files (and the workers in each) into `Facts`. Judgements,
-rankings and exit codes are a policy's (`pysayme.policy`), never this module's.
+rankings and exit codes are a policy's (`pysayme.policy`), never this module's. `diff`
+compares two runs' facts measure by measure (`measures`), against the run-to-run spread
+``churn collect --repeat`` records (`noise`), and leaves the thresholds to its reader.
 """
 
 from __future__ import annotations
@@ -366,7 +368,9 @@ class Facts:
     ((function, where) -> its views' buffers), and the probes backend's `probes` (each
     ``probe`` record, with its ``worker``) and `skipped` (the tests not probed, and why),
     and the process backend's `processes` (node id -> its counters), and the copies
-    backend's `copies` ((line, function, callable, from, to) -> calls and bytes).
+    backend's `copies` ((line, function, callable, from, to) -> calls and bytes), and
+    what ``churn collect --repeat`` measured of run-to-run noise: `noise` ((key, metric)
+    -> its spread) and `noise_runs` (the most runs it was measured over; 0: never).
     """
 
     def __init__(self):
@@ -385,6 +389,8 @@ class Facts:
         self.skipped: list = []
         self.processes: dict = {}
         self.copies: dict = {}
+        self.noise: dict = {}
+        self.noise_runs = 0
 
     def backends(self) -> set:
         return {h.get("backend") for h in self.headers}
@@ -398,7 +404,7 @@ class Facts:
             "array": self._array, "replica": self._replica, "retain": self._retain,
             "probe": lambda r: self.probes.append({**r, "worker": worker}),
             "probe_skip": self.skipped.append, "process": self._process,
-            "copy": self._copy,
+            "copy": self._copy, "noise": self._noise, "noise_run": self._noise_run,
         }.get(record.get("kind"))  # fmt: skip
         if handle is not None:  # a kind a later schema adds is skipped
             handle(record)
@@ -541,6 +547,15 @@ class Facts:
                 got[k] = max(got[k], record[k])
             elif isinstance(record[k], int):
                 got[k] = record[k]
+
+    def _noise(self, record: dict) -> None:
+        key = (record["key"], record["metric"])
+        held = self.noise.get(key)
+        if held is None or record["spread"] > held["spread"]:
+            self.noise[key] = record
+
+    def _noise_run(self, record: dict) -> None:
+        self.noise_runs = max(self.noise_runs, record["runs"])
 
     def _copy(self, record: dict) -> None:
         key = tuple(record[k] for k in ("line", "func", "callable", "from", "to"))
@@ -720,3 +735,131 @@ def load(paths) -> Facts:
                 worker += 1
             facts.add(record, max(worker, 0))
     return facts
+
+
+# -- comparing runs --------------------------------------------------------------------------
+
+
+def _number(value):
+    return (
+        value
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+        else None
+    )
+
+
+def measures(facts: Facts) -> dict:
+    """``(key, metric) -> number``: what `diff` and `noise` compare, one entry per fact
+    that has a size or a count. Keys name what they measure by kind (``function``,
+    ``site``, ``test``, ``array``, ``replica``, ``retain``, ``process``, ``copy``) and by the
+    names the facts use (line keys keep their source hash, so they survive moved lines).
+    """
+    out: dict = {}
+    for one in (_call_measures, _site_measures, _array_measures, _other_measures):
+        for key, metric, value in one(facts):
+            value = _number(value)
+            if value is not None:
+                out[(key, metric)] = value
+    return out
+
+
+def _call_measures(facts: Facts):
+    for func, got in facts.funcs.items():
+        yield f"function {func}", "calls", got["calls"]
+        for metric in ("excess", "over"):
+            high = facts.histogram(func, metric).high
+            yield f"function {func}", f"{metric}_max", high
+    for func, (calls, given, excess) in facts.totals.items():
+        yield f"function {func}", "all_calls", calls
+        yield f"function {func}", "input", given
+        yield f"function {func}", "excess_total", excess
+    for func, got in facts.volumes.items():
+        yield f"function {func}", "self_volume", got["self"]
+        yield f"function {func}", "inclusive_volume", got["inclusive"]
+
+
+def _site_measures(facts: Facts):
+    for site in facts.sites.values():
+        within = f" -> {site['within']}" if site["within"] else ""
+        for metric in ("volume", "allocations", "mapped", "outlived"):
+            yield f"site {site['line']}{within}", metric, site[metric]
+    for test, got in facts.tests.items():
+        if got.get("tracked"):
+            for metric in TEST_COUNTS:
+                yield f"test {test}", metric, got[metric]
+
+
+def _array_measures(facts: Facts):
+    for got in facts.arrays.values():
+        key = f"array {got['func']}[{got['index']}] {got['dtype']}"
+        yield key, "calls", got["calls"]
+        yield key, "bytes_max", got["bytes"].high
+    for (func, at, held), got in facts.replicas.items():
+        yield f"replica {func}[{at}] <- {held}", "count", got["count"]
+    for got in facts.retained.values():
+        yield f"retain {got['func']}{got['where']}", "drag", got["drag"]
+
+
+def _other_measures(facts: Facts):
+    for row in facts.process_tests():
+        for metric in ("minor_faults", "major_faults", "rss_growth"):
+            yield f"process {row['test']}", metric, row[metric]
+    for got in facts.copies.values():
+        key = f"copy {got['line']} {got['callable']} {got['from']}->{got['to']}"
+        yield key, "calls", got["calls"]
+        yield key, "copied", got["copied"]
+
+
+def noise(runs: list) -> list[dict]:
+    """The spread of each measure over `runs` (`Facts` of the same tests run again): a
+    ``noise_run`` record (how many runs, how many measures), then a ``noise`` record per
+    measure that differed (its least and greatest value, a run without it counting 0).
+    A measure with no ``noise`` record was the same in every run."""
+    seen = [measures(one) for one in runs]
+    keys = sorted(set().union(*seen)) if seen else []
+    out = [{"kind": "noise_run", "runs": len(runs), "measures": len(keys)}]
+    for key, metric in keys:
+        values = [one.get((key, metric), 0) for one in seen]
+        low, high = min(values), max(values)
+        if high != low:
+            out.append(
+                {"kind": "noise", "key": key, "metric": metric, "runs": len(runs),
+                 "min": low, "max": high, "spread": high - low}
+            )  # fmt: skip
+    return out
+
+
+def _spread(facts: Facts, key) -> float | None:
+    """The run-to-run spread `facts` recorded for a measure: 0 when it was measured and
+    held still, None when no noise was measured."""
+    got = facts.noise.get(key)
+    if got is not None:
+        return got["spread"]
+    return 0 if facts.noise_runs else None
+
+
+def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
+    """``delta`` records, one per measure that differs between `a` and `b` (every measure
+    with `everything`): its value in each (None where absent), ``delta`` (``b - a``, an
+    absent value counting 0), ``ratio`` (``b / a``, None without both or with ``a`` 0), and
+    ``noise``, the larger run-to-run spread either side measured (None if neither did),
+    with ``within_noise`` (``|delta| <= noise``; None without a noise estimate)."""
+    left, right = measures(a), measures(b)
+    out = []
+    for key, metric in sorted(set(left) | set(right)):
+        one, two = left.get((key, metric)), right.get((key, metric))
+        delta = (two or 0) - (one or 0)
+        if not delta and not everything:
+            continue
+        spreads = [
+            s for s in (_spread(a, (key, metric)), _spread(b, (key, metric)))
+            if s is not None
+        ]  # fmt: skip
+        spread = max(spreads) if spreads else None
+        out.append(
+            {"kind": "delta", "key": key, "metric": metric, "a": one, "b": two,
+             "delta": delta, "ratio": two / one if one and two is not None else None,
+             "noise": spread,
+             "within_noise": None if spread is None else abs(delta) <= spread}
+        )  # fmt: skip
+    return out

@@ -91,7 +91,24 @@ def _churn(sub):
         help="rank tests' process counters by (default rss_growth)",
     )
     r.add_argument("facts", nargs="+", help="facts files (pysayme churn collect)")
+    d = verbs.add_parser(
+        "diff",
+        help="per-measure deltas between two facts files, as JSON lines (runs no test)",
+    )
+    d.add_argument("before", help="the facts of the run compared with")
+    d.add_argument("after", help="the facts of the run compared")
+    d.add_argument("--out", help="write the deltas here, not to stdout")
+    d.add_argument(
+        "--all", action="store_true", help="every measure, not only those that changed"
+    )
     g = verbs.add_parser("collect", help="run the tests and write their memory facts")
+    g.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="run the tests this many times; keep the first run's facts and each "
+        "measure's spread over all of them (a noise estimate for churn diff)",
+    )
     g.add_argument(
         "--backend",
         choices=("tracemalloc", "memray", "arrays", "probes", "process", "copies"),
@@ -320,58 +337,97 @@ def _peak(a):
 
 
 def _churn_cmd(a):
-    return _churn_collect(a) if a.verb == "collect" else _churn_report(a)
+    return {"collect": _churn_collect, "diff": _churn_diff}.get(a.verb, _churn_report)(
+        a
+    )
 
 
-def _churn_collect(a):
-    """``pysayme churn collect``: run the tests with a backend writing facts."""
-    if os.path.exists(a.facts) and not a.append:
-        os.remove(a.facts)
+def _backend(a, path):
+    """The environment and plugin that run backend `a.backend` into the facts at `path`."""
     env = {**os.environ}
+    path = os.path.abspath(path)
     if a.backend == "memray":
-        env.update({allocs.ENV: os.path.abspath(a.facts)})
+        env[allocs.ENV] = path
         if a.native:
             env[allocs.NATIVE] = "1"
         if a.keep_captures:
             env[allocs.KEEP] = os.path.abspath(a.keep_captures)
-        plugin = "pysayme.allocs"
-    elif a.backend in ("arrays", "probes"):
-        module = arrays if a.backend == "arrays" else probes
-        env[module.ENV] = os.path.abspath(a.facts)
-        env[module.ENV + "_MIN_BYTES"] = str(
-            module.MIN_BYTES if a.min_bytes is None else a.min_bytes
-        )
-        plugin = module.__name__
-    elif a.backend in ("process", "copies"):
+        return env, allocs.__name__
+    if a.backend in ("process", "copies"):
         module = process if a.backend == "process" else copies
-        env[module.ENV] = os.path.abspath(a.facts)
-        plugin = module.__name__
-    else:
-        env.update(
-            {
-                peak.ENV: os.path.abspath(a.facts),
-                peak.ENV
-                + "_MIN_BYTES": str(
-                    policy.MIN_BYTES if a.min_bytes is None else a.min_bytes
-                ),
-            }
-        )
+        env[module.ENV] = path
+        return env, module.__name__
+    module = {"arrays": arrays, "probes": probes}.get(a.backend)
+    if module is not None:
+        floor = module.MIN_BYTES
+    else:  # tracemalloc: the peak survey
+        module, floor = peak, policy.MIN_BYTES
         env.pop(peak.FOCUS, None)
-        plugin = "pysayme.peak"
-    done = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", plugin, *a.pytest_args],
-        env=env,
-        check=False,
-    )
+    env[module.ENV] = path
+    env[module.ENV + "_MIN_BYTES"] = str(floor if a.min_bytes is None else a.min_bytes)
+    return env, module.__name__
+
+
+def _churn_collect(a):
+    """``pysayme churn collect``: run the tests with a backend writing facts; with
+    ``--repeat N``, N times, keeping the first run's facts and the spread of every measure
+    over all N (`churn.noise`)."""
+    if os.path.exists(a.facts) and not a.append:
+        os.remove(a.facts)
+    repeat = max(a.repeat, 1)
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = [a.facts] if repeat == 1 else [
+            os.path.join(tmp, f"run{at}.jsonl") for at in range(repeat)
+        ]  # fmt: skip
+        for path in paths:
+            env, plugin = _backend(a, path)
+            done = subprocess.run(
+                [sys.executable, "-m", "pytest", "-p", plugin, *a.pytest_args],
+                env=env,
+                check=False,
+            )
+        if repeat > 1:
+            runs = [churn.load(path) for path in paths]
+            with open(paths[0], encoding="utf-8") as first:
+                text = first.read()
+            with open(a.facts, "a", encoding="utf-8") as out:
+                out.write(text)
+            churn.append(a.facts, churn.noise(runs))
     facts = churn.load(a.facts)
     print(
         f"pysayme: {a.facts}: {len(facts.headers)} processes, {len(facts.funcs)} "
         f"functions surveyed, {len(facts.sites)} allocation sites, {len(facts.tests)} "
         f"tests, {len(facts.arrays)} returned arrays, {len(facts.probes)} probes, "
-        f"{len(facts.copies)} copy sites "
-        f"(pytest exited {done.returncode})"
+        f"{len(facts.copies)} copy sites, {len(facts.noise)} noisy measures over "
+        f"{facts.noise_runs} runs (pytest exited {done.returncode})"
     )
     return 0 if facts.headers else 2
+
+
+def _churn_diff(a):
+    """``pysayme churn diff A B``: per-measure deltas, as facts; never fails a build."""
+    before, after = churn.load(a.before), churn.load(a.after)
+    if not before.headers or not after.headers:
+        missing = a.before if not before.headers else a.after
+        print(f"pysayme: no facts in {missing}", file=sys.stderr)
+        return 2
+    rows = churn.diff(before, after, everything=a.all)
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as out:
+            out.write(text)
+    else:
+        sys.stdout.write(text)
+    changed = [r for r in rows if r["delta"]]
+    quiet = sum(1 for r in changed if r["within_noise"])
+    known = any(r["noise"] is not None for r in rows)
+    print(
+        f"pysayme: {len(changed)} measures changed"
+        + (f", {quiet} of them within run-to-run noise" if known else
+           " (no noise estimate: churn collect --repeat 2 makes one)"),
+        file=sys.stderr,
+    )  # fmt: skip
+    return 0
 
 
 def _churn_report(a):

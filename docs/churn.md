@@ -66,6 +66,12 @@ pysayme churn collect --backend copies --append --facts f.jsonl -- -n 4 tests
 ```bash
 pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no test
 ```
+```bash
+pysayme churn collect --backend memray --repeat 2 --facts a.jsonl -- -n 4 tests
+```
+```bash
+pysayme churn diff a.jsonl b.jsonl --out d.jsonl  # per-measure deltas, as facts
+```
 
 - **`peak`** runs the tests under the `tracemalloc` survey and ranks calls with the
   default policy. Each top call's test is then rerun alone, watching only that function.
@@ -81,6 +87,12 @@ pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no t
   facts are, the tests' process counters if `process` facts are (joined by test id with
   memray's `test` records where both were loaded), and the copy sections if `copies`
   facts are (joined by line key with memray's `site` records).
+
+- **`churn collect --repeat N`** runs the tests N times. It keeps the first run's facts and
+  adds the spread of every measure over all N: a noise estimate for `churn diff`.
+- **`churn diff A B`** compares two facts files measure by measure and prints one JSON
+  line per measure that changed (`--all`: every measure), to stdout or `--out`. It judges
+  nothing and exits 0; a CI job applies its own thresholds.
 
 memray is an optional dependency: `pip install 'pysayme[churn]'` (Linux and macOS).
 Under pytest-xdist each worker appends its own records to the file, under a lock.
@@ -284,6 +296,45 @@ facts = churn.load(["f.jsonl"])
 rows = facts.functions(metric="over", percentile=95)
 ```
 
+## Comparing runs
+
+`churn.measures(facts)` flattens loaded facts into `(key, metric) -> number`. The key
+names the kind and the thing, with the names the facts use. A line key keeps its source
+hash, so a measure survives an edit that only moves its line.
+
+| Key | Metrics |
+|---|---|
+| `function <func>` | `calls`, `excess_max`, `over_max`, `all_calls`, `input`, `excess_total`, `self_volume`, `inclusive_volume` |
+| `site <line> -> <dependency line>` | `volume`, `allocations`, `mapped`, `outlived` |
+| `test <id>` | memray's `volume`, `mapped`, `allocations`, `peak`, `outlived` |
+| `array <func>[<position>] <dtype>` | `calls`, `bytes_max` |
+| `replica <func>[<position>] <- <func>` | `count` |
+| `retain <func><where>` | `drag` |
+| `process <id>` | `minor_faults`, `major_faults`, `rss_growth` |
+| `copy <line> <callable> <from>-><to>` | `calls`, `copied` |
+
+Probe verdicts are no measure: they are yes or no per test, not sizes.
+
+`churn diff` writes one `delta` record per measure:
+- `a` and `b`: its value in each run, None where it is absent;
+- `delta`: `b - a`, an absent value counting 0;
+- `ratio`: `b / a`, None without both values or with `a` 0;
+- `noise`: the larger spread either file recorded for it, None if neither measured noise;
+- `within_noise`: whether `|delta| <= noise`, None without an estimate.
+
+`churn collect --repeat N` writes the noise. A `noise_run` record says how many runs and
+measures there were. A `noise` record per measure that differed between runs gives its
+least and greatest value and their spread; a run without the measure counts as 0. A
+measure with no `noise` record held still, so its noise is 0.
+
+```python
+from pysayme import churn
+
+for row in churn.diff(churn.load("a.jsonl"), churn.load("b.jsonl")):
+    if row["metric"] == "volume" and row["delta"] > 64 << 20 and not row["within_noise"]:
+        print(row["key"], row["delta"])
+```
+
 ## The default policy
 
 `pysayme.policy` reads loaded facts and nothing else. Its settings come from a TOML file
@@ -396,6 +447,4 @@ which reads as a cache with no bound.
 
 - **`churn export`:** pprof, with `alloc_space`, `alloc_objects`, `peak_space` and
   `kept_space` sample types, for `pprof`, speedscope or Pyroscope.
-- **`churn diff`:** per-key deltas between two runs, as facts, for a CI job's own
-  thresholds.
-- **A noise estimate in the header:** one file run twice, the spread per key.
+- **Device memory:** CuPy and JAX arrays, and the memory pools they keep.
