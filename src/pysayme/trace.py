@@ -223,16 +223,16 @@ def use(pyproject) -> None:
     directory) from now on."""
     _SOURCE["pyproject"] = str(pyproject)
     settings.cache_clear()
-    scope.cache_clear()
+    project_scope.cache_clear()
 
 
-#: The variables a process's children take `scope` from: roots and exclude globs, each
+#: The variables a process's children take `project_scope` from: roots and exclude globs, each
 #: joined by ``os.pathsep``.
 ROOTS, EXCLUDE = "PYSAYME_ROOTS", "PYSAYME_EXCLUDE"
 
 
 @functools.cache
-def scope() -> tuple[tuple, tuple]:
+def project_scope() -> tuple[tuple, tuple]:
     """``(roots, exclude)`` of ``[tool.pysayme]``, as ``pysayme check`` reads them: the
     project paths (``["."]`` by default) and the globs left out (a list, or a table's
     keys), relative to the pyproject's directory. `ROOTS` and `EXCLUDE` override them.
@@ -261,7 +261,7 @@ def in_scope(rel: str) -> bool:
     and under a root, or test code (`testing`), which the backends tell apart."""
     if rel == ".." or rel.startswith("../"):
         return False
-    roots, exclude = scope()
+    roots, exclude = project_scope()
     if any(fnmatch.fnmatch(rel, pattern) for pattern in exclude):
         return False
     return testing(rel) or any(

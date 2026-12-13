@@ -164,20 +164,20 @@ def test_the_backends_scope_is_check_s_roots_and_excludes(tmp_path, monkeypatch)
     monkeypatch.delenv(trace.EXCLUDE, raising=False)
     trace.use(tmp_path / "pyproject.toml")
     try:
-        assert trace.scope() == (("src", "one.py"), ("src/gen/*",))
+        assert trace.project_scope() == (("src", "one.py"), ("src/gen/*",))
         assert trace.in_scope("src/pkg/a.py") and trace.in_scope("one.py")
         assert trace.in_scope("tests/test_a.py")  # test code: told apart later
         assert not trace.in_scope("src/gen/b.py") and not trace.in_scope("scripts/x.py")
         assert not trace.in_scope("srcx/a.py") and not trace.in_scope("../tmp/r.py")
         monkeypatch.setenv(trace.ROOTS, "scripts")
         monkeypatch.setenv(trace.EXCLUDE, "")
-        trace.scope.cache_clear()
+        trace.project_scope.cache_clear()
         assert trace.in_scope("scripts/x.py") and not trace.in_scope("src/pkg/a.py")
     finally:
         monkeypatch.delenv(trace.ROOTS)
         monkeypatch.delenv(trace.EXCLUDE)
         trace.use("pyproject.toml")
-    assert trace.scope()[0] == ("src", "tests", "tools")  # pysayme's own
+    assert trace.project_scope()[0] == ("src", "tests", "tools")  # pysayme's own
 
 
 SCOPED = {
