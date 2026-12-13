@@ -20,7 +20,8 @@ they find.
 Each has its own backend, and both write to the same facts file. A third backend,
 `arrays`, measures what project functions return: how wide their arrays are for the values
 they hold, and whether they repeat memory already held. A fourth, `probes`, changes a
-returned array and records what changed downstream.
+returned array and records what changed downstream. A fifth, `process`, records what each
+test cost the process: page faults, its resident high-water mark and the malloc arena.
 
 | Metric | `tracemalloc` backend (`peak`) | memray backend (`pysayme[churn]`) |
 |---|---|---|
@@ -55,6 +56,9 @@ pysayme churn collect --backend arrays --append --facts f.jsonl -- -n 4 tests
 pysayme churn collect --backend probes --append --facts f.jsonl -- -n 4 tests
 ```
 ```bash
+pysayme churn collect --backend process --append --facts f.jsonl -- -n 4 tests
+```
+```bash
 pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no test
 ```
 
@@ -68,8 +72,9 @@ pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no t
   `--keep-captures DIR` keeps memray's capture files.
 - **`churn report`** applies the policy to facts files, merged. It prints the peak
   sections if `tracemalloc` facts are present, the churn sections if memray facts are,
-  the returned-array sections if `arrays` facts are, and the probe sections if `probes`
-  facts are.
+  the returned-array sections if `arrays` facts are, the probe sections if `probes`
+  facts are, and the tests' process counters if `process` facts are, joined by test id
+  with memray's `test` records where both were loaded.
 
 memray is an optional dependency: `pip install 'pysayme[churn]'` (Linux and macOS).
 Under pytest-xdist each worker appends its own records to the file, under a lock.
@@ -93,6 +98,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
 | `probe_skip` | `probes` | a test not probed, and why: `failed` when observed, `died`, or `unstable` (two observed runs returned in a different order) |
+| `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
 | `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
 
 The fields, in short:
@@ -212,6 +218,27 @@ Each probe is a child of its own, in which the target's return is changed in pla
 The header lists the fills used. Each verdict is what one test showed; the policy asks for
 it in every test the array was probed in.
 
+### How the process backend counts
+
+The counters are read before each test's setup and after its teardown. They are the
+whole process's, every thread's; each xdist worker writes its own.
+- **Page faults** are `getrusage(RUSAGE_SELF)`'s minor and major faults, the difference
+  across the test. A minor fault maps a page already in memory, as the first touch of a
+  new allocation does; a major fault reads it from disk. With transparent huge pages, one
+  fault maps 2 MB.
+- **The resident high-water mark** is reset before the test by writing `5` to
+  `/proc/self/clear_refs`, and read after it as `VmHWM` in `/proc/self/status`. Where the
+  reset or the read fails (not Linux, or a locked-down `/proc`), `rss_peak` is `absent`
+  and the header says so.
+- **The malloc arena** is glibc's `mallinfo2()`, read through `ctypes` after the test.
+  `free` over `arena` is the arena's fragmentation: memory malloc holds from the system
+  but no allocation uses. Large blocks are mapped apart (`mapped`) and leave the arena:
+  from 128 kB at first, a threshold glibc raises as such blocks are freed. With another C
+  library, or glibc before 2.33, `malloc` is `absent`.
+
+`Facts.process_tests()` joins each test's counters with the memray backend's `test`
+record of the same test id, when both were loaded.
+
 ### Joining the two
 
 `Facts.functions()` joins memray's `volume` records with the survey's `totals`, of the
@@ -253,6 +280,8 @@ arrays-top = 10                # returned arrays: rows per section; 0 for all
 arrays-retain-ratio = 4        # retention: least buffer-to-views ratio named
 probes-min-bytes = 65536       # probes: least bytes an array named holds
 probes-top = 10                # probes: rows per section; 0 for all
+process-by = "rss_growth"      # tests: rss_growth, minor_faults, major_faults or arena_grown
+process-top = 10               # tests: rows; 0 for all
 ```
 
 The peak rules:
@@ -294,6 +323,10 @@ only where something project code returned after the array could have changed:
 - **Precision the tests do not ask for:** rounded, every non-float value downstream and
   the outcome were the same in every test. The tests are the only oracle here, so this may
   be their blind spot rather than the code's waste.
+
+The process rule names the `process-top` tests with the most `process-by`, where it was
+measured: `rss_growth` is the high-water mark over the resident set at the test's start.
+Each is printed with memray's volume and peak for the same test, where loaded.
 
 These are advice: `churn report` exits 0 whatever they find.
 

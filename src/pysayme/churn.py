@@ -46,7 +46,7 @@ ALL_METRICS = (
     "peak", "over", "kept", "input", "result", "volume", "mapped", "allocations",
     "lifetime", "outlived", "byte_seconds", "dtype", "fits", "range", "distinct",
     "constant_axes", "view_ratio", "replicas", "retained", "void", "partial",
-    "precision",
+    "precision", "faults", "rss_peak", "arena",
 )  # fmt: skip
 
 
@@ -94,6 +94,8 @@ TEST_COUNTS = ("volume", "mapped", "allocations", "peak", "outlived")
 #: Counts an ``array`` record sums, and those it keeps the largest of.
 ARRAY_SUMS = ("calls", "nonfinite", "inherited", "constant", "views")
 ARRAY_MAX = ("distinct", "view_ratio")
+#: Counts a ``process`` record holds, of which a test run twice keeps the larger.
+PROCESS_COUNTS = ("minor_faults", "major_faults", "rss_start", "rss_end", "rss_peak")
 #: Counts a ``retain`` record sums, and those it keeps the largest of.
 RETAIN_SUMS = ("calls", "held", "drag")
 #: The floor of the size a call's memory is compared with (`ratio`).
@@ -362,7 +364,8 @@ class Facts:
     arrays backend's `arrays` ((function, position, dtype) -> what its returns held),
     `replicas` ((function, position, earlier function) -> count and bytes) and `retained`
     ((function, where) -> its views' buffers), and the probes backend's `probes` (each
-    ``probe`` record, with its ``worker``) and `skipped` (the tests not probed, and why).
+    ``probe`` record, with its ``worker``) and `skipped` (the tests not probed, and why),
+    and the process backend's `processes` (node id -> its counters).
     """
 
     def __init__(self):
@@ -379,6 +382,7 @@ class Facts:
         self.retained: dict = {}
         self.probes: list = []
         self.skipped: list = []
+        self.processes: dict = {}
 
     def backends(self) -> set:
         return {h.get("backend") for h in self.headers}
@@ -391,7 +395,7 @@ class Facts:
             "site": self._site, "volume": self._volume, "test": self._test,
             "array": self._array, "replica": self._replica, "retain": self._retain,
             "probe": lambda r: self.probes.append({**r, "worker": worker}),
-            "probe_skip": self.skipped.append,
+            "probe_skip": self.skipped.append, "process": self._process,
         }.get(record.get("kind"))  # fmt: skip
         if handle is not None:  # a kind a later schema adds is skipped
             handle(record)
@@ -521,6 +525,34 @@ class Facts:
                      if seen and seen == held),
                  "replicas": twins}
             )  # fmt: skip
+        return out
+
+    def _process(self, record: dict) -> None:
+        """The same test in two runs keeps the larger of each count it has in both."""
+        got = self.processes.get(record["test"])
+        if got is None:
+            self.processes[record["test"]] = dict(record)
+            return
+        for k in PROCESS_COUNTS:
+            if isinstance(got[k], int) and isinstance(record[k], int):
+                got[k] = max(got[k], record[k])
+            elif isinstance(record[k], int):
+                got[k] = record[k]
+
+    def process_tests(self) -> list[dict]:
+        """Per test the process backend saw: its counters, ``rss_growth`` (its resident
+        high-water mark over its resident set at its start, None where either is absent)
+        and ``memray``, the memray backend's ``test`` record of the same test (None
+        without one)."""
+        out = []
+        for test, got in sorted(self.processes.items()):
+            peak, start = got["rss_peak"], got["rss_start"]
+            grown = (
+                peak - start
+                if isinstance(peak, int) and isinstance(start, int)
+                else None
+            )
+            out.append({**got, "rss_growth": grown, "memray": self.tests.get(test)})
         return out
 
     def probed(self) -> list[dict]:
