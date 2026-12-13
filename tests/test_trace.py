@@ -1047,9 +1047,9 @@ def test_a_child_writes_as_it_goes_so_a_killed_worker_loses_little(
 
 def test_pysayme_itself_is_not_a_call_site():
     # pylint: disable=protected-access
-    assert not tr._project(str(CHILD / "sitecustomize.py"))
-    assert not tr._project(tr.__file__)
-    assert tr._project(str(Path(__file__).resolve()))
+    assert not tr.project_file(str(CHILD / "sitecustomize.py"))
+    assert not tr.project_file(tr.__file__)
+    assert tr.project_file(str(Path(__file__).resolve()))
 
 
 def run_sitecustomize():

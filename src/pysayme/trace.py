@@ -460,7 +460,7 @@ def _key(bind, args: tuple, kwargs: dict) -> tuple[str, tuple, int, bool]:
 # -- the trace --------------------------------------------------------------------------------
 
 
-def _project(name: str) -> bool:
+def project_file(name: str) -> bool:
     """Whether a frame's file is project code: not pysayme, the standard library or an
     installed package."""
     path = os.path.normpath(name)
@@ -489,7 +489,7 @@ def _started(code, _offset):
     try:
         project = _PROJECT_FILES.get(code.co_filename)
         if project is None:
-            project = _PROJECT_FILES[code.co_filename] = _project(code.co_filename)
+            project = _PROJECT_FILES[code.co_filename] = project_file(code.co_filename)
         if not project:
             return sys.monitoring.DISABLE
         _invocations()[id(sys._getframe(1))] = next(_SERIALS)
@@ -545,8 +545,25 @@ def _serial(frame) -> int:
 
 
 @functools.cache
-def _relative(name: str, base: str) -> str:
+def relative(name: str, base: str) -> str:
+    """A file's path relative to `base`, with forward slashes."""
     return pathlib.Path(os.path.relpath(name, base)).as_posix()
+
+
+_TESTING = ("tests", "test", "testing")
+
+
+def testing(rel: str) -> bool:
+    """Whether a project-relative path is test code: under a tests directory, a
+    ``test_*.py`` or ``*_test.py`` module, or a ``conftest.py``."""
+    parts = pathlib.PurePosixPath(rel).parts
+    name = parts[-1] if parts else ""
+    return (
+        any(p in _TESTING for p in parts[:-1])
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+    )
 
 
 def _where(frame) -> tuple[str, str, list, bool]:
@@ -561,10 +578,10 @@ def _where(frame) -> tuple[str, str, list, bool]:
     stack = []
     while frame is not None and len(stack) < STACK:
         name = frame.f_code.co_filename
-        if _project(name) and not name.endswith(forwarders):
+        if project_file(name) and not name.endswith(forwarders):
             if len(path) < DEPTH:
                 path.append(f"{os.path.relpath(name)}:{frame.f_lineno}")
-            func = f"{_relative(name, base)}:{frame.f_code.co_qualname}"
+            func = f"{relative(name, base)}:{frame.f_code.co_qualname}"
             stack.append([func, frame.f_lineno, _serial(frame)])
         frame = frame.f_back
     stack.reverse()
@@ -932,7 +949,7 @@ class _Loader:
     def exec_module(self, module) -> None:
         """Run the module, then put the inner loader back where the import put this one."""
         spec = getattr(module, "__spec__", None)
-        quiet = not _project(getattr(spec, "origin", None) or "")
+        quiet = not project_file(getattr(spec, "origin", None) or "")
         trace = _top()
         held = trace.depth() if trace else 0
         if trace and quiet:
