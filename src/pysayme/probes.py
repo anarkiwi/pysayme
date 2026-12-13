@@ -40,7 +40,8 @@ import numpy as np
 import pytest
 from _pytest.runner import runtestprotocol
 
-from . import __version__, churn, trace
+from . import __version__, arraylike, churn, trace
+from .arraylike import isa
 from .arrays import returned
 
 ENV = "PYSAYME_PROBES"
@@ -104,7 +105,7 @@ def _array(value: np.ndarray, full, decision, depth) -> bool:
 
 
 def _members(value, full, decision, depth) -> bool:
-    if isinstance(value, (set, frozenset)):
+    if isa(value, (set, frozenset)):
         items = sorted(value, key=repr)
     else:
         items = list(value)
@@ -121,22 +122,20 @@ def _members(value, full, decision, depth) -> bool:
 def _digest(value, full, decision, depth=0) -> bool:
     """Fold `value` into `full` (every byte) and `decision` (every non-float byte, and the
     dtype and shape of float arrays); whether it held a non-float leaf."""
-    if isinstance(value, np.ndarray):
+    if isa(value, np.ndarray):
         return _array(value, full, decision, depth)
-    if isinstance(value, (float, complex, np.floating, np.complexfloating)):
+    if isa(value, (float, complex, np.floating, np.complexfloating)):
         full.update(repr(value).encode())
         decision.update(b"f")
         return False
-    if value is None or isinstance(
-        value, (bool, int, str, bytes, np.integer, np.bool_)
-    ):
+    if value is None or isa(value, (bool, int, str, bytes, np.integer, np.bool_)):
         text = repr(value).encode()
         full.update(text)
         decision.update(text)
         return True
-    if isinstance(value, (tuple, list, set, frozenset)):
+    if isa(value, (tuple, list, set, frozenset)):
         return _members(value, full, decision, depth)
-    if isinstance(value, dict):
+    if isa(value, dict):
         tag = f"d{len(value)}".encode()
         full.update(tag)
         decision.update(tag)
@@ -148,8 +147,8 @@ def _digest(value, full, decision, depth=0) -> bool:
     name = type(value).__name__.encode()
     full.update(name)
     decision.update(name)
-    fields = getattr(value, "__dict__", None)
-    if depth < DEPTH and isinstance(fields, dict) and not isinstance(value, type):
+    fields = arraylike.fields(value)
+    if depth < DEPTH and fields is not None:
         out = False
         for k, one in list(fields.items())[:MEMBERS]:
             full.update(str(k).encode())
@@ -313,7 +312,7 @@ def _own(frame, code, value) -> bool:
     memory."""
     names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
     f_locals = frame.f_locals
-    given = [f_locals[n] for n in names if isinstance(f_locals.get(n), np.ndarray)]
+    given = [f_locals[n] for n in names if isa(f_locals.get(n), np.ndarray)]
     return value.flags.writeable and not any(
         np.may_share_memory(value, one) for one in given
     )

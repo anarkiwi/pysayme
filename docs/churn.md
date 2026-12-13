@@ -140,6 +140,22 @@ survive edits that only move lines. Dependencies are named from their package di
 on (`numpy/_core/numeric.py:232`), the standard library from its directory on
 (`ast.py:50`).
 
+### What a backend reads of a value
+
+Every backend looks at the arguments and returns of project code, `self` included, and
+reads them from their type (`pysayme.arraylike`). A project class may define
+`__getattribute__` or `__getattr__`, and a half-built object's may raise anything. So no
+backend asks an object for an attribute through its own lookup, nor calls `isinstance`,
+which asks for `__class__`:
+- whether a value is an array, a tuple, a dict or a scalar is read from `type(value)`;
+- an object's fields are its instance dictionary, read through `object.__getattribute__`,
+  and only when its type keeps it in CPython's own slot;
+- a property, a descriptor with a Python `__get__`, and an attribute only
+  `__getattr__` serves read as absent.
+
+The copies backend still evaluates a call's `dtype` argument again in the calling frame,
+as the line itself did (see below); a hook that raises there makes the dtype `?`.
+
 ### How the `tracemalloc` survey measures
 
 `sys.monitoring` numbers each project call. Each call resets the `tracemalloc` peak at its

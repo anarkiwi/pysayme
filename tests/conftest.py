@@ -299,9 +299,9 @@ def fixture_here(monkeypatch, project):  # pylint: disable=redefined-outer-name
         tracemalloc.stop()
 
 
-def collect(where, out, *options, tests=()):
+def collect(where, out, *options, tests=(), passed=False):
     """``pysayme churn collect --facts out *options -- *tests tests`` in the project at
-    `where`; the facts it wrote."""
+    `where`; the facts it wrote. With `passed`, the tests must have passed too."""
     from pysayme import churn  # pylint: disable=import-outside-toplevel
 
     env = {**os.environ, "PYTHONPATH": str(where)}
@@ -312,4 +312,5 @@ def collect(where, out, *options, tests=()):
         cwd=where, env=env, capture_output=True, text=True, check=False,
     )  # fmt: skip
     assert done.returncode == 0, done.stdout + done.stderr
+    assert not passed or "(pytest exited 0)" in done.stdout, done.stdout + done.stderr
     return churn.load(out)

@@ -40,11 +40,13 @@ import sys
 import sysconfig
 import threading
 import tracemalloc
+import types
 from pathlib import Path
 
 import numpy as np
 
-from . import churn, trace
+from . import arraylike, churn, trace
+from .arraylike import isa
 from .churn import mb
 from .trace import SOLE as _SOLE
 from .trace import SOLE_BASE as _SOLE_BASE
@@ -76,45 +78,26 @@ _ident = threading.get_ident
 MEMBERS, DEPTH = 64, 2
 
 
-def _nbytes(value) -> int | None:
-    """The bytes of an array of any array-API library (numpy's, or a wrapper such as
-    ``array_api_strict``'s), or None for anything else."""
-    if isinstance(value, np.ndarray):
-        return value.nbytes
-    if not hasattr(value, "__array_namespace__"):
-        return None
-    size = getattr(value, "nbytes", None)
-    if isinstance(size, int):
-        return size
-    inner = getattr(value, "_array", None)
-    if isinstance(inner, np.ndarray):
-        return inner.nbytes
-    try:
-        return int(value.size) * int(np.dtype(str(value.dtype)).itemsize)
-    except (TypeError, ValueError, AttributeError):
-        return 0
-
-
 def _arrays(value, depth=0, seen=None) -> int:
     """The bytes of the arrays `value` holds: itself, the members of a tuple, list or dict,
     the fields of an object (``self`` holds the data a method works on), `DEPTH` levels
     down, each array once."""
     seen = set() if seen is None else seen
-    size = _nbytes(value)
+    size = arraylike.nbytes(value)
     if size is not None:
         if id(value) in seen:
             return 0
         seen.add(id(value))
         return size
-    if depth >= DEPTH or value is None or isinstance(value, (str, bytes, int, float)):
+    if depth >= DEPTH or value is None or isa(value, (str, bytes, int, float)):
         return 0
     if type(value) in (tuple, list):  # pylint: disable=unidiomatic-typecheck
         members = value[:MEMBERS]
-    elif isinstance(value, dict):
+    elif type(value) is dict:  # pylint: disable=unidiomatic-typecheck
         members = list(value.values())[:MEMBERS]
     else:
-        fields = getattr(value, "__dict__", None)
-        if not isinstance(fields, dict) or isinstance(value, type):
+        fields = arraylike.fields(value)
+        if fields is None:
             return 0
         members = list(fields.values())[:MEMBERS]
     return sum(_arrays(one, depth + 1, seen) for one in members)
@@ -130,14 +113,14 @@ def _dying(frame, value) -> int:
     params = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
     out = 0
     for name, one in list(frame.f_locals.items()):
-        if one is value or name in params or not isinstance(one, np.ndarray):
+        if one is value or name in params or not isa(one, np.ndarray):
             continue
         if sys.getrefcount(one) != _SOLE:
             continue
         base = one.base
         if base is None:
             out += one.nbytes
-        elif isinstance(base, np.ndarray) and sys.getrefcount(base) == _SOLE_BASE:
+        elif isa(base, np.ndarray) and sys.getrefcount(base) == _SOLE_BASE:
             out += base.nbytes
         del base
     return out
@@ -533,7 +516,7 @@ class Focus:
         current, peak = tracemalloc.get_traced_memory()
         self._raise(peak)
         _reset_peak()
-        name = getattr(function, "__qualname__", None) or type(function).__name__
+        name = arraylike.static(function, "__qualname__") or type(function).__name__
         self.calls.append([current, current, self._caller(), name, 0])
         return None
 
@@ -705,9 +688,12 @@ def read(path) -> list[dict]:
 
 def _python(function) -> bool:
     """Whether a callable runs Python code of its own: a function, a method, or a C
-    wrapper of one (``functools.lru_cache``, ``functools.wraps``)."""
-    inner = getattr(function, "__func__", function)
-    return hasattr(inner, "__code__") or hasattr(inner, "__wrapped__")
+    wrapper of one (``functools.lru_cache``, ``functools.wraps``). Read from its type and
+    fields: a project object's attribute hooks are not run."""
+    inner = function.__func__ if isa(function, types.MethodType) else function
+    return isa(inner, types.FunctionType) or (
+        arraylike.static(inner, "__wrapped__") is not None
+    )
 
 
 def report(row: dict, focus: dict | None) -> list[str]:

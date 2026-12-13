@@ -43,12 +43,12 @@ from __future__ import annotations
 import collections
 import sys
 import threading
-import types
 import weakref
 
 import numpy as np
 
-from . import __version__, churn, trace
+from . import __version__, arraylike, churn, trace
+from .arraylike import isa
 from .allocs import top_tests
 from .peak import _Names
 
@@ -166,17 +166,17 @@ def root_bytes(view: np.ndarray) -> int:
     ``bytearray`` or ``memoryview`` under it; 0 for a file mapping or a buffer of unknown
     size (they cost no resident memory, or cannot be told)."""
     base = view.base
-    while isinstance(base, np.ndarray) and not base.flags.owndata:
+    while isa(base, np.ndarray) and not base.flags.owndata:
         if base.base is None:
             break
         base = base.base
-    if isinstance(base, np.memmap):
+    if isa(base, np.memmap):
         return 0
-    if isinstance(base, np.ndarray):
+    if isa(base, np.ndarray):
         return base.nbytes
-    if isinstance(base, memoryview):
+    if isa(base, memoryview):
         return 0 if type(base.obj).__name__ == "mmap" else base.nbytes
-    if isinstance(base, (bytes, bytearray)):
+    if isa(base, (bytes, bytearray)):
         return len(base)
     return 0
 
@@ -186,27 +186,26 @@ def views(value, where: str = "", depth: int = 0, out=None) -> list:
     buffer: the value itself (``""``), a member (``[i]``, ``[*]`` for a list's,
     ``['key']``) or a field (``.name``), `DEPTH` levels down."""
     out = [] if out is None else out
-    if isinstance(value, np.ndarray):
+    if isa(value, np.ndarray):
         if value.base is not None and not value.dtype.hasobject:
             out.append((where, value))
         return out
     if depth >= DEPTH or len(out) >= MEMBERS:
         return out
-    if isinstance(value, tuple):
+    if isa(value, tuple):
         members = [(f"{where}[{at}]", one) for at, one in enumerate(value[:MEMBERS])]
-    elif isinstance(value, list):  # its members are alike: one name for them all
+    elif isa(value, list):  # its members are alike: one name for them all
         members = [(f"{where}[*]", one) for one in value[:MEMBERS]]
-    elif isinstance(value, dict):
+    elif type(value) is dict:  # pylint: disable=unidiomatic-typecheck
         members = [
             (f"{where}[{key!r}]", one)
             for key, one in list(value.items())[:MEMBERS]
-            if isinstance(key, (str, int))
+            if type(key) in (str, int)  # pylint: disable=unidiomatic-typecheck
         ]
-    elif isinstance(value, (str, bytes, int, float, complex, type, types.ModuleType)):
+    elif isa(value, (str, bytes, int, float, complex)):
         members = []
     else:
-        fields = getattr(value, "__dict__", None)
-        fields = fields if isinstance(fields, dict) else {}
+        fields = arraylike.fields(value) or {}
         members = [(f"{where}.{k}", one) for k, one in list(fields.items())[:MEMBERS]]
     for name, one in members:
         views(one, name, depth + 1, out)
@@ -216,12 +215,10 @@ def views(value, where: str = "", depth: int = 0, out=None) -> list:
 def returned(value) -> list:
     """``(position, array)`` of the arrays a function returned: itself (-1), or the
     members of a tuple."""
-    if isinstance(value, np.ndarray):
+    if isa(value, np.ndarray):
         return [(-1, value)]
     if type(value) is tuple:  # pylint: disable=unidiomatic-typecheck
-        return [
-            (at, one) for at, one in enumerate(value) if isinstance(one, np.ndarray)
-        ]
+        return [(at, one) for at, one in enumerate(value) if isa(one, np.ndarray)]
     return []
 
 
@@ -234,13 +231,13 @@ def handed(frame, code) -> set:
     f_locals = frame.f_locals
     for name in code.co_varnames[:count]:
         value = f_locals.get(name)
-        if isinstance(value, dict):
+        if type(value) is dict:  # pylint: disable=unidiomatic-typecheck
             parts = value.values()
-        elif isinstance(value, (list, tuple)):
+        elif isa(value, (list, tuple)):
             parts = value
         else:
             parts = (value,)
-        seen.update(one.dtype.str for one in parts if isinstance(one, np.ndarray))
+        seen.update(one.dtype.str for one in parts if isa(one, np.ndarray))
     return seen
 
 

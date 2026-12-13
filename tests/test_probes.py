@@ -170,13 +170,18 @@ def test_digest_separates_decisions_from_floats():
     assert probes.digest(type)[2]
 
     class Bad:  # pylint: disable=too-few-public-methods
-        """An object whose fields fail to digest."""
+        """An object whose ``__dict__`` is a property, and whose repr fails."""
 
         @property
         def __dict__(self):
             raise RuntimeError
 
-    assert probes.digest(Bad()) == ("?", "?", False)
+        def __repr__(self):
+            raise RuntimeError
+
+    # The property is not run: the object digests by its type alone.
+    assert probes.digest(Bad())[0] == probes.digest(Bad())[0] != "?"
+    assert probes.digest({Bad(), Bad()}) == ("?", "?", False)  # a member fails
 
 
 def test_fills_push_a_threshold_both_ways():
