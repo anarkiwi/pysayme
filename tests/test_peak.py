@@ -1,0 +1,367 @@
+"""Per-invocation peak memory, and the lines (in dependencies too) that held it."""
+
+# pylint: disable=protected-access
+import functools
+import os
+import subprocess
+import sys
+
+import pytest
+
+import numpy as np
+
+from pysayme import churn, peak, policy
+from pysayme.policy import Policy
+from pysayme.cli import _flags
+
+PROJECT = """
+import numpy as np
+
+def padded(x):
+    wide = np.pad(x, 1 << 18)
+    return float(wide.sum())
+
+def convolved(x):
+    return float(np.convolve(x, x[:8]).max())
+
+def lean(x):
+    return float(x.sum())
+
+def outer(x):
+    return padded(x) + lean(x)
+"""
+
+TESTS = """
+import numpy as np
+from proj import outer, convolved
+
+def test_outer():
+    assert outer(np.ones(1 << 16)) > 0
+
+def test_convolved():
+    assert convolved(np.ones(1 << 18)) == 8.0
+"""
+
+
+def _run(tmp_path, out, focus=None, test="tests"):
+    env = {
+        **os.environ,
+        peak.ENV: str(out),
+        peak.ENV + "_MIN_BYTES": str(1 << 20),
+        "PYTHONPATH": str(tmp_path),
+    }
+    env.pop(peak.FOCUS, None)
+    if focus:
+        env[peak.FOCUS] = focus
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "pysayme.peak", "-p", "no:pysayme",
+         "-p", "no:cacheprovider", "-q", "-o", "addopts=", test],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stdout + done.stderr
+    return peak.read(out) if focus else churn.load(out)
+
+
+def ranked(facts, top=0, **rules):
+    return policy.ranked(facts, Policy(top=top, **rules))
+
+
+@pytest.fixture(name="project")
+def fixture_project(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[tool.pysayme]\n")
+    (tmp_path / "proj.py").write_text(PROJECT)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_proj.py").write_text(TESTS)
+    return tmp_path
+
+
+def test_the_survey_ranks_calls_by_what_they_hold_beyond_inputs_and_result(project):
+    rows = ranked(_run(project, project / "s.jsonl"))
+    by = {r["func"]: r for r in rows}
+    assert "proj.py:lean" not in by
+    padded = by["proj.py:padded"]
+    assert padded["over"] > 4e6 and padded["given"] == 1 << 19 and padded["made"] == 0
+    assert padded["test"] == "tests/test_proj.py::test_outer"
+    assert "proj.py:outer" not in by  # its peak is padded's
+    assert padded["callers"] == ["proj.py:outer"]
+    assert rows[0]["func"] == "proj.py:padded"
+
+
+def test_a_focus_names_the_dependency_line_that_held_the_peak(project):
+    got = _run(
+        project, project / "f.jsonl", "proj.py:padded", "tests/test_proj.py::test_outer"
+    )
+    [focus] = got
+    places = [(p, d) for p, d, _ in focus["live"]]
+    assert any(p == "proj.py:5" and "numpy" in d for p, d in places), places
+    lines = peak.report(ranked(_run(project, project / "s.jsonl"), 1)[0], focus)
+    assert any("live at the peak: proj.py:5 -> numpy" in line for line in lines)
+
+
+def test_a_focus_charges_a_peak_inside_a_c_call_to_the_line_that_made_it(project):
+    got = _run(
+        project,
+        project / "c.jsonl",
+        "proj.py:convolved",
+        "tests/test_proj.py::test_convolved",
+    )
+    [focus] = got
+    assert focus["c_peaks"], focus
+    line, _name, size = focus["c_peaks"][0]
+    assert "numpy" in line and size >= 1 << 16
+
+
+def test_flags_keep_options_and_drop_paths_and_spreading():
+    args = ["-q", "-n", "4", "-m", "not slow", "-p", "no:x", "--no-pysayme", "tests"]
+    assert _flags(args) == ["-q", "-p", "no:x", "--no-pysayme"]
+
+
+def test_an_exception_through_library_code_leaves_the_survey_running(tmp_path):
+    (tmp_path / "pyproject.toml").write_text("[tool.pysayme]\n")
+    (tmp_path / "proj.py").write_text(
+        "import json\nimport numpy as np\n\n"
+        "def parse(text):\n"
+        "    try:\n        return json.loads(text)\n    except ValueError:\n"
+        "        return None\n\n"
+        "def big(n):\n    parse('{')\n    return float(np.ones(n).sum())\n"
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_proj.py").write_text(
+        "from proj import big\n\ndef test_big():\n    assert big(1 << 20) == 1 << 20\n"
+    )
+    rows = ranked(_run(tmp_path, tmp_path / "s.jsonl"))
+    assert [r["func"] for r in rows] == ["proj.py:big"]
+
+
+def test_a_cached_python_function_is_no_c_call():
+    @functools.lru_cache
+    def cached(n):
+        return n
+
+    assert peak._python(cached)
+    assert not peak._python(len)
+
+
+RANKING = """
+import numpy as np
+
+_PLANS = {}
+
+def steep(x):
+    wide = np.zeros(x.size * 64)
+    return float(wide.sum() + x.sum())
+
+def heavy(x):
+    wide = x * 2.0
+    wider = wide * 3.0
+    return float(wider.sum())
+
+def varied(x, k):
+    wide = np.zeros(x.size * k)
+    return float(wide.sum())
+
+def imports(x):
+    import importlib, sys
+    sys.modules.pop("proj_heavy_module", None)
+    importlib.import_module("proj_heavy_module")
+    return float(x.sum())
+
+def planned(x):
+    if x.size not in _PLANS:
+        _PLANS[x.size] = np.ones(1 << 20)  # 8 MB, once a size
+        scratch = np.ones(1 << 20)
+        del scratch
+    return float(x.sum())
+"""
+
+RANKING_TESTS = """
+import numpy as np
+from proj import heavy, imports, planned, steep, varied
+
+def test_steep():
+    assert steep(np.ones(1 << 13)) == 1 << 13
+
+def test_heavy():
+    assert heavy(np.ones(1 << 21)) > 0
+
+def test_planned():
+    for _ in range(3):
+        assert planned(np.ones(1 << 10)) == 1 << 10
+
+def test_imports():
+    assert imports(np.ones(1 << 10)) == 1 << 10
+
+def test_varied():
+    assert varied(np.ones(1 << 10), 1 << 11) == 0
+    assert varied(np.ones(1 << 10), 1) == 0
+"""
+
+
+def _project(tmp_path, source, tests):
+    (tmp_path / "pyproject.toml").write_text("[tool.pysayme]\n")
+    (tmp_path / "proj_heavy_module.py").write_text(
+        "import numpy as np\nTABLE = np.ones(1 << 20)\n"
+    )
+    (tmp_path / "proj.py").write_text(source)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_proj.py").write_text(tests)
+    return tmp_path
+
+
+def test_calls_rank_by_what_they_held_for_their_size_or_in_bytes(tmp_path):
+    project = _project(tmp_path, RANKING, RANKING_TESTS)
+    records = _run(project, project / "s.jsonl")
+    by_ratio = [r["func"] for r in ranked(records)]
+    by_bytes = [r["func"] for r in ranked(records, by="bytes")]
+    pair = ("proj.py:steep", "proj.py:heavy")
+    assert [f for f in by_ratio if f in pair] == list(pair), by_ratio
+    assert [f for f in by_bytes if f in pair] == list(pair[::-1]), by_bytes
+    steep = policy.fold(records)["proj.py:steep"]
+    assert steep["ratio"] > 30
+    assert any("x the larger" in line for line in peak.report(steep, None))
+
+
+def test_a_cost_only_the_first_call_at_a_size_pays_is_left_out(tmp_path):
+    project = _project(tmp_path, RANKING, RANKING_TESTS)
+    records = _run(project, project / "s.jsonl")
+    for by in policy.RANKS:
+        assert "proj.py:planned" not in {r["func"] for r in ranked(records, by=by)}
+    # varied left nothing behind: its data, not a cost once
+    rows = {r["func"]: r for r in policy.once(records)}
+    assert set(rows) == {"proj.py:planned", "proj.py:imports"}
+    row = rows["proj.py:planned"]
+    assert row["once_bytes"] >= 8 << 20
+    assert "proj.py:varied" in {r["func"] for r in ranked(records)}
+    assert row["once_test"].endswith("test_planned")
+
+
+def test_a_focus_reports_a_repeat_at_the_size_over_the_first_call(tmp_path):
+    project = _project(tmp_path, RANKING, RANKING_TESTS)
+    got = _run(
+        project,
+        project / "f.jsonl",
+        "proj.py:planned",
+        "tests/test_proj.py::test_planned",
+    )
+    [focus] = got
+    assert focus["repeat"] and focus["excess"] < 1 << 20, focus
+
+
+GUARDED = """
+import tracemalloc
+import numpy as np
+
+def resets(n):
+    a = np.ones(n)
+    del a
+    tracemalloc.reset_peak()
+    return 0
+
+def stops(n):
+    a = np.ones(n)
+    tracemalloc.stop()
+    return float(a.sum())
+
+def held(n):
+    a = np.ones(n)
+    return float(a.sum())
+"""
+
+GUARDED_TESTS = """
+import tracemalloc
+from proj import held, resets, stops
+
+def test_resets():
+    assert resets(1 << 20) == 0
+
+def test_measures():
+    tracemalloc.start()
+    assert held(1 << 20) > 0
+    tracemalloc.stop()
+    assert tracemalloc.is_tracing()
+
+def test_stops():
+    assert stops(1 << 20) > 0
+    assert not tracemalloc.is_tracing()
+
+def test_after():
+    assert held(1 << 21) > 0
+"""
+
+
+def test_tests_that_drive_tracemalloc_are_survived_and_named(tmp_path):
+    project = _project(tmp_path, GUARDED, GUARDED_TESTS)
+    records = _run(project, project / "s.jsonl")
+    folded = policy.fold(records, Policy(by="bytes"))
+    assert folded["proj.py:resets"]["excess"] >= 8 << 20  # the peak was folded first
+    assert folded["proj.py:held"]["given"] == 0
+    assert folded["proj.py:held"]["excess"] >= 16 << 20  # after the stop, traced again
+    assert "over" not in folded.get("proj.py:stops", {})  # open at the stop: dropped
+    did = {r["test"].rpartition("::")[2]: r["did"] for r in policy.touched(records)}
+    assert did == {
+        "test_resets": ["reset_peak (folded)"],
+        "test_measures": ["start (already tracing)", "stop (kept tracing)"],
+        "test_stops": ["stop"],
+    }
+
+
+def test_inputs_count_array_api_arrays_and_fields_each_once():
+    class Held:  # pylint: disable=too-few-public-methods
+        """An object whose fields hold one array twice."""
+
+        def __init__(self, a):
+            self.a, self.b, self.n = a, a, 3
+
+    a = np.ones(100)
+    assert peak._arrays(Held(a)) == 800  # one array, held twice
+    assert peak._arrays([a, {"k": a}]) == 800
+    strict = pytest.importorskip("array_api_strict")
+    assert peak._arrays(strict.ones(10)) == 80
+
+
+def test_a_standard_library_file_is_named_from_the_library_on():
+    import ast as module  # pylint: disable=import-outside-toplevel
+
+    assert peak._site(module.__file__) == "ast.py"
+    assert peak._site("numpy/x.py") == "numpy/x.py"
+
+
+def test_a_survey_in_process_ranks_the_call_that_held_most(here, tmp_path):
+    survey = peak.Survey(1 << 20)
+    assert survey.start()
+    try:
+        survey.resume()
+        survey.scope = "t::outer"
+        assert here.outer(np.ones(1 << 16)) > 0
+        survey.resume()
+        survey.scope = "t::convolved"
+        assert here.convolved(np.ones(1 << 18)) == 8.0
+    finally:
+        survey.stop()
+    path = tmp_path / "s.jsonl"
+    churn.append(path, survey.lines())
+    rows = ranked(churn.load(path))
+    assert rows[0]["func"] == "proj.py:padded" and rows[0]["test"] == "t::outer"
+    assert rows[0]["callers"] == ["proj.py:outer"]
+
+
+def test_a_focus_in_process_names_the_line_and_the_c_call(here):
+    focus = peak.Focus("proj.py:padded")
+    assert focus.start()
+    try:
+        focus.resume()
+        focus.scope = "t::outer"
+        assert here.outer(np.ones(1 << 16)) > 0
+    finally:
+        focus.stop()
+    best = focus.best or {}
+    places = [(p, d) for p, d, _ in best["live"]]
+    assert any(p == "proj.py:5" and "numpy" in d for p, d in places), places
+    convolved = peak.Focus("proj.py:convolved")
+    assert convolved.start()
+    try:
+        convolved.resume()
+        assert here.convolved(np.ones(1 << 18)) == 8.0
+    finally:
+        convolved.stop()
+    assert (convolved.best or {}).get("c_peaks")

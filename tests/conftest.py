@@ -1,5 +1,8 @@
 """A fake installed distribution ``fakelib`` and a project that duplicates it."""
 
+import importlib
+import sys
+import tracemalloc
 from pathlib import Path
 from textwrap import dedent
 
@@ -273,3 +276,22 @@ def project(site, monkeypatch):
     """A project, outside any git work tree, duplicating ``fakelib``."""
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(site.parent))
     return write_tree(site.parent / "project", PROJECT)
+
+
+@pytest.fixture(name="here")
+def fixture_here(monkeypatch, project):  # pylint: disable=redefined-outer-name
+    """The test module's `project` as the working directory, its ``proj`` module
+    imported, trace settings its own; tracemalloc as it was, after."""
+    from pysayme import trace  # pylint: disable=import-outside-toplevel
+
+    tracing = tracemalloc.is_tracing()
+    monkeypatch.chdir(project)
+    monkeypatch.delenv("REDUNDANCY_BASE", raising=False)
+    trace.use(project / "pyproject.toml")
+    monkeypatch.syspath_prepend(str(project))
+    sys.modules.pop("proj", None)
+    yield importlib.import_module("proj")
+    sys.modules.pop("proj", None)
+    trace.use("pyproject.toml")
+    if not tracing:
+        tracemalloc.stop()

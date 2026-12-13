@@ -11,10 +11,21 @@ import sys
 import tempfile
 import time
 
-from . import __version__, advise, gate, semantic, sources, vectorize
+from . import (
+    __version__,
+    advise,
+    allocs,
+    churn,
+    gate,
+    peak,
+    policy,
+    semantic,
+    sources,
+    vectorize,
+)
 from .config import load_config
 
-COMMANDS = ("check", "rank", "vectorize", "advise")
+COMMANDS = ("check", "rank", "vectorize", "advise", "peak", "churn")
 
 
 def _common(p):
@@ -29,6 +40,85 @@ def _common(p):
         help="do not import dependencies to find their public names",
     )
     p.add_argument("roots", nargs="*", help="project directories or files")
+
+
+def _ranking(p):
+    """The default policy's settings a command line can override (`policy.Policy`)."""
+    p.add_argument("--policy", help="a TOML file of policy settings")
+    p.add_argument("--top", type=int, help="calls to rank (0: all; default 10)")
+    p.add_argument(
+        "--min-bytes",
+        type=int,
+        help=f"smallest excess recorded and ranked (default {policy.MIN_BYTES})",
+    )
+    p.add_argument(
+        "--by",
+        choices=policy.RANKS,
+        help="rank by what a call held beyond its inputs and result for their size "
+        "(ratio, the default) or in bytes",
+    )
+
+
+def _churn(sub):
+    c = sub.add_parser(
+        "churn",
+        help="collect memory facts from a test run, or judge saved ones with a policy",
+    )
+    c.set_defaults(introspect=None, roots=None)
+    verbs = c.add_subparsers(dest="verb", required=True)
+    r = verbs.add_parser(
+        "report", help="the policy's ranking and notes, from facts files (runs no test)"
+    )
+    _ranking(r)
+    r.add_argument(
+        "--churn-by", choices=policy.CHURN, help="rank lines by (default volume)"
+    )
+    r.add_argument(
+        "--churn-functions-by",
+        choices=policy.FUNCTIONS_BY,
+        help="rank functions by their own volume, with callees, or for their inputs "
+        "(default self)",
+    )
+    r.add_argument("--churn-top", type=int, help="lines and functions to rank by churn")
+    r.add_argument("facts", nargs="+", help="facts files (pysayme churn collect)")
+    g = verbs.add_parser("collect", help="run the tests and write their memory facts")
+    g.add_argument(
+        "--backend",
+        choices=("tracemalloc", "memray"),
+        default="tracemalloc",
+        help="tracemalloc: each call's peak (the peak survey); memray: every "
+        "allocation's volume and lifetime, by line (needs pysayme[churn])",
+    )
+    g.add_argument("--facts", required=True, help="the facts file to write")
+    g.add_argument(
+        "--append", action="store_true", help="add to the facts file, not replace it"
+    )
+    g.add_argument(
+        "--min-bytes",
+        type=int,
+        default=policy.MIN_BYTES,
+        help="tracemalloc: the smallest excess a call record is kept for",
+    )
+    g.add_argument("--native", action="store_true", help="memray: native stacks too")
+    g.add_argument("--keep-captures", help="memray: keep each test's capture here")
+    g.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
+
+
+def _runners(sub):
+    """``pysayme peak``: run the tests, rank calls by peak memory."""
+    k = sub.add_parser(
+        "peak",
+        help="rank project calls by memory held beyond their inputs and result, and "
+        "name the lines (in dependencies too) that held it (advice; never fails)",
+    )
+    k.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
+    k.set_defaults(introspect=None, roots=None)
+    _ranking(k)
+    k.add_argument(
+        "--facts", help="keep the facts file here (pysayme churn report reads it)"
+    )
+    k.add_argument("--no-focus", action="store_true", help="rank only, run no focus")
+    k.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
 
 
 def parser():
@@ -100,6 +190,8 @@ def parser():
     r.add_argument("--depth", type=int, default=2, help="library call depth")
     r.add_argument("--top", type=int, default=3)
     r.add_argument("--min-score", type=float, default=0.3)
+    _runners(sub)
+    _churn(sub)
     return ap
 
 
@@ -121,6 +213,230 @@ def _advise(a):
     if not found:
         print("pysayme: nothing worth refactoring at this score")
     return 0
+
+
+_SPREAD = frozenset(("-n", "--numprocesses", "-m", "-k", "--dist", "--maxprocesses"))
+
+
+_VALUED = frozenset(
+    """-p -o -W -c -r --tb --rootdir --confcutdir --basetemp --import-mode
+    --override-ini --deselect --ignore --ignore-glob --cov --cov-report --durations
+    --maxfail --timeout --log-level""".split()
+)
+
+
+def _flags(args):
+    """`args` without test paths and without the options that select or spread tests."""
+    out, skip, keep = [], False, False
+    for arg in args:
+        if skip:
+            skip = False
+        elif keep:
+            out.append(arg)
+            keep = False
+        elif arg in _SPREAD:
+            skip = True
+        elif arg.split("=", 1)[0] in _SPREAD or not arg.startswith("-"):
+            continue
+        else:
+            out.append(arg)
+            keep = arg in _VALUED
+    return out
+
+
+def _policy(a) -> policy.Policy:
+    """The policy file's settings (or the defaults), overridden by the command line."""
+    return policy.read_policy(a.policy).but(
+        top=a.top,
+        min_bytes=a.min_bytes,
+        by=a.by,
+        churn_by=getattr(a, "churn_by", None),
+        churn_top=getattr(a, "churn_top", None),
+        churn_functions_by=getattr(a, "churn_functions_by", None),
+    )
+
+
+def _peak(a):
+    rules = _policy(a)
+    base = [sys.executable, "-m", "pytest", "-p", "pysayme.peak"]
+    with tempfile.TemporaryDirectory() as tmp:
+        survey = a.facts or os.path.join(tmp, "survey.jsonl")
+        if a.facts and os.path.exists(a.facts):
+            os.remove(a.facts)  # the facts of this run only
+        env = {
+            **os.environ,
+            peak.ENV: survey,
+            peak.ENV + "_MIN_BYTES": str(rules.min_bytes),
+        }
+        env.pop(peak.FOCUS, None)
+        subprocess.run(base + list(a.pytest_args), env=env, check=False)
+        facts = churn.load(survey)
+        rows = policy.ranked(facts, rules)
+        flags = _flags(a.pytest_args)
+        listed = {row["func"] for row in rows}
+        for at, row in enumerate(rows):
+            focus = None
+            inside = row.get("within") in listed  # that call's focus says it
+            if not a.no_focus and not inside and row.get("test", "-") != "-":
+                out = os.path.join(tmp, f"focus{at}.jsonl")
+                run_env = {
+                    **env,
+                    peak.ENV: out,
+                    peak.FOCUS: row["func"],
+                    peak.GIVEN: str(row["given"]),
+                }
+                subprocess.run(
+                    base + flags + ["-q", row["test"]],
+                    env=run_env,
+                    check=False,
+                    capture_output=True,
+                )
+                got = peak.read(out)
+                focus = got[0] if got else None
+            print("\n".join(peak.report(row, focus)))
+    _peak_notes(facts, rules)
+    if not rows:
+        print(
+            f"pysayme: no call held {rules.min_bytes} bytes beyond its inputs and result"
+        )
+    return 0
+
+
+def _churn_cmd(a):
+    return _churn_collect(a) if a.verb == "collect" else _churn_report(a)
+
+
+def _churn_collect(a):
+    """``pysayme churn collect``: run the tests with a backend writing facts."""
+    if os.path.exists(a.facts) and not a.append:
+        os.remove(a.facts)
+    env = {**os.environ}
+    if a.backend == "memray":
+        env.update({allocs.ENV: os.path.abspath(a.facts)})
+        if a.native:
+            env[allocs.NATIVE] = "1"
+        if a.keep_captures:
+            env[allocs.KEEP] = os.path.abspath(a.keep_captures)
+        plugin = "pysayme.allocs"
+    else:
+        env.update(
+            {
+                peak.ENV: os.path.abspath(a.facts),
+                peak.ENV + "_MIN_BYTES": str(a.min_bytes),
+            }
+        )
+        env.pop(peak.FOCUS, None)
+        plugin = "pysayme.peak"
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", plugin, *a.pytest_args],
+        env=env,
+        check=False,
+    )
+    facts = churn.load(a.facts)
+    print(
+        f"pysayme: {a.facts}: {len(facts.headers)} processes, {len(facts.funcs)} "
+        f"functions surveyed, {len(facts.sites)} allocation sites, {len(facts.tests)} "
+        f"tests (pytest exited {done.returncode})"
+    )
+    return 0 if facts.headers else 2
+
+
+def _churn_report(a):
+    """``pysayme churn report``: the policy over saved facts; no test runs."""
+    rules = _policy(a)
+    facts = churn.load(a.facts)
+    if not facts.headers:
+        print("pysayme: no facts in " + ", ".join(a.facts), file=sys.stderr)
+        return 2
+    backends = facts.backends()
+    if "tracemalloc" in backends:
+        rows = policy.ranked(facts, rules)
+        for row in rows:
+            print("\n".join(peak.report(row, None)))
+        _peak_notes(facts, rules)
+        if not rows:
+            print(
+                f"pysayme: no call held {rules.min_bytes} bytes beyond its inputs and "
+                "result"
+            )
+    if "memray" in backends:
+        _churn_notes(facts, rules)
+    return 0
+
+
+def _share(x):
+    """A share as a percentage that reads 100% only when it is whole."""
+    if x is None:
+        return "-"
+    return "100%" if x >= 1 else f"{min(100 * x, 99.9):.1f}%"
+
+
+def _churn_notes(facts, rules):
+    """The memray facts through the policy: the lines and functions that churn most."""
+    lines = policy.churn_lines(facts, rules)
+    print(
+        f"\npysayme: the {len(lines)} project lines that allocated the most "
+        f"({rules.churn_by}; at least {peak.mb(rules.churn_min_bytes)} on the heap):"
+    )
+    for r in lines:
+        via = f" -> {r['within']}" if r["within"] else ""
+        mapped = f", {peak.mb(r['mapped'])} mapped" if r["mapped"] else ""
+        print(
+            f"  {r['line']}{via} ({r['func']}): {peak.mb(r['volume'])} in "
+            f"{r['allocations']} allocations{mapped}, {peak.mb(r['mean'])} each; "
+            f"median lifetime: {peak.mb(r['lifetime'] or 0)} allocated meanwhile; "
+            f"{_share(r['freed_share'])} freed in its test, {peak.mb(r['outlived'])} "
+            f"outlived it; most in {r['test']}"
+        )
+    funcs = policy.churn_functions(facts, rules)
+    what = {
+        "self": "allocated the most themselves",
+        "inclusive": "allocated the most with their callees",
+        "amplification": "allocated the most for their inputs (every call, at least "
+        f"{peak.mb(rules.churn_input_floor)} each)",
+    }[rules.churn_functions_by]
+    print(f"\npysayme: the {len(funcs)} functions that {what}:")
+    for r in funcs:
+        extra = ""
+        if r["amplified"] is not None:
+            extra += f", {r['amplified']:.1f}x their inputs"
+        if r["recycling"] is not None:
+            extra += f", {r['recycling']:.1f}x their peaks summed"
+        if extra:
+            extra += f" over {r['all_calls']} calls"
+        print(
+            f"  {r['func']}: {peak.mb(r['self_volume'])} its own, {peak.mb(r['volume'])} "
+            f"with callees, in {r['allocations']} allocations{extra}"
+        )
+    untracked = [t for t in facts.tests.values() if not t.get("tracked")]
+    if untracked:
+        print(f"\npysayme: {len(untracked)} tests could not be tracked:")
+        for t in untracked[: peak.LINES]:
+            print(f"  {t['test']}: {t.get('why', '?')}")
+
+
+def _peak_notes(facts, rules):
+    """The one-time costs left out, and the tests that drove tracemalloc themselves."""
+    once = policy.once(facts, rules)
+    if once:
+        print(
+            f"\npysayme: {len(once)} functions' first calls at an input size held more "
+            "than a later call as large (a cache filled, a plan made, an import): "
+            "one-time costs, left out of the ranking:"
+        )
+        for row in once[: peak.LINES]:
+            print(
+                f"  {row['func']}: up to {peak.mb(row['once_bytes'])} "
+                f"({row['once_test']})"
+            )
+    tests = policy.touched(facts)
+    if tests:
+        print(
+            f"\npysayme: {len(tests)} tests drove tracemalloc themselves; a stop or "
+            "clear left their calls open at the time out:"
+        )
+        for r in tests[: peak.LINES]:
+            print(f"  {r['test']}: {', '.join(r['did'])}")
 
 
 def _vectorize(a):
@@ -268,10 +584,14 @@ def main(argv=None):
     flags = ("private", "cache", "self_join", "behaviour", "vectorize")
     over.update({k: getattr(a, k, None) for k in flags})
     over["introspect"] = a.introspect
-    if a.command == "vectorize":
-        return _vectorize(a)
-    if a.command == "advise":
-        return _advise(a)
+    alone = {
+        "vectorize": _vectorize,
+        "advise": _advise,
+        "peak": _peak,
+        "churn": _churn_cmd,
+    }
+    if a.command in alone:
+        return alone[a.command](a)
     cfg = load_config(a.config, roots=a.roots or None, **over)
     if not cfg.dists:
         print("pysayme: no dependencies to check against", file=sys.stderr)
