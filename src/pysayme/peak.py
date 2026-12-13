@@ -181,35 +181,53 @@ class _Names:
 #: The module's own functions, bound before a test can replace or wrap them.
 _start, _stop = tracemalloc.start, tracemalloc.stop
 _clear, _reset_peak = tracemalloc.clear_traces, tracemalloc.reset_peak
-_is_tracing = tracemalloc.is_tracing
+_is_tracing, _traced = tracemalloc.is_tracing, tracemalloc.get_traced_memory
 
 
 class Guard:
-    """``tracemalloc`` while a watch traces, for the tests that use it themselves.
+    """``tracemalloc`` while a watch traces, for the tests that use it themselves. Every
+    watch that keeps ``tracemalloc`` running (the peak survey and focus, the copies backend)
+    installs one.
 
-    - ``start()`` while tracing does nothing (as in CPython), and the matching ``stop()``
-      keeps tracing: the test measured, and the watch goes on.
+    - ``start()`` while tracing does not restart it (as in CPython), and the matching
+      ``stop()`` keeps tracing: the test measured, and the watch goes on. In between, the
+      test sees its own numbers: ``get_traced_memory()`` is counted from the ``start()``
+      (``current`` less what was traced then, ``peak`` the most held since, every peak the
+      watch reset on its way included), as a ``start()`` of its own would have counted.
     - ``reset_peak()`` first folds the peak into the watch's open calls.
     - A ``stop()`` of tracing the test did not start, or ``clear_traces()``, ends it: the
       watch drops the calls open at the time, and tracing restarts at the next test.
 
     Each is noted against the test (`touched`), so a report can say which tests' numbers
     are partial. A stop the guard did not see (a name bound before it was installed) is
-    found at the next project call and noted as ``stopped``."""
+    found at the next project call and noted as ``stopped``. The watch resets the peak
+    through `reset`, so the test's peak keeps what each reset dropped."""
 
-    NAMES = ("start", "stop", "clear_traces", "reset_peak")
+    NAMES = ("start", "stop", "clear_traces", "reset_peak", "get_traced_memory")
 
     def __init__(self, watch):
         self.watch = watch
         self.nested = 0
+        self.base = self.high = 0  # traced at the test's start(), and its peak since
         self.touched: dict = {}
         self.held: dict = {}
 
     def note(self, what: str) -> None:
         self.touched.setdefault(self.watch.scope, set()).add(what)
 
+    def reset(self, peak=None) -> None:
+        """Reset the peak for the watch: a test measuring keeps `peak` (read now if
+        None) as its own."""
+        if self.nested:
+            self.high = max(self.high, _traced()[1] if peak is None else peak)
+        _reset_peak()
+
     def start(self, nframe: int = 1):
         if _is_tracing():
+            if not self.nested:
+                self.watch.fold()
+                _reset_peak()
+                self.base = self.high = _traced()[0]
             self.nested += 1
             self.note("start (already tracing)")
             return None
@@ -227,12 +245,26 @@ class Guard:
     def clear_traces(self):
         self.note("clear_traces")
         self.watch.lost()
+        if self.nested:
+            self.base = self.high = 0
         return _clear()
 
     def reset_peak(self):
         self.note("reset_peak (folded)")
         self.watch.fold()
-        return _reset_peak()
+        _reset_peak()
+        if self.nested:
+            self.high = _traced()[0]
+
+    def get_traced_memory(self):
+        current, peak = _traced()
+        if not self.nested:
+            return current, peak
+        return max(current - self.base, 0), max(peak, self.high) - self.base
+
+    def resume(self) -> None:
+        """Between tests: a test's unmatched ``start()`` is forgotten."""
+        self.nested = 0
 
     def install(self) -> None:
         for name in self.NAMES:
@@ -286,7 +318,7 @@ class Survey:
 
     def fold(self) -> None:
         """Before a test resets the peak: the innermost open call keeps it."""
-        self._charge(tracemalloc.get_traced_memory()[1], None)
+        self._charge(_traced()[1], None)
 
     def _charge(self, peak, within) -> None:
         """The innermost open call reached `peak`: its own (`within` None) or inside the
@@ -307,9 +339,9 @@ class Survey:
         self.tracing = tracing
         frame = _frame(1)
         given = _given(code, frame)
-        current, peak = tracemalloc.get_traced_memory()
+        current, peak = _traced()
         self._charge(peak, None)  # the parent's own
-        _reset_peak()
+        self.guard.reset(peak)
         self.stack.append(
             [func, id(frame), current, current, given, None, tracing, len(sys.modules)]
         )
@@ -327,7 +359,7 @@ class Survey:
         if not self.stack:
             return None
         _, _, entry, inner, given, within, valid, modules = self.stack.pop()
-        current, peak = tracemalloc.get_traced_memory()
+        current, peak = _traced()
         if peak > inner:
             inner, within = peak, None
         self._charge(inner, func)
@@ -338,12 +370,12 @@ class Survey:
             # The record's own allocations, made while the call's locals are still alive,
             # would raise the caller's high-water mark above the call's peak: they are
             # charged to the call's, so a caller whose peak was this call's still says so.
-            grown = tracemalloc.get_traced_memory()[0] - current
+            grown = _traced()[0] - current
             if self.stack and grown > 0:
                 parent = self.stack[-1]
                 if parent[5] == func:
                     parent[3] = max(parent[3], inner + grown)
-            _reset_peak()
+            self.guard.reset()
         return None
 
     def _record(self, func, held, given, value, within) -> None:
@@ -391,7 +423,7 @@ class Survey:
 
     def resume(self) -> None:
         """Between tests: tracing a test stopped starts again."""
-        self.guard.nested = 0
+        self.guard.resume()
         if not _is_tracing():
             _start(1)
         self.tracing = True
@@ -442,7 +474,7 @@ class Focus:
         self.valid = False
 
     def fold(self) -> None:
-        self._raise(tracemalloc.get_traced_memory()[1])
+        self._raise(_traced()[1])
 
     def _raise(self, peak) -> None:
         """The watched call, and the C call open inside it, reached `peak`."""
@@ -465,8 +497,8 @@ class Focus:
             self.key = (given == self.given, given in self.sizes)
             self.sizes.add(given)
             self.valid = _is_tracing()
-            self.entry, _ = tracemalloc.get_traced_memory()
-            _reset_peak()
+            self.entry, _ = _traced()
+            self.guard.reset()
             self.high = self.entry
             self.next = self.entry + BLOCK
             events = sys.monitoring.events
@@ -486,7 +518,7 @@ class Focus:
         if not self.depth:
             sys.monitoring.set_events(self.inner, 0)
             self._watch()
-            self.peak = max(self.peak, tracemalloc.get_traced_memory()[1])
+            self.peak = max(self.peak, _traced()[1])
             self._close()
         return None
 
@@ -496,11 +528,11 @@ class Focus:
 
     # tool B: everything while it runs
     def _watch(self):
-        current = tracemalloc.get_traced_memory()[0]
+        current = _traced()[0]
         if current >= self.next:
             self.snapshot = None
             self.snapshot = tracemalloc.take_snapshot()
-            self.high = tracemalloc.get_traced_memory()[0]
+            self.high = _traced()[0]
             self.next = self.high + max(BLOCK, (self.high - self.entry) // 4)
 
     def _caller(self):
@@ -513,9 +545,9 @@ class Focus:
         self._watch()
         if _python(function):
             return None  # a Python function: its own events follow
-        current, peak = tracemalloc.get_traced_memory()
+        current, peak = _traced()
         self._raise(peak)
-        _reset_peak()
+        self.guard.reset(peak)
         name = arraylike.static(function, "__qualname__") or type(function).__name__
         self.calls.append([current, current, self._caller(), name, 0])
         return None
@@ -526,7 +558,7 @@ class Focus:
         if _python(function):
             return None
         entry, inner_peak, line, name, nested = self.calls.pop()
-        peak = max(inner_peak, tracemalloc.get_traced_memory()[1])
+        peak = max(inner_peak, _traced()[1])
         self.peak = max(self.peak, peak)
         transient = peak - entry
         if self.calls:
@@ -625,7 +657,7 @@ class Focus:
         return True
 
     def resume(self) -> None:
-        self.guard.nested = 0
+        self.guard.resume()
         if not _is_tracing():
             _start(FRAMES)
 

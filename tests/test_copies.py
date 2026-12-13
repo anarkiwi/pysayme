@@ -9,7 +9,7 @@ import tracemalloc
 import numpy as np
 import pytest
 
-from conftest import collect
+from conftest import collect, write_tree
 from pysayme import churn, copies, policy, trace
 from pysayme.cli import main
 
@@ -196,3 +196,55 @@ def test_two_processes_merge_and_the_plugin_writes_once(tmp_path):
     assert got["tests"] == {"t::x": 8212} and got["bytes"].count == 4
     line = facts.copy_lines()[0]
     assert line["copied"] == 8212 and line["volume"] is None
+
+
+MEASURED = {
+    "proj.py": """
+        import numpy as np
+
+        KEPT = []
+
+
+        def keep():
+            KEPT.append(np.ones(4 << 20))  # 32 MB traced before the test measures
+
+
+        def work():
+            return float(np.ones(1 << 17).astype(np.float32).sum())  # 1 MB, 0.5 MB
+    """,
+    "tests/test_proj.py": """
+        import tracemalloc
+
+        from proj import keep, work
+
+
+        def test_a_keep():
+            keep()
+
+
+        def test_b_measures_its_own_memory():
+            tracemalloc.start()
+            try:
+                assert work() > 0
+                current, peak = tracemalloc.get_traced_memory()
+                tracemalloc.reset_peak()
+                again = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            assert tracemalloc.is_tracing()  # the watch's tracing goes on
+            assert 1 << 20 <= peak < 4 << 20, peak
+            assert current < 1 << 20 and again < 1 << 20, (current, again)
+    """,
+}
+
+
+@pytest.mark.parametrize("backend", ["copies", "tracemalloc"])
+def test_a_test_that_measures_its_own_memory_sees_its_own_numbers(tmp_path, backend):
+    write_tree(tmp_path, MEASURED)
+    facts = collect(tmp_path, tmp_path / "f.jsonl", "--backend", backend, passed=True)
+    did = {t["test"].rpartition("::")[2]: t["did"] for t in facts.touched}
+    assert did["test_b_measures_its_own_memory"] == [
+        "reset_peak (folded)", "start (already tracing)", "stop (kept tracing)"
+    ]  # fmt: skip
+    if backend == "copies":
+        assert {c["func"] for c in facts.copies.values()} == {"proj.py:work"}

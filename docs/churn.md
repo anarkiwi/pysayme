@@ -112,7 +112,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `function` | `tracemalloc` | one function in one process: calls over the floor, call records dropped by the caps, and per input-size bucket (powers of two) a histogram of `excess`, `over`, `kept`, `input` and `result` |
 | `call` | `tracemalloc` | one call over the floor: `test`, `excess`, `over`, `given`, `made`, `kept`, `within`, `imported`, `first_at_size`, and for a first call `later` |
 | `totals` | `tracemalloc` | one function in one process, over every call: calls, input bytes, excess |
-| `tracemalloc` | `tracemalloc` | a test that drove `tracemalloc` itself, and what it did |
+| `tracemalloc` | `tracemalloc`, `copies` | a test that drove `tracemalloc` itself, and what it did |
 | `site` | memray | one project line, the dependency line beneath it (`within`), its function, heap `volume`, `mapped` bytes, `allocations`, bytes `freed` and `outlived` within their test, a size histogram, a lifetime histogram, and the eight tests that allocated most there |
 | `volume` | memray | one function in one process: bytes and allocations of its own (`self`) and with its callees (`inclusive`) |
 | `test` | memray | one test: whether it was tracked, its volume, mapped bytes, allocations, peak and bytes left allocated |
@@ -172,7 +172,10 @@ entry, so a nested call keeps its own peak, and the parent folds it into its own
   fields, each buffer once.
 - **The result** counts the arrays returned.
 - **Tests that drive `tracemalloc`** (start, stop, clear, reset) are survived where
-  possible and named.
+  possible and named (`tracemalloc` records). A test that starts it while the survey
+  traces, measures and stops it sees its own numbers: `get_traced_memory()` counts from
+  its `start()`, and its peak keeps every peak the survey reset in between. The copies
+  backend, which also keeps `tracemalloc` running, guards it the same way.
 
 The survey keeps every call over the floor in the histograms. Per function and process it
 keeps call records for:
@@ -308,6 +311,10 @@ at `CALL`, where the line and the first argument (a method's array) are read, an
   (first for `astype`, second for the functions), is evaluated again in the calling frame
   when it is a plain name, attribute or constant (`np.float32`, `"i2"`, `x.dtype`). With
   no `dtype` argument, a call on an array keeps its dtype. Anything else is `?`.
+
+`tracemalloc` runs through the whole session, guarded as the survey guards it: a test
+that starts, measures and stops it itself sees its own numbers, and what it did is
+written as a `tracemalloc` record.
 
 The line key is the memray backend's, so `Facts.copy_lines()` joins each line with the heap
 volume memray charged to it, when both were loaded.
