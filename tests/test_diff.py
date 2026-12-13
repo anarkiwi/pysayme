@@ -175,11 +175,7 @@ def test_only_numbers_are_measures(value, number):
 
 
 def _delta(metric, a, b, noise=None, key="site p.py:3#ab"):
-    return {
-        "kind": "delta", "key": key, "metric": metric, "a": a, "b": b,
-        "delta": (b or 0) - (a or 0), "ratio": b / a if a and b is not None else None,
-        "noise": noise, "within_noise": None if noise is None else abs(b - a) <= noise,
-    }  # fmt: skip
+    return churn.delta_row(key, metric, a, b, noise)
 
 
 def test_regressions_grew_past_both_limits_outside_noise():

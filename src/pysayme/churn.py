@@ -864,11 +864,17 @@ def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
             s for s in (_spread(a, (key, metric)), _spread(b, (key, metric)))
             if s is not None
         ]  # fmt: skip
-        spread = max(spreads) if spreads else None
-        out.append(
-            {"kind": "delta", "key": key, "metric": metric, "a": one, "b": two,
-             "delta": delta, "ratio": two / one if one and two is not None else None,
-             "noise": spread,
-             "within_noise": None if spread is None else abs(delta) <= spread}
-        )  # fmt: skip
+        out.append(delta_row(key, metric, one, two, max(spreads) if spreads else None))
     return out
+
+
+def delta_row(key: str, metric: str, one, two, spread=None) -> dict:
+    """The ``delta`` record of one measure, `one` before and `two` after (None where
+    absent), with run-to-run `spread` (None: not measured); see `diff`."""
+    delta = (two or 0) - (one or 0)
+    return {
+        "kind": "delta", "key": key, "metric": metric, "a": one, "b": two,
+        "delta": delta, "ratio": two / one if one and two is not None else None,
+        "noise": spread,
+        "within_noise": None if spread is None else abs(delta) <= spread,
+    }  # fmt: skip
