@@ -93,6 +93,7 @@ pysayme churn collect --backend probes --append --facts f.jsonl -- -n 4 tests  #
 pysayme churn collect --backend process --append --facts f.jsonl -- -n 4 tests # faults, RSS, arena
 pysayme churn collect --backend copies --append --facts f.jsonl -- -n 4 tests  # copies, conversions
 pysayme churn report f.jsonl --policy p.toml  # judge saved facts with your own settings
+pysayme churn diff a.jsonl b.jsonl         # per-measure deltas as JSON lines, noise marked
 ```
 
 `peak` and `churn` measure memory and never fail. `peak` ranks project calls by what they
@@ -114,6 +115,10 @@ project code returned afterwards, or the test's outcome, changed.
 mark and glibc malloc arena. `churn collect --backend copies` records the bytes numpy's
 copying and converting calls (`astype`, `copy`, `asarray`, ...) left held, and the dtypes
 they converted between, by project line.
+
+`churn diff` compares two facts files measure by measure, as JSON lines for a CI job's own
+thresholds; `churn collect --repeat 2` records each measure's run-to-run spread, and the
+diff marks the deltas within it.
 
 Each backend writes a facts file. `churn report` judges the facts with the default policy, whose
 settings a TOML file overrides, and `pysayme.churn.load` reads them for a policy of your
