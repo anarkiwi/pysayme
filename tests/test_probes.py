@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import pytest
 
-from conftest import collect
+from conftest import collect, write_tree
 from pysayme import churn, policy, probes, trace
 from pysayme.cli import main
 
@@ -327,3 +327,66 @@ def test_the_watch_notes_candidates_and_changes_its_target(here):
     finally:
         target.stop()
     assert target.applied == 1 and not target.candidates
+
+
+THREADED = {
+    "proj.py": """
+        import numpy as np
+
+
+        def made(n):
+            return np.arange(float(n))
+
+
+        def total(n):
+            return float(made(n).sum())
+    """,
+    "tests/test_proj.py": """
+        import threading
+
+        import pytest
+
+        from proj import total
+
+        HELD = threading.Event()
+
+
+        def test_a_before():
+            assert total(1 << 14) > 0
+
+
+        def test_b_skipped():
+            pytest.skip("not here")
+
+
+        def test_c_starts_a_thread():
+            threading.Thread(target=HELD.wait, name="holder", daemon=True).start()
+
+
+        def test_d_after():
+            assert total(1 << 14) > 0
+    """,
+}
+
+
+def test_no_fork_while_threads_run_and_skips_are_not_failures(tmp_path):
+    write_tree(tmp_path, THREADED)
+    facts = collect(
+        tmp_path, tmp_path / "f.jsonl", "--backend", "probes", "--min-bytes", "4096",
+        passed=True,
+    )  # fmt: skip
+    why = {r["test"].rpartition("::")[2]: r for r in facts.skipped}
+    assert why["test_b_skipped"]["why"] == "skipped"
+    assert why["test_d_after"]["why"] == "threads"
+    assert why["test_d_after"]["threads"]["python"] == ["holder"]
+    assert "test_a_before" not in why and "test_c_starts_a_thread" not in why
+    assert [r["test"] for r in facts.probes] == ["tests/test_proj.py::test_a_before"]
+
+
+def test_threads_started_since_are_named(monkeypatch):
+    seen = probes.Threads()
+    assert seen.since() is None
+    monkeypatch.setattr(probes, "_TASKS", "/nonexistent")
+    assert probes.threads()[0] is None
+    seen.native = None
+    assert seen.since() is None

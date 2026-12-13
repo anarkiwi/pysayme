@@ -19,8 +19,13 @@ here: whether an array is dead, half unread or wider than its tests need is a po
 
 The children are forked after collection and after the test's session and module fixtures
 are set up, so nothing a probe does reaches the parent or another probe. A test is probed
-only when its observed run passed. Up to `PER_TEST` arrays a test (the largest first), and
-each array in up to `PER_FUNC` tests, are probed.
+only when its observed run passed (a ``probe_skip`` says ``failed`` or ``skipped``
+otherwise). Forking while other threads run can deadlock the child (a thread pool's lock,
+held by a thread the child does not have): a test is not probed, and ``probe_skip`` says
+``threads``, when the process runs threads it did not run before the first test, Python's
+(`threading`) or native ones (``/proc/self/task``), such as torch's or OpenMP's pools.
+Up to `PER_TEST` arrays a test (the largest first), and each array in up to `PER_FUNC`
+tests, are probed.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ import pickle
 import select
 import signal
 import sys
+import threading
 import time
 from collections import defaultdict
 
@@ -320,6 +326,40 @@ def _own(frame, code, value) -> bool:
 
 # -- forked runs -----------------------------------------------------------------------------
 
+_TASKS = "/proc/self/task"
+
+
+def threads() -> tuple[int | None, dict]:
+    """The native threads of this process (None where ``/proc`` cannot say), and its
+    Python threads alive: ``ident -> name``."""
+    try:
+        native = len(os.listdir(_TASKS))
+    except OSError:
+        native = None
+    return native, {t.ident: t.name for t in threading.enumerate()}
+
+
+class Threads:  # pylint: disable=too-few-public-methods
+    """The threads a process ran before its first test, and those it runs since: forking
+    with the latter running is not safe."""
+
+    def __init__(self):
+        self.native, self.python = threads()
+
+    def since(self) -> dict | None:
+        """``{"native": n, "python": [names]}`` of the threads started since, None if
+        none was."""
+        native, python = threads()
+        more = 0
+        if native is not None and self.native is not None:
+            more = max(native - self.native, 0)
+        names = sorted(
+            name for ident, name in python.items() if ident not in self.python
+        )
+        if not more and not names:
+            return None
+        return {"native": more, "python": names}
+
 
 def _child(item, target, min_bytes, write) -> None:
     signal.alarm(TIMEOUT)
@@ -404,6 +444,11 @@ def compare(base, got, func, left_out) -> tuple[bool, bool]:
     )
 
 
+def _not_passed(outcome) -> str:
+    """``failed`` if any phase of a run failed, else ``skipped``."""
+    return "failed" if any(how == "failed" for _, how in outcome) else "skipped"
+
+
 class Prober:
     """The probes of a process's tests, as records."""
 
@@ -413,6 +458,7 @@ class Prober:
         self.counts: dict = defaultdict(int)
         self.records: list = []
         self.run = run
+        self.threads: Threads | None = None
 
     def _unread(self, item, target, where, base, left_out):
         """Whether every fill of `where` in the target's returns left the run as observed
@@ -429,9 +475,18 @@ class Prober:
 
     def probe(self, item) -> None:
         """Probe `item`: one record per array probed, or one that says why none was."""
+        if self.threads is None:
+            self.threads = Threads()
+        running = self.threads.since()
+        if running is not None:
+            self.records.append(
+                {"kind": "probe_skip", "test": item.nodeid, "why": "threads",
+                 "threads": running}
+            )  # fmt: skip
+            return
         base = self.run(item, None, self.min_bytes)
         if base is None or not base["passed"]:
-            why = "died" if base is None else "failed"
+            why = "died" if base is None else _not_passed(base["outcome"])
             self.records.append({"kind": "probe_skip", "test": item.nodeid, "why": why})
             return
         chosen = sorted(
