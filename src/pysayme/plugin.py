@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import pathlib
 import sys
 import time
 import warnings
@@ -133,10 +134,27 @@ def _start_trace(config, pyproject):
     else:
         trace.clear(output)
         say(f"tracing repeated computation into {os.path.relpath(output)}")
+    memory = facts_path(trace.settings()["output"])
+    if workerinput is None:
+        pathlib.Path(memory).unlink(missing_ok=True)
+        if trace.settings()["memory"]:
+            say(f"arrays facts beside the trace in {os.path.relpath(memory)}")
+    if trace.settings()["memory"] and not _xdist_controller(config):
+        from . import arrays  # pylint: disable=import-outside-toplevel
+
+        config.pluginmanager.register(
+            arrays.Plugin(memory, arrays.MIN_BYTES), "pysayme-trace-arrays"
+        )
     if not _xdist_controller(config):
         trace.start_run(config, output)
         if not config.pluginmanager.is_registered(trace):
             config.pluginmanager.register(trace, "pysayme-trace")
+
+
+def facts_path(output: str) -> str:
+    """Where a traced run with ``trace-memory`` writes the arrays backend's facts: beside
+    the trace file `output`, one file every xdist worker appends to."""
+    return output + ".arrays.jsonl"
 
 
 class TraceGate:

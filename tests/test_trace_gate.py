@@ -6,7 +6,7 @@ import json
 import pytest
 
 from conftest import write_tree
-from pysayme import Config, check, gate, load_config, trace
+from pysayme import Config, check, churn, gate, load_config, trace
 from pysayme.cli import main
 
 pytestmark = pytest.mark.usefixtures("site")
@@ -432,3 +432,22 @@ def test_a_partial_run_leaves_unseen_entries_as_notices(proj, select):
         next(s for s in seen if s.startswith("not seen in this partial run"))
     )
     assert KEY in seen[i + 1 : i + 3]
+
+
+def test_trace_memory_writes_arrays_facts_beside_the_trace_and_no_calls_into_it(proj):
+    edit(proj, allow={KEY: "deliberate", SMALL: {"reason": "tiny"}})
+    out = proj.path / ".pysayme" / "trace.jsonl"
+    assert proj.runpytest().ret == pytest.ExitCode.OK
+
+    def calls():  # by op and the project line that made it
+        return sorted((c["op"], c["site"].split("<")[0]) for c in trace.read(str(out)))
+
+    alone = calls()
+    edit(proj, "trace = true", "trace = true\ntrace-memory = true")
+    res = proj.runpytest()
+    assert res.ret == pytest.ExitCode.OK  # facts only: nothing more is judged
+    res.stderr.fnmatch_lines(["pysayme: arrays facts beside the trace in *"])
+    assert calls() == alone
+    facts = churn.load(str(out) + ".arrays.jsonl")
+    assert facts.backends() == {"arrays"}
+    assert "pkg/dsp.py:smooth" in {key[0] for key in facts.arrays}

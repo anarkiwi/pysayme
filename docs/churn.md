@@ -312,6 +312,20 @@ its returns are never `array` facts of its own. Each call a project line makes t
 a `kernel` record at that line, and the array its caller returns lists the kernels the
 caller called (`kernel`). What happens inside a kernel is invisible.
 
+### Arrays beside a trace (`trace-memory`)
+
+`trace-memory = true` in `[tool.pysayme]` (or `REDUNDANCY_MEMORY=1`) runs the arrays
+backend in the same pytest run as the trace gate ([docs/trace.md](trace.md)), so one run
+gives both. Its facts go to `<trace-output>.arrays.jsonl` (`.pysayme/trace.jsonl.arrays.jsonl`
+by default), which every xdist worker appends to and the process that saw every test
+clears at the start; `pysayme churn report` reads them as it reads `churn collect`'s.
+They are facts only: the trace gate judges the trace alone.
+
+The watch's measuring (reading values, comparing replicas, writing its records) runs with
+the trace paused (`trace.paused()`), so the numpy calls it makes are never recorded as the
+project's and never show up as repeats. Both run on every project return, so the run is
+slower than either alone.
+
 ### How the probes backend changes arrays
 
 Each test is first run in forked children, then as usual. The children fork after

@@ -50,6 +50,7 @@ by an environment variable. See ``docs/trace.md``.
 | ``trace-ignore`` | ``REDUNDANCY_IGNORE`` | more argument names left out of every key |
 | ``trace-output`` | ``REDUNDANCY_TRACE`` | the trace file a pytest run writes |
 | ``trace-children`` | ``REDUNDANCY_CHILDREN`` | trace spawned interpreters too (default true) |
+| ``trace-memory`` | ``REDUNDANCY_MEMORY`` | run the arrays backend beside the trace (facts only) |
 
 ``REDUNDANCY_NO_JIT=1``, or ``no_jit()`` before the project is imported, runs numba kernels
 as Python and records each as one op. Kernels then run at interpreter speed, so counts are
@@ -294,6 +295,7 @@ def settings() -> dict:
         return tuple(one for one in found if one)
 
     children = os.environ.get("REDUNDANCY_CHILDREN")
+    memory = os.environ.get("REDUNDANCY_MEMORY")
     output = os.environ.get("REDUNDANCY_TRACE") or os.path.join(
         base, table.get("trace-output", OUTPUT)
     )
@@ -306,6 +308,7 @@ def settings() -> dict:
         "children": (
             table.get("trace-children", True) if children is None else children != "0"
         ),
+        "memory": table.get("trace-memory", False) if memory is None else memory != "0",
         "base": base,
     }
 
