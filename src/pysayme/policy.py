@@ -40,6 +40,10 @@ The rules:
   (``partial``); and ``float64`` arrays whose rounding through ``float32`` left every
   non-float value and the outcome as they were in every test (``precision``: the tests ask
   no more, which may be their blind spot). Advice only.
+- **Tests' process counters** (the process backend's facts): the `process-top` tests with
+  the most `process-by`: resident growth (the high-water mark over the start), minor or
+  major page faults, or malloc arena growth; joined with the memray backend's test
+  record where it was loaded too. Advice only.
 """
 
 from __future__ import annotations
@@ -55,6 +59,7 @@ ONCE = 0.5
 RANKS = ("ratio", "bytes")
 CHURN = ("volume", "allocations", "outlived", "mapped")
 FUNCTIONS_BY = ("self", "inclusive", "amplification")
+PROCESS_BY = ("rss_growth", "minor_faults", "major_faults", "arena_grown")
 #: The least input bytes a call counts as handed, for amplification (as `churn.ratio`).
 INPUT_FLOOR = 1 << 16
 MIN_BYTES = 1 << 20
@@ -88,6 +93,8 @@ class Policy:
     arrays_retain_ratio: float = RETAIN_RATIO
     probes_min_bytes: int = PROBES_MIN_BYTES
     probes_top: int = 10
+    process_by: str = "rss_growth"
+    process_top: int = 10
 
     def but(self, **changes) -> "Policy":
         """This policy with the changes that are not None."""
@@ -110,7 +117,11 @@ def read_policy(path=None) -> Policy:
     policy = Policy(**{names[k]: v for k, v in doc.items()})
     if policy.by not in RANKS:
         raise ValueError(f"policy by = {policy.by!r}: one of {', '.join(RANKS)}")
-    for key, allowed in (("churn_by", CHURN), ("churn_functions_by", FUNCTIONS_BY)):
+    for key, allowed in (
+        ("churn_by", CHURN),
+        ("churn_functions_by", FUNCTIONS_BY),
+        ("process_by", PROCESS_BY),
+    ):
         if getattr(policy, key) not in allowed:
             raise ValueError(
                 f"policy {key.replace('_', '-')} = {getattr(policy, key)!r}: "
@@ -329,3 +340,18 @@ def probe_outcomes(facts: churn.Facts, policy: Policy = Policy()) -> dict:
 
 def _largest(row: dict) -> tuple:
     return (-row["bytes"], row["func"], row["index"])
+
+
+def process_tests(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
+    """The tests with the most `policy.process_by`, the largest first, as
+    `churn.Facts.process_tests` gives them, with ``arena_grown`` lifted from ``malloc``.
+    A test whose counter is absent is left out."""
+    rows = []
+    for row in facts.process_tests():
+        malloc = row["malloc"] if isinstance(row["malloc"], dict) else {}
+        grown = malloc.get("arena_grown")
+        row = {**row, "arena_grown": grown if isinstance(grown, int) else None}
+        if row[policy.process_by] is not None:
+            rows.append(row)
+    rows.sort(key=lambda r: (-r[policy.process_by], r["test"]))
+    return _top(rows, policy.process_top)

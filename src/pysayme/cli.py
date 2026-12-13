@@ -21,6 +21,7 @@ from . import (
     peak,
     policy,
     probes,
+    process,
     semantic,
     sources,
     trace,
@@ -83,17 +84,23 @@ def _churn(sub):
         "(default self)",
     )
     r.add_argument("--churn-top", type=int, help="lines and functions to rank by churn")
+    r.add_argument(
+        "--process-by",
+        choices=policy.PROCESS_BY,
+        help="rank tests' process counters by (default rss_growth)",
+    )
     r.add_argument("facts", nargs="+", help="facts files (pysayme churn collect)")
     g = verbs.add_parser("collect", help="run the tests and write their memory facts")
     g.add_argument(
         "--backend",
-        choices=("tracemalloc", "memray", "arrays", "probes"),
+        choices=("tracemalloc", "memray", "arrays", "probes", "process"),
         default="tracemalloc",
         help="tracemalloc: each call's peak (the peak survey); memray: every "
         "allocation's volume and lifetime, by line (needs pysayme[churn]); arrays: "
         "what the arrays project functions return hold (dtype, values, views, "
         "replicas); probes: what changing a returned array changes downstream (each "
-        "test rerun in forked children)",
+        "test rerun in forked children); process: each test's page faults, resident "
+        "high-water mark and malloc arena",
     )
     g.add_argument("--facts", required=True, help="the facts file to write")
     g.add_argument(
@@ -260,6 +267,7 @@ def _policy(a) -> policy.Policy:
         churn_by=getattr(a, "churn_by", None),
         churn_top=getattr(a, "churn_top", None),
         churn_functions_by=getattr(a, "churn_functions_by", None),
+        process_by=getattr(a, "process_by", None),
     )
 
 
@@ -332,6 +340,9 @@ def _churn_collect(a):
             module.MIN_BYTES if a.min_bytes is None else a.min_bytes
         )
         plugin = module.__name__
+    elif a.backend == "process":
+        env[process.ENV] = os.path.abspath(a.facts)
+        plugin = process.__name__
     else:
         env.update(
             {
@@ -383,6 +394,8 @@ def _churn_report(a):
         _array_notes(facts, rules)
     if "probes" in backends:
         _probe_notes(facts, rules)
+    if "process" in backends:
+        _process_notes(facts, rules)
     return 0
 
 
@@ -527,6 +540,42 @@ def _probe_notes(facts, rules):
         print(f"\npysayme: {len(found['skipped'])} tests not probed:")
         for r in found["skipped"][: peak.LINES]:
             print(f"  {r['test']}: {r['why']}")
+
+
+def _size(n):
+    return n if isinstance(n, str) else peak.mb(n)
+
+
+def _process_notes(facts, rules):
+    """The process backend's facts through the policy (advice), with memray's view of
+    the same tests where it was loaded."""
+    rows = policy.process_tests(facts, rules)
+    print(
+        f"\npysayme: the {len(rows)} tests with the most {rules.process_by} (process "
+        "counters, every thread):"
+    )
+    for r in rows:
+        malloc = r["malloc"]
+        arena = ""
+        if isinstance(malloc, dict):
+            free = malloc["free"] / malloc["arena"] if malloc["arena"] else 0
+            arena = (
+                f"; malloc arena {peak.mb(malloc['arena'])} ({_share(free)} free), "
+                f"grown {_size(malloc['arena_grown'])}"
+            )
+        seen = r["memray"]
+        memray = ""
+        if seen and seen.get("tracked"):
+            memray = (
+                f"; memray: {peak.mb(seen['volume'])} allocated, peak "
+                f"{peak.mb(seen['peak'])}"
+            )
+        print(
+            f"  {r['test']}: resident {_size(r['rss_start'])} -> "
+            f"{_size(r['rss_end'])}, high-water {_size(r['rss_peak'])}; "
+            f"{r['minor_faults']} minor and {r['major_faults']} major page faults"
+            f"{arena}{memray}"
+        )
 
 
 def _peak_notes(facts, rules):
