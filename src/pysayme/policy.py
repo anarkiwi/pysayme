@@ -27,6 +27,12 @@ The rules:
   survey's facts of the same tests are loaded too). Amplification counts every call as
   handed at least `churn-input-floor` bytes, so a function handed no arrays (a path, a
   count, a generator) is not ranked by a near-zero denominator.
+- **Returned arrays** (the arrays backend's facts), each at least `arrays-min-bytes`, the
+  largest first, `arrays-top` of each: arrays whose values fit a narrower dtype on every
+  return (unless every return's dtype was one the function was handed); arrays constant
+  along an axis, or everywhere, on every return (a broadcast made real); arrays that
+  repeat the values of a live array another call returned; and views shown to be the only
+  holders of a buffer at least `arrays-retain-ratio` times their size. Advice only.
 """
 
 from __future__ import annotations
@@ -47,6 +53,8 @@ INPUT_FLOOR = 1 << 16
 MIN_BYTES = 1 << 20
 #: Heap bytes a line must allocate over the run to be ranked by churn.
 CHURN_MIN_BYTES = 16 << 20
+#: A view must be the only holder of a buffer this many times its size to be named.
+RETAIN_RATIO = 4
 #: Sites that are no project line.
 NOT_PROJECT = ("(test)", "(other)")
 
@@ -66,6 +74,9 @@ class Policy:
     include_test_lines: bool = False
     churn_functions_by: str = "self"
     churn_input_floor: int = INPUT_FLOOR
+    arrays_min_bytes: int = MIN_BYTES
+    arrays_top: int = 10
+    arrays_retain_ratio: float = RETAIN_RATIO
 
     def but(self, **changes) -> "Policy":
         """This policy with the changes that are not None."""
@@ -239,3 +250,36 @@ def churn_functions(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]
     key = by[policy.churn_functions_by]
     rows.sort(key=lambda r: (-(r[key] or 0), -r["volume"], r["func"]))
     return rows[: policy.churn_top] if policy.churn_top else rows
+
+
+def _top(rows: list, policy: Policy) -> list:
+    return rows[: policy.arrays_top] if policy.arrays_top else rows
+
+
+def returned_arrays(facts: churn.Facts, policy: Policy = Policy()) -> dict:
+    """The arrays backend's facts through the policy: ``narrow``, ``constant``,
+    ``replicas`` and ``retained`` rows, each the largest first. A returned-array row is
+    `churn.Facts.returned`'s; a replica row names the function, position and the earlier
+    function; a retained row is the ``retain`` fact."""
+    rows = [
+        r for r in facts.returned() if (r["bytes"].high or 0) >= policy.arrays_min_bytes
+    ]
+    rows.sort(key=lambda r: (-r["bytes"].high, r["func"], r["index"]))
+    narrow = [r for r in rows if r["narrower"] and r["inherited"] < r["calls"]]
+    constant = [r for r in rows if r["constant_axes"] or r["constant"] == r["calls"]]
+    replicas = [
+        {"func": func, "index": at, "held": held, **got}
+        for (func, at, held), got in facts.replicas.items()
+        if got["bytes"] >= policy.arrays_min_bytes
+    ]
+    replicas.sort(key=lambda r: (-r["bytes"] * r["count"], r["func"], r["index"]))
+    retained = [
+        r for r in facts.retained.values()
+        if r["held"] and r["root"] >= policy.arrays_min_bytes
+        and (r["ratio"] or 0) >= policy.arrays_retain_ratio
+    ]  # fmt: skip
+    retained.sort(key=lambda r: (-r["drag"], r["func"], r["where"]))
+    return {
+        "narrow": _top(narrow, policy), "constant": _top(constant, policy),
+        "replicas": _top(replicas, policy), "retained": _top(retained, policy),
+    }  # fmt: skip

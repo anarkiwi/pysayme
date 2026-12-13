@@ -15,12 +15,14 @@ from . import (
     __version__,
     advise,
     allocs,
+    arrays,
     churn,
     gate,
     peak,
     policy,
     semantic,
     sources,
+    trace,
     vectorize,
 )
 from .config import load_config
@@ -84,10 +86,11 @@ def _churn(sub):
     g = verbs.add_parser("collect", help="run the tests and write their memory facts")
     g.add_argument(
         "--backend",
-        choices=("tracemalloc", "memray"),
+        choices=("tracemalloc", "memray", "arrays"),
         default="tracemalloc",
         help="tracemalloc: each call's peak (the peak survey); memray: every "
-        "allocation's volume and lifetime, by line (needs pysayme[churn])",
+        "allocation's volume and lifetime, by line (needs pysayme[churn]); arrays: "
+        "what the arrays project functions return hold (dtype, values, views, replicas)",
     )
     g.add_argument("--facts", required=True, help="the facts file to write")
     g.add_argument(
@@ -96,8 +99,8 @@ def _churn(sub):
     g.add_argument(
         "--min-bytes",
         type=int,
-        default=policy.MIN_BYTES,
-        help="tracemalloc: the smallest excess a call record is kept for",
+        help="tracemalloc: the smallest excess a call record is kept for; arrays: "
+        f"the smallest array measured (default {arrays.MIN_BYTES})",
     )
     g.add_argument("--native", action="store_true", help="memray: native stacks too")
     g.add_argument("--keep-captures", help="memray: keep each test's capture here")
@@ -318,11 +321,20 @@ def _churn_collect(a):
         if a.keep_captures:
             env[allocs.KEEP] = os.path.abspath(a.keep_captures)
         plugin = "pysayme.allocs"
+    elif a.backend == "arrays":
+        env[arrays.ENV] = os.path.abspath(a.facts)
+        env[arrays.ENV + "_MIN_BYTES"] = str(
+            arrays.MIN_BYTES if a.min_bytes is None else a.min_bytes
+        )
+        plugin = "pysayme.arrays"
     else:
         env.update(
             {
                 peak.ENV: os.path.abspath(a.facts),
-                peak.ENV + "_MIN_BYTES": str(a.min_bytes),
+                peak.ENV
+                + "_MIN_BYTES": str(
+                    policy.MIN_BYTES if a.min_bytes is None else a.min_bytes
+                ),
             }
         )
         env.pop(peak.FOCUS, None)
@@ -336,7 +348,7 @@ def _churn_collect(a):
     print(
         f"pysayme: {a.facts}: {len(facts.headers)} processes, {len(facts.funcs)} "
         f"functions surveyed, {len(facts.sites)} allocation sites, {len(facts.tests)} "
-        f"tests (pytest exited {done.returncode})"
+        f"tests, {len(facts.arrays)} returned arrays (pytest exited {done.returncode})"
     )
     return 0 if facts.headers else 2
 
@@ -361,6 +373,8 @@ def _churn_report(a):
             )
     if "memray" in backends:
         _churn_notes(facts, rules)
+    if "arrays" in backends:
+        _array_notes(facts, rules)
     return 0
 
 
@@ -413,6 +427,58 @@ def _churn_notes(facts, rules):
         print(f"\npysayme: {len(untracked)} tests could not be tracked:")
         for t in untracked[: peak.LINES]:
             print(f"  {t['test']}: {t.get('why', '?')}")
+
+
+def _array_notes(facts, rules):
+    """The arrays backend's facts through the policy (advice)."""
+    found = policy.returned_arrays(facts, rules)
+    floor = peak.mb(rules.arrays_min_bytes)
+
+    def named(r):
+        at = "" if r["index"] < 0 else f"[{r['index']}]"
+        return f"{r['func']}{at}"
+
+    print(
+        f"\npysayme: {len(found['narrow'])} returned arrays (at least {floor}) whose "
+        "values always fit a narrower dtype:"
+    )
+    for r in found["narrow"]:
+        most = r["distinct"]
+        most = f"over {arrays.DISTINCT_MAX}" if most > arrays.DISTINCT_MAX else most
+        print(
+            f"  {named(r)}: {r['dtype']} holds values that fit {r['fits']} "
+            f"(from {r['min']} to {r['max']}; {most} distinct in a call at most), "
+            f"up to {peak.mb(r['bytes'].high)}, {trace.plural(r['calls'], 'call')}"
+        )
+    print(
+        f"\npysayme: {len(found['constant'])} returned arrays (at least {floor}) "
+        "repeated along an axis on every call (a broadcast made real):"
+    )
+    for r in found["constant"]:
+        axes = ", ".join(map(str, r["constant_axes"])) or "every"
+        print(
+            f"  {named(r)}: {r['dtype']}, axes {axes}, up to "
+            f"{peak.mb(r['bytes'].high)}, {trace.plural(r['calls'], 'call')}"
+        )
+    print(
+        f"\npysayme: {len(found['replicas'])} returned arrays (at least {floor}) equal "
+        "to a live array returned earlier, in other memory:"
+    )
+    for r in found["replicas"]:
+        print(
+            f"  {named(r)} repeats {r['held']}: {trace.plural(r['count'], 'time')}, up to "
+            f"{peak.mb(r['bytes'])}"
+        )
+    print(
+        f"\npysayme: {len(found['retained'])} returned views alone held a buffer at "
+        f"least {rules.arrays_retain_ratio:g}x their size:"
+    )
+    for r in found["retained"]:
+        print(
+            f"  {r['func']}{r['where']}: {peak.mb(r['view'])} of "
+            f"{peak.mb(r['root'])}, {peak.mb(r['drag'])} held for nothing over "
+            f"{trace.plural(r['held'], 'check')} (last in {r['test']})"
+        )
 
 
 def _peak_notes(facts, rules):

@@ -17,7 +17,9 @@ they find.
   allocator and page-fault traffic. A line that peaks at 58 MB can allocate 381 MB over a
   run.
 
-Each has its own backend, and both write to the same facts file.
+Each has its own backend, and both write to the same facts file. A third backend,
+`arrays`, measures what project functions return: how wide their arrays are for the values
+they hold, and whether they repeat memory already held.
 
 | Metric | `tracemalloc` backend (`peak`) | memray backend (`pysayme[churn]`) |
 |---|---|---|
@@ -28,8 +30,8 @@ Each has its own backend, and both write to the same facts file.
 | per test | yes | yes |
 | overhead | about +80% | +30% on two test files; within noise on 1 563 tests |
 
-Each file's header says which metrics its backend measures (`exact`) and which it cannot
-(`absent`).
+Each file's header says, for every metric, whether its backend measures it (`exact`),
+measures part of it (`sampled`, `bounded`, `per test`), or cannot see it (`absent`).
 
 ## Commands
 
@@ -46,6 +48,9 @@ pysayme churn collect --backend memray --facts f.jsonl -- -n 4 tests
 pysayme churn collect --backend tracemalloc --append --facts f.jsonl -- -n 4 tests
 ```
 ```bash
+pysayme churn collect --backend arrays --append --facts f.jsonl -- -n 4 tests
+```
+```bash
 pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no test
 ```
 
@@ -58,7 +63,8 @@ pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no t
   `--append` it starts the file afresh. `--native` records native stacks (memray);
   `--keep-captures DIR` keeps memray's capture files.
 - **`churn report`** applies the policy to facts files, merged. It prints the peak
-  sections if `tracemalloc` facts are present, and the churn sections if memray facts are.
+  sections if `tracemalloc` facts are present, the churn sections if memray facts are,
+  and the returned-array sections if `arrays` facts are.
 
 memray is an optional dependency: `pip install 'pysayme[churn]'` (Linux and macOS).
 Under pytest-xdist each worker appends its own records to the file, under a lock.
@@ -78,6 +84,9 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `site` | memray | one project line, the dependency line beneath it (`within`), its function, heap `volume`, `mapped` bytes, `allocations`, bytes `freed` and `outlived` within their test, a size histogram, a lifetime histogram, and the eight tests that allocated most there |
 | `volume` | memray | one function in one process: bytes and allocations of its own (`self`) and with its callees (`inclusive`) |
 | `test` | memray | one test: whether it was tracked, its volume, mapped bytes, allocations, peak and bytes left allocated |
+| `array` | `arrays` | one function, return position and dtype in one process: calls, a histogram of bytes, `fits`, `min`, `max`, `nonfinite`, `distinct`, `inherited`, `constant`, `axes`, `views`, `view_ratio`, and the eight tests that returned the most bytes |
+| `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
+| `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
 
 The fields, in short:
 - **`excess`** is the most a call held above its start.
@@ -135,6 +144,40 @@ Limits:
 - A `realloc` reads as a free and a new allocation.
 - Stacks are cut at 64 frames, keeping the innermost.
 
+### How the arrays backend measures
+
+`sys.monitoring` watches each return of a project function on the main thread. Tests'
+own functions and generators are left out. Arrays of at least 4 096 bytes
+(`--min-bytes`), returned bare (position -1) or as a member of a tuple (its index), are
+measured:
+- **`fits`** is the narrowest dtype that holds every value of every return exactly: a
+  smaller integer type, or bool, for integers; `float32` for a `float64` that round-trips
+  through it; the real part's type for a complex array with no imaginary part. A float is
+  never offered an integer type, which would change what division and overflow do.
+- **`min`** and **`max`** are over finite values; `nonfinite` counts the returns that
+  held a NaN or an infinity. **`distinct`** is the most distinct values among the first
+  65 536 elements of a return, counted up to 257.
+- **`inherited`** counts the returns whose dtype was one of the arrays the call was
+  handed (an argument, or a member of a list, tuple or dict argument). That width was the
+  caller's choice, not the function's.
+- **`constant`** counts the returns whose every element was equal. **`axes`** holds, per
+  axis of an array of two or more dimensions, the returns at which the axis was longer than
+  one and those at which every slice along it was equal: a broadcast made real.
+- **`view_ratio`** is, for a view, the bytes of the buffer under it over its own.
+  A file mapping counts as no buffer.
+- **Replicas.** Each returned array is compared, by value, with the 32 newest live arrays
+  of its dtype and shape that earlier returns left, held by weak reference. One equal to it
+  in other memory is a `replica`. A constant array is never one.
+- **Retention.** A view anywhere in a returned value (a tuple, list or dict member, an
+  object's field, three levels down) of a buffer at least twice its size is a candidate.
+  Every 64 returns, and between tests, each live candidate is checked: if only candidate
+  views hold its buffer, the buffer stays alive for their sake alone, and the bytes beyond
+  theirs are added to `drag`. Holders are read from the buffer's reference count,
+  calibrated at import on each Python version (`trace.holders`).
+
+Comparing and digesting arrays allocates and takes time, so this backend runs in its own
+pass, never with the `tracemalloc` or memray backends.
+
 ### Joining the two
 
 `Facts.functions()` joins memray's `volume` records with the survey's `totals`, of the
@@ -171,6 +214,9 @@ churn-input-floor = 65536      # amplification: least input a call counts as han
 churn-min-bytes = 16777216     # lines and functions: least volume ranked
 churn-top = 10
 include-test-lines = false
+arrays-min-bytes = 1048576     # returned arrays: least bytes named
+arrays-top = 10                # returned arrays: rows per section; 0 for all
+arrays-retain-ratio = 4        # retention: least buffer-to-views ratio named
 ```
 
 The peak rules:
@@ -195,6 +241,16 @@ The churn rules:
 
   Each function is printed with both ratios where both backends were loaded.
 - **Untracked tests** are named.
+
+The returned-array rules, each over arrays of at least `arrays-min-bytes`, largest first:
+- **Narrower dtype:** every return's values fit a narrower dtype, and not every return's
+  dtype was one the function was handed.
+- **Broadcast made real:** every return was constant along an axis, or everywhere.
+- **Replicas:** a return repeated a live array another call returned, in other memory.
+- **Retained buffers:** views that were found to be the only holders of a buffer at least
+  `arrays-retain-ratio` times their size.
+
+These are advice: `churn report` exits 0 whatever they find.
 
 ## On a real suite
 

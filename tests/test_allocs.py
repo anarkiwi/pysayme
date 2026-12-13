@@ -8,6 +8,7 @@ import textwrap
 
 import pytest
 
+from conftest import collect
 from pysayme import allocs, churn, policy
 from pysayme.cli import main
 
@@ -68,15 +69,7 @@ def fixture_project(tmp_path):
 
 
 def _collect(project, out, backend="memray", extra=()):
-    env = {**os.environ, "PYTHONPATH": str(project)}
-    done = subprocess.run(
-        [sys.executable, "-m", "pysayme.cli", "churn", "collect", "--backend", backend,
-         "--facts", str(out), "--min-bytes", "65536", *extra, "--",
-         "-q", "-p", "no:cacheprovider", "-p", "no:pysayme", "-o", "addopts=", "tests"],
-        cwd=project, env=env, capture_output=True, text=True, check=False,
-    )  # fmt: skip
-    assert done.returncode == 0, done.stdout + done.stderr
-    return churn.load(out)
+    return collect(project, out, "--backend", backend, "--min-bytes", "65536", *extra)
 
 
 def _site(facts, line_no, within_part=""):

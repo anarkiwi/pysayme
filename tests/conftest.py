@@ -1,6 +1,8 @@
 """A fake installed distribution ``fakelib`` and a project that duplicates it."""
 
 import importlib
+import os
+import subprocess
 import sys
 import tracemalloc
 from pathlib import Path
@@ -295,3 +297,19 @@ def fixture_here(monkeypatch, project):  # pylint: disable=redefined-outer-name
     trace.use("pyproject.toml")
     if not tracing:
         tracemalloc.stop()
+
+
+def collect(where, out, *options, tests=()):
+    """``pysayme churn collect --facts out *options -- *tests tests`` in the project at
+    `where`; the facts it wrote."""
+    from pysayme import churn  # pylint: disable=import-outside-toplevel
+
+    env = {**os.environ, "PYTHONPATH": str(where)}
+    done = subprocess.run(
+        [sys.executable, "-m", "pysayme.cli", "churn", "collect", "--facts", str(out),
+         *options, "--", *tests, "-q", "-p", "no:cacheprovider", "-p", "no:pysayme",
+         "-o", "addopts=", "tests"],
+        cwd=where, env=env, capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stdout + done.stderr
+    return churn.load(out)

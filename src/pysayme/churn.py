@@ -34,24 +34,35 @@ import math
 import platform
 from pathlib import Path
 
+import numpy as np
+
 SCHEMA = 1
 BACKEND = "tracemalloc"
 #: Metrics a ``function`` record keeps a histogram of, per input-size bucket.
 METRICS = ("excess", "over", "kept", "input", "result")
+#: Every metric a ``run`` header states the exactness of (docs/churn.md).
+ALL_METRICS = (
+    "peak", "over", "kept", "input", "result", "volume", "mapped", "allocations",
+    "lifetime", "outlived", "byte_seconds", "dtype", "fits", "range", "distinct",
+    "constant_axes", "view_ratio", "replicas", "retained",
+)  # fmt: skip
+
+
+def exactness(known: dict) -> dict:
+    """Each of `ALL_METRICS`: what a backend says of it (`known`), else ``absent``."""
+    return {metric: known.get(metric, "absent") for metric in ALL_METRICS}
+
+
 #: What the tracemalloc backend can say of each metric in docs/churn.md.
-EXACTNESS = {
-    "peak": "exact",  # `excess`: the high-water mark above the call's start
-    "over": "exact",
-    "kept": "exact",  # less the arrays only the returning frame held
-    "input": "exact",  # arrays of any array-API library, in containers and fields
-    "result": "exact",
-    "volume": "absent",
-    "mapped": "absent",
-    "allocations": "absent",
-    "lifetime": "absent",
-    "outlived": "absent",
-    "byte_seconds": "absent",
-}
+EXACTNESS = exactness(
+    {
+        "peak": "exact",  # `excess`: the high-water mark above the call's start
+        "over": "exact",
+        "kept": "exact",  # less the arrays only the returning frame held
+        "input": "exact",  # arrays of any array-API library, in containers and fields
+        "result": "exact",
+    }
+)
 #: Fields of a ``call`` record.
 CALL_FIELDS = (
     "func", "test", "excess", "over", "given", "made", "kept", "within",
@@ -78,6 +89,11 @@ SITE_SUMS = (
 )
 VOLUME = ("self", "self_allocations", "inclusive", "inclusive_allocations")
 TEST_COUNTS = ("volume", "mapped", "allocations", "peak", "outlived")
+#: Counts an ``array`` record sums, and those it keeps the largest of.
+ARRAY_SUMS = ("calls", "nonfinite", "inherited", "constant", "views")
+ARRAY_MAX = ("distinct", "view_ratio")
+#: Counts a ``retain`` record sums, and those it keeps the largest of.
+RETAIN_SUMS = ("calls", "held", "drag")
 #: The floor of the size a call's memory is compared with (`ratio`).
 RATIO_FLOOR = 1 << 16
 
@@ -331,7 +347,10 @@ class Facts:
     record, in file order, each with the ``worker`` it came from), `touched`, `totals`
     (function -> calls, input and excess over every call), and the memray backend's
     `sites` ((line, dependency line) -> its counts and histograms), `volumes` (function ->
-    self and inclusive bytes and allocations) and `tests` (node id -> its counts)."""
+    self and inclusive bytes and allocations) and `tests` (node id -> its counts), and the
+    arrays backend's `arrays` ((function, position, dtype) -> what its returns held),
+    `replicas` ((function, position, earlier function) -> count and bytes) and `retained`
+    ((function, where) -> its views' buffers)."""
 
     def __init__(self):
         self.headers: list = []
@@ -342,6 +361,9 @@ class Facts:
         self.sites: dict = {}
         self.volumes: dict = {}
         self.tests: dict = {}
+        self.arrays: dict = {}
+        self.replicas: dict = {}
+        self.retained: dict = {}
 
     def backends(self) -> set:
         return {h.get("backend") for h in self.headers}
@@ -352,6 +374,7 @@ class Facts:
             "call": lambda r: self.calls.append({**r, "worker": worker}),
             "tracemalloc": self.touched.append, "totals": self._totals,
             "site": self._site, "volume": self._volume, "test": self._test,
+            "array": self._array, "replica": self._replica, "retain": self._retain,
         }.get(record.get("kind"))  # fmt: skip
         if handle is not None:  # a kind a later schema adds is skipped
             handle(record)
@@ -411,6 +434,77 @@ class Facts:
         if record.get("tracked"):  # the same test in two runs: the larger, each count
             for k in TEST_COUNTS:
                 got[k] = max(got[k], record[k])
+
+    def _array(self, record: dict) -> None:
+        key = (record["func"], record["index"], record["dtype"])
+        got = self.arrays.get(key)
+        if got is None:
+            got = self.arrays[key] = {
+                **{k: record[k] for k in ("func", "index", "dtype", "fits")},
+                **dict.fromkeys(ARRAY_SUMS, 0), **dict.fromkeys(ARRAY_MAX),
+                "min": None, "max": None, "bytes": Histogram(), "tests": {},
+                "axes": {},
+            }  # fmt: skip
+        elif record["fits"] != got["fits"]:
+            got["fits"] = wider(got["fits"], record["fits"])
+        for k in ARRAY_SUMS:
+            got[k] += record[k]
+        for k in ARRAY_MAX:
+            got[k] = _most(got[k], record[k], max)
+        got["min"] = _most(got["min"], record["min"], min)
+        got["max"] = _most(got["max"], record["max"], max)
+        got["bytes"].merge(Histogram.from_json(record["bytes"]))
+        for axis, (seen, held) in record["axes"].items():
+            was = got["axes"].setdefault(axis, [0, 0])
+            was[0] += seen
+            was[1] += held
+        for test, size in record["tests"].items():
+            got["tests"][test] = got["tests"].get(test, 0) + size
+
+    def _replica(self, record: dict) -> None:
+        key = (record["func"], record["index"], record["held"])
+        got = self.replicas.setdefault(key, {"count": 0, "bytes": 0})
+        got["count"] += record["count"]
+        got["bytes"] = max(got["bytes"], record["bytes"])
+
+    def _retain(self, record: dict) -> None:
+        key = (record["func"], record["where"])
+        got = self.retained.get(key)
+        if got is None:
+            got = self.retained[key] = {
+                "func": record["func"], "where": record["where"],
+                **dict.fromkeys(RETAIN_SUMS, 0), "view": 0, "root": 0, "ratio": None,
+                "test": "-",
+            }  # fmt: skip
+        for k in RETAIN_SUMS:
+            got[k] += record[k]
+        if record["root"] > got["root"]:
+            got["root"], got["view"] = record["root"], record["view"]
+        if record["ratio"] is not None and record["ratio"] > (got["ratio"] or 0):
+            got["ratio"], got["test"] = record["ratio"], record["test"]
+
+    def returned(self, func: str | None = None) -> list[dict]:
+        """The ``array`` facts merged, of `func` or of every function, each with
+        ``narrower`` (whether ``fits`` is narrower than its dtype), ``constant_axes`` (the
+        axes every return longer than one along was repeated on) and ``replicas`` (the
+        earlier functions whose live returns it repeated: name -> count)."""
+        out = []
+        for (name, at, dtype), got in sorted(self.arrays.items()):
+            if func is not None and name != func:
+                continue
+            twins = {
+                held: one["count"]
+                for (other, index, held), one in self.replicas.items()
+                if other == name and index == at
+            }
+            out.append(
+                {**got, "narrower": _narrower(got["fits"], dtype),
+                 "constant_axes": sorted(
+                     int(a) for a, (seen, held) in got["axes"].items()
+                     if seen and seen == held),
+                 "replicas": twins}
+            )  # fmt: skip
+        return out
 
     @property
     def floor(self) -> int:
@@ -480,6 +574,23 @@ class Facts:
 
     def events(self, func: str | None = None) -> list[dict]:
         return [c for c in self.calls if func is None or c["func"] == func]
+
+
+def _most(held, new, pick):
+    """`pick` of two values, either of which may be None."""
+    if held is None:
+        return new
+    return held if new is None else pick(held, new)
+
+
+def wider(one: str, other: str) -> str:
+    """The narrowest of two dtypes (``dtype.str``) that holds the values of both, as numpy
+    promotes them."""
+    return np.promote_types(one, other).str
+
+
+def _narrower(fits: str, dtype: str) -> bool:
+    return np.dtype(fits).itemsize < np.dtype(dtype).itemsize
 
 
 def load(paths) -> Facts:
