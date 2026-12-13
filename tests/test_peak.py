@@ -401,3 +401,17 @@ def test_the_survey_and_a_trace_run_together_on_their_own_tool_ids(here):
         trace._unmonitor()
         survey.stop()
     assert survey.tool is None and not trace.TOOLS
+
+
+def test_floor_says_which_ranked_functions_would_lower_through_xla(project):
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [
+        str(project), os.environ.get("PYTHONPATH")]))}  # fmt: skip
+    done = subprocess.run(
+        [sys.executable, "-m", "pysayme.cli", "peak", "--floor", "--no-focus",
+         "--min-bytes", str(1 << 20), "--", "-q", "-p", "no:pysayme",
+         "-p", "no:cacheprovider", "-o", "addopts=", "tests"],
+        cwd=project, env=env, capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "XLA floor: lowers" in done.stdout, done.stdout
+    assert "ranked functions would lower through XLA" in done.stdout

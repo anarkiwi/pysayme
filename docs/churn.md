@@ -78,7 +78,9 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   default policy. Each top call's test is then rerun alone, watching only that function.
   The rerun names the lines live at its peak, inside dependencies too (`proj.py:5 ->
   numpy/lib/_arraypad_impl.py:115`). It also names the peak inside each C call, charged
-  to the line that made the call. `--no-focus` skips the reruns.
+  to the line that made the call. `--no-focus` skips the reruns. `--floor` adds, for each
+  ranked function, whether it would lower through XLA
+  ([The XLA coverage check](#the-xla-coverage-check-peak---floor)).
 - **`churn collect`** runs the tests with one backend and writes facts only. Without
   `--append` it starts the file afresh. `--native` records native stacks (memray);
   `--keep-captures DIR` keeps memray's capture files. The worker processes tests start
@@ -202,6 +204,30 @@ keeps call records for:
 - of the rest, the most `over`, and the most `over` per power of two of `over`.
 
 That is enough for the default ranking at any power-of-two `min-bytes`.
+
+### The XLA coverage check (`peak --floor`)
+
+A memory floor would run a numpy-only function as `jax.numpy` under `jit` and read XLA's
+temporary bytes: what the computation needs at least, set against the peak measured. That
+floor is not built. `pysayme peak --floor` runs the check that would gate it
+(`pysayme.floor`): for each ranked function, whether rebinding numpy's names to
+`jax.numpy` would trace it. It prints `XLA floor: lowers` or `XLA floor: refused: <the
+first reason>` under each ranked call, and how many of them lower.
+
+A function lowers when every call in its body is a numpy, `numpy.fft` or `scipy.fft`
+function `jax.numpy` has (numpy's own names without JAX installed), an array method `jax`
+arrays have, or a builtin such as `len` or `range`; when it stores to no item, slice or
+attribute, inside a tuple or list target too (`out.real, out.imag = ...`, `out[0], out[1]
+= ...`, a loop target); when no `if`, `while`, conditional expression or `assert` tests a
+value computed from an array (a shape, `ndim`, `size`, `dtype` or `len` is fine); and when
+it defines no function, uses no `try`, `with`, `global` or `nonlocal`, and yields nothing.
+Decorators, defaults and annotations are not read: they run when the function is defined,
+and the check reads the unwrapped function (`inspect.unwrap`), as `@lru_cache` leaves it.
+
+It is static: it reads source and imports the ranked functions' modules from the working
+directory, and runs no project function. It cannot see through calls to other project
+functions, which it refuses, so it is a lower bound on what an inlining lowering could
+cover. It writes no facts and is never a gate.
 
 ### How the memray backend attributes
 

@@ -18,6 +18,7 @@ from . import (
     arrays,
     churn,
     copies,
+    floor as xla,
     gate,
     peak,
     policy,
@@ -181,6 +182,12 @@ def _runners(sub):
         "--facts", help="keep the facts file here (pysayme churn report reads it)"
     )
     k.add_argument("--no-focus", action="store_true", help="rank only, run no focus")
+    k.add_argument(
+        "--floor",
+        action="store_true",
+        help="also say whether each ranked function would lower through XLA (jax.numpy): "
+        "a static coverage check, no floor is measured",
+    )
     k.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
 
 
@@ -338,6 +345,7 @@ def _peak(a):
         rows = policy.ranked(facts, rules)
         flags = _flags(a.pytest_args)
         listed = {row["func"] for row in rows}
+        lowers = _lowers(a, listed)
         for at, row in enumerate(rows):
             focus = None
             inside = row.get("within") in listed  # that call's focus says it
@@ -358,12 +366,28 @@ def _peak(a):
                 got = peak.read(out)
                 focus = got[0] if got else None
             print("\n".join(peak.report(row, focus)))
+            if row["func"] in lowers:
+                why = lowers[row["func"]]
+                print(f"    XLA floor: {'lowers' if not why else 'refused: ' + why}")
     _peak_notes(facts, rules)
+    if lowers:
+        good = sum(1 for why in lowers.values() if not why)
+        print(f"pysayme: {good} of {len(lowers)} ranked functions would lower through XLA")
     if not rows:
         print(
             f"pysayme: no call held {rules.min_bytes} bytes beyond its inputs and result"
         )
     return 0
+
+
+def _lowers(a, funcs) -> dict:
+    """With ``--floor``: `floor.coverage` of the ranked functions, imported from the
+    working directory as the tests import them."""
+    if not a.floor or not funcs:
+        return {}
+    if os.getcwd() not in sys.path:
+        sys.path.insert(0, os.getcwd())
+    return xla.coverage(sorted(funcs), load_config(a.config))
 
 
 def _churn_cmd(a):
