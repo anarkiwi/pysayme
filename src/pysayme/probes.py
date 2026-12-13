@@ -352,11 +352,12 @@ class Threads:  # pylint: disable=too-few-public-methods
         more = 0
         if native is not None and self.native is not None:
             more = max(native - self.native, 0)
-        names = sorted(name for ident, name in python.items() if ident not in self.python)
+        names = sorted(
+            name for ident, name in python.items() if ident not in self.python
+        )
         if not more and not names:
             return None
         return {"native": more, "python": names}
-
 
 
 def _child(item, target, min_bytes, write) -> None:
