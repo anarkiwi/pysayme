@@ -116,7 +116,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `site` | memray | one project line, the dependency line beneath it (`within`), its function, heap `volume`, `mapped` bytes, `allocations`, bytes `freed` and `outlived` within their test, a size histogram, a lifetime histogram, and the eight tests that allocated most there |
 | `volume` | memray | one function in one process: bytes and allocations of its own (`self`) and with its callees (`inclusive`) |
 | `test` | memray | one test: whether it was tracked, its volume, mapped bytes, allocations, peak and bytes left allocated |
-| `array` | `arrays` | one function, return position and dtype in one process: calls, a histogram of bytes, `fits`, `min`, `max`, `nonfinite`, `distinct`, `inherited`, `constant`, `axes`, `views`, `view_ratio`, and the eight tests that returned the most bytes |
+| `array` | `arrays` | one function, return position and dtype in one process: calls, a histogram of bytes, `fits`, `min`, `max`, `ranges` (element count -> `[min, max]`), `ranges_dropped`, `nonfinite`, `distinct`, `inherited`, `constant`, `axes`, `views`, `view_ratio`, and the eight tests that returned the most bytes |
 | `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
 | `probe_skip` | `probes` | a test not probed, and why: `failed` when observed, `died`, or `unstable` (two observed runs returned in a different order) |
@@ -193,6 +193,12 @@ measured:
 - **`min`** and **`max`** are over finite values; `nonfinite` counts the returns that
   held a NaN or an infinity. **`distinct`** is the most distinct values among the first
   65 536 elements of a return, counted up to 257.
+- **`ranges`** holds the same least and greatest finite value per element count of a
+  return, as `{"4096": [min, max]}`, for the first 32 counts a process saw (the header's
+  `caps.sizes`); `ranges_dropped` counts the returns at a count past them. Their overall
+  range is still in `min` and `max`. `load` merges them exactly: per count, the least
+  `min` and the greatest `max`, over the union of every process's counts. Facts written
+  before `ranges` existed have neither field and load with no ranges.
 - **`inherited`** counts the returns whose dtype was one of the arrays the call was
   handed (an argument, or a member of a list, tuple or dict argument). That width was the
   caller's choice, not the function's.
@@ -411,6 +417,7 @@ memory-min-bytes = 4096        # verdicts: least bytes a narrowing, replica or b
 broadcast-calls = 2            # verdicts: returns a broadcast must hold at
 alphabet-distinct = 256        # verdicts: most distinct values a float alphabet holds
 alphabet-reuse = 8             # verdicts: least times each of them recurs in a return
+narrow-sizes = 2               # verdicts: element counts a fixed integer range holds at
 notes-top = 10                 # verdicts: rows per note; 0 for all
 ```
 
@@ -476,7 +483,7 @@ that had no probes. `churn report` prints them after the advice.
 
 | Key | Finding |
 |---|---|
-| `narrow:func[i] -> stored:narrowest` | a return held wider than every return's values need, when the width is proved the code's: a `complex128` exact as `complex64`; a complex array with no imaginary part in two or more tests; a float array of at most `alphabet-distinct` values, each recurring at least `alphabet-reuse` times in every return |
+| `narrow:func[i] -> stored:narrowest` | a return held wider than every return's values need, when the width is proved the code's: a `complex128` exact as `complex64`; a complex array with no imaginary part in two or more tests; an integer array whose range is fixed, at `narrow-sizes` element counts or more; a float array of at most `alphabet-distinct` values, each recurring at least `alphabet-reuse` times in every return |
 | `replica:func -> earlier` | a return holding the values of a live array another function returned, in other memory |
 | `broadcast:func[i] -> axis a` | every slice along the axis equal, at `broadcast-calls` returns or more, and not along every axis |
 | `retain:func<where>` | a view found to be the only holder of a buffer at least `arrays-retain-ratio` times the views of it, whatever its size |
@@ -485,9 +492,17 @@ that had no probes. `churn report` prints them after the advice.
 
 The notes name the narrowings left unproved, and why; constant arrays; a function's
 replicas of its own live returns; views of a large buffer never found alone; the
-`precision:` advice; and the tests two observed runs disagreed on. An integer narrowing
-is always a note: telling an index that grows with its input from a fixed range needs the
-range at each size, which the arrays backend does not record. Recurrence in a float
+`precision:` advice; and the tests two observed runs disagreed on.
+
+An integer narrowing (to bool too) is a finding when its range is fixed, as the prototype
+judged it: the largest magnitude at the largest element count in `ranges` is no larger
+than at the smallest, over at least `narrow-sizes` counts (at least 2). An index or a
+count, which grows with its input, stays a note ("range grows with size"). When
+`ranges_dropped` is not 0, the largest magnitude of the overall `min` and `max` must
+also be no larger than some kept count's, or a return past the cap grew it ("range grows
+past the sizes kept"). Facts
+without `ranges` keep the integer narrowing a note ("no range per size in the facts"),
+and so do those of one count ("seen at one size"). Recurrence in a float
 alphabet is bounded below by the fewest elements a return held (at most the distinct
 sample) over the most distinct values any return held, so it is proved more rarely than
 the prototype, which counted each return's.

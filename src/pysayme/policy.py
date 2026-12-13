@@ -103,8 +103,10 @@ MEMORY_MIN_BYTES = 4096
 BROADCAST_CALLS = 2
 #: A float alphabet: at most this many distinct values, each recurring this many times.
 ALPHABET_DISTINCT, ALPHABET_REUSE = 256, 8
+#: Element counts an integer range must hold at, without its largest magnitude growing.
+NARROW_SIZES = 2
 #: Why a narrowing is a finding.
-STRUCTURAL, ALPHABET = "structural", "alphabet"
+STRUCTURAL, ALPHABET, FIXED = "structural", "alphabet", "fixed range"
 
 
 @dataclass(frozen=True)
@@ -140,6 +142,7 @@ class Policy:
     broadcast_calls: int = BROADCAST_CALLS
     alphabet_distinct: int = ALPHABET_DISTINCT
     alphabet_reuse: int = ALPHABET_REUSE
+    narrow_sizes: int = NARROW_SIZES
     notes_top: int = 10
 
     def but(self, **changes) -> "Policy":
@@ -166,6 +169,8 @@ def read_policy(path=None) -> Policy:
             raise ValueError(
                 f"policy gate-metrics.{metric}: a table of {', '.join(GATE_LIMITS)}"
             )
+    if policy.narrow_sizes < 2:
+        raise ValueError(f"policy narrow-sizes = {policy.narrow_sizes}: at least 2")
     if policy.by not in RANKS:
         raise ValueError(f"policy by = {policy.by!r}: one of {', '.join(RANKS)}")
     for key, allowed in (
@@ -457,29 +462,49 @@ def _distinct_sample(facts: churn.Facts) -> int:
     )
 
 
-# pylint: disable-next=too-many-return-statements
+def _magnitude(span) -> int:
+    return max(abs(span[0]), abs(span[1]))
+
+
+def _fixed(row: dict, policy: Policy) -> tuple:
+    """`_proof` of an integer narrowing: its range at each element count. The largest
+    magnitude at the largest count must not exceed that at the smallest (an index or a
+    count grows with its input), over at least `Policy.narrow_sizes` counts; when counts
+    past the cap were seen, no return may have exceeded every count's kept."""
+    ranges = sorted(row["ranges"].items())
+    if len(ranges) < policy.narrow_sizes:
+        if not ranges and row["bytes"].low != row["bytes"].high:
+            return None, "no range per size in the facts"
+        if len(ranges) < 2:
+            return None, "seen at one size"
+        return None, f"seen at {len(ranges)} sizes, fewer than {policy.narrow_sizes}"
+    if _magnitude(ranges[-1][1]) > _magnitude(ranges[0][1]):
+        return None, "range grows with size"
+    if row["ranges_dropped"] and _magnitude((row["min"], row["max"])) > max(
+        _magnitude(span) for _, span in ranges
+    ):
+        return None, "range grows past the sizes kept"
+    return f"{FIXED} at {len(ranges)} sizes", None
+
+
 def _proof(row: dict, policy: Policy, sample: int) -> tuple:
     """``(why, None)`` when a narrowing is a finding, ``(None, why not)`` when a note.
 
     A ``complex128`` that round-trips through ``complex64`` is exact by construction (the
     data's format), and so is a complex array with no imaginary part in more than one test.
-    A float array must hold few distinct values, each recurring at least
-    `Policy.alphabet_reuse` times in every return (an alphabet of levels); a grid of
-    distinct values is exact only at the tests' rates. Recurrence is bounded below by the
-    fewest elements counted over the most distinct values any return held. An integer
-    narrowing is never proved: that needs the range at each size, which the facts lack.
+    An integer narrowing (to bool too) is `_fixed`'s. A float array must hold few distinct
+    values, each recurring at least `Policy.alphabet_reuse` times in every return (an
+    alphabet of levels); a grid of distinct values is exact only at the tests' rates.
+    Recurrence is bounded below by the fewest elements counted over the most distinct
+    values any return held.
     """
     stored, fits = np.dtype(row["dtype"]), np.dtype(row["fits"])
-    if stored.kind == "c" and fits == np.complex64:
-        return STRUCTURAL, None
-    if stored.kind == "c" and fits.kind == "f":
-        if len(row["tests"]) < 2:
+    if stored.kind == "c" and (fits == np.complex64 or fits.kind == "f"):
+        if fits.kind == "f" and len(row["tests"]) < 2:
             return None, "no imaginary part in one test"
         return STRUCTURAL, None
     if stored.kind in "iu":
-        if row["bytes"].low == row["bytes"].high:
-            return None, "seen at one size"
-        return None, "no range per size in the facts"
+        return _fixed(row, policy)
     distinct = row["distinct"] or 0
     if stored.kind != "f" or not distinct or distinct > policy.alphabet_distinct:
         return None, "many distinct values"
