@@ -206,6 +206,10 @@ class Result:
     unchecked: list = field(default_factory=list)
     strict_reasons: bool = False
     strict_roots: bool = False
+    #: Entries a partial run did not see: notices, since the tests that make their
+    #: match may not have run.
+    unexercised: list = field(default_factory=list)
+    deselected: int = 0
     how: str = HOW
     info: str = ""
 
@@ -238,6 +242,13 @@ class Result:
 
     def _notices(self):
         parts = []
+        if self.unexercised:
+            parts += [
+                "",
+                f"not seen in this partial run ({self.deselected} tests deselected); "
+                "a full run judges them:",
+            ]
+            parts += [f"  {k}" for k in self.unexercised]
         if self.narrowing:
             how = "" if self.strict_reasons else " (fails with strict-reasons = true)"
             parts += [
@@ -324,16 +335,17 @@ def check(cfg, found=None, owners=None):
     )
 
 
-def check_trace(cfg, calls):
+def check_trace(cfg, calls, deselected=0):
     """Result of a traced run's `calls`: repeats on at least ``trace-min-bytes`` of
     input (`trace.judge`), test-driven ones only with ``trace-tests``, against the
     ``repeat:`` allowlist entries. An entry is stale when its key repeated nowhere in
-    the run, at any size. The rest of the judgement is notices."""
+    the run, at any size; when `deselected` tests did not run (``-k``, ``-m``, a
+    pytest-split group), it is only a notice. The rest of the judgement is notices."""
     found, occurred, info = trace.judge(
         calls, cfg.trace_min_bytes, cfg.wide, cfg.trace_tests
     )
     allow = {k: v for k, v in cfg.allow.items() if claims.repeat(k)}
-    return _verdict(
+    result = _verdict(
         cfg,
         allow,
         found,
@@ -342,3 +354,7 @@ def check_trace(cfg, calls):
         how=TRACE_HOW,
         info=info,
     )
+    if deselected:
+        result.unexercised, result.stale = result.stale, []
+        result.deselected = deselected
+    return result
