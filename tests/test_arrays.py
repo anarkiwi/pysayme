@@ -121,6 +121,20 @@ def test_the_report_names_narrow_broadcast_replicated_and_retained_arrays(
     assert "0 returned arrays (at least 1.0 MB) whose values" in text
 
 
+def test_the_memory_verdict_of_a_collected_run(project):
+    facts = _collect(project, project / "v.jsonl")
+    found, occurred, notes = policy.memory_verdict(facts)
+    assert set(found) == {
+        "narrow:proj.py:counts -> float64:float32",
+        "replica:proj.py:copied -> proj.py:pair",
+        "retain:proj.py:window",
+    }
+    assert "alphabet" in found["narrow:proj.py:counts -> float64:float32"]
+    assert "narrow:proj.py:labels -> int64:uint8" in occurred
+    assert not any(k.startswith("broadcast:") for k in occurred)  # tiled: one return
+    assert "proj.py:labels int64:uint8: no range per size in the facts" in notes
+
+
 def test_xdist_workers_each_write_and_the_controller_does_not(project):
     facts = _collect(project, project / "x.jsonl", ["-n", "2"])
     assert len(facts.headers) == 2

@@ -54,8 +54,13 @@ from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass, fields, replace
+from typing import NamedTuple
+
+import numpy as np
 
 from . import churn
+from .churn import mb
+from .trace import plural
 
 #: A first call is a one-time cost when a later call as large held less than this share of
 #: its excess, and at least this share of the difference stayed allocated.
@@ -75,6 +80,18 @@ RETAIN_RATIO = 4
 PROBES_MIN_BYTES = 1 << 16
 #: Sites that are no project line.
 NOT_PROJECT = ("(test)", "(other)")
+#: The verdicts' gate keys, by the backend whose facts judge them.
+NARROW, REPLICA, BROADCAST, RETAIN = "narrow:", "replica:", "broadcast:", "retain:"
+VOID, PARTIAL, PRECISION = "void:", "partial:", "precision:"
+KEYS = {"arrays": (NARROW, REPLICA, BROADCAST, RETAIN), "probes": (VOID, PARTIAL)}
+#: Bytes a narrowing, replica or broadcast must hold to be a finding.
+MEMORY_MIN_BYTES = 4096
+#: Returns longer than one along an axis a broadcast must hold at.
+BROADCAST_CALLS = 2
+#: A float alphabet: at most this many distinct values, each recurring this many times.
+ALPHABET_DISTINCT, ALPHABET_REUSE = 256, 8
+#: Why a narrowing is a finding.
+STRUCTURAL, ALPHABET = "structural", "alphabet"
 
 
 @dataclass(frozen=True)
@@ -101,6 +118,11 @@ class Policy:
     process_top: int = 10
     copies_min_bytes: int = CHURN_MIN_BYTES
     copies_top: int = 10
+    memory_min_bytes: int = MEMORY_MIN_BYTES
+    broadcast_calls: int = BROADCAST_CALLS
+    alphabet_distinct: int = ALPHABET_DISTINCT
+    alphabet_reuse: int = ALPHABET_REUSE
+    notes_top: int = 10
 
     def but(self, **changes) -> "Policy":
         """This policy with the changes that are not None."""
@@ -314,15 +336,13 @@ def returned_arrays(facts: churn.Facts, policy: Policy = Policy()) -> dict:
     }  # fmt: skip
 
 
-def probe_outcomes(facts: churn.Facts, policy: Policy = Policy()) -> dict:
-    """The probes backend's facts through the policy: ``void``, ``partial`` and
-    ``precision`` rows, the largest first, and ``skipped`` (the tests left out, and why).
-    Each row is a `churn.Facts.probed` entry with ``tests`` (how many it held in);
-    ``partial`` rows name the ``half`` (``axis:lo`` or ``axis:hi``)."""
+def _probe_rows(facts: churn.Facts, min_bytes: int) -> tuple[list, list, list]:
+    """The probe rules' ``void``, ``partial`` and ``precision`` rows over arrays of at
+    least `min_bytes`, each the largest first."""
     void, partial, precision = [], [], []
     for got in facts.probed():
         rs = [r for r in got["records"] if r["applied"]]
-        if got["bytes"] < policy.probes_min_bytes or not rs:
+        if got["bytes"] < min_bytes or not rs:
             continue
         row = {**got, "tests": len(rs)}
         if all(r["void"] and r["downstream"] for r in rs):
@@ -335,11 +355,24 @@ def probe_outcomes(facts: churn.Facts, policy: Policy = Policy()) -> dict:
             partial += [{**row, "half": half} for half in sorted(halves)]
         if all(r["round"] and r["decisions"] for r in rs):
             precision.append(row)
+    return (
+        sorted(void, key=_largest),
+        sorted(partial, key=_largest),
+        sorted(precision, key=_largest),
+    )
+
+
+def probe_outcomes(facts: churn.Facts, policy: Policy = Policy()) -> dict:
+    """The probes backend's facts through the policy: ``void``, ``partial`` and
+    ``precision`` rows, the largest first, and ``skipped`` (the tests left out, and why).
+    Each row is a `churn.Facts.probed` entry with ``tests`` (how many it held in);
+    ``partial`` rows name the ``half`` (``axis:lo`` or ``axis:hi``)."""
+    void, partial, precision = _probe_rows(facts, policy.probes_min_bytes)
     top = policy.probes_top
     return {
-        "void": _top(sorted(void, key=_largest), top),
-        "partial": _top(sorted(partial, key=_largest), top),
-        "precision": _top(sorted(precision, key=_largest), top),
+        "void": _top(void, top),
+        "partial": _top(partial, top),
+        "precision": _top(precision, top),
         "skipped": list(facts.skipped),
     }
 
@@ -370,3 +403,315 @@ def copy_lines(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
     rows = [r for r in facts.copy_lines() if r["copied"] >= policy.copies_min_bytes]
     rows.sort(key=lambda r: (-r["copied"], r["line"]))
     return _top(rows, policy.copies_top)
+
+
+# -- verdicts: findings a gate fails on -------------------------------------------------------
+
+
+class Verdict(NamedTuple):
+    """Findings a gate fails on (allowlist key -> message), every key that held at any
+    size (an allowlist entry whose key is not among them is stale), and the notes: advice,
+    never failed on."""
+
+    found: dict
+    occurred: set
+    notes: str
+
+
+def _where(func: str, index: int) -> str:
+    return f"{func}[{index}]" if index >= 0 else func
+
+
+def _distinct_sample(facts: churn.Facts) -> int:
+    """The fewest leading elements any arrays backend counted distinct values over."""
+    return min(
+        (
+            h.get("caps", {}).get("distinct_sample", 0)
+            for h in facts.headers
+            if h.get("backend") == "arrays"
+        ),
+        default=0,
+    )
+
+
+# pylint: disable-next=too-many-return-statements
+def _proof(row: dict, policy: Policy, sample: int) -> tuple:
+    """``(why, None)`` when a narrowing is a finding, ``(None, why not)`` when a note.
+
+    A ``complex128`` that round-trips through ``complex64`` is exact by construction (the
+    data's format), and so is a complex array with no imaginary part in more than one test.
+    A float array must hold few distinct values, each recurring at least
+    `Policy.alphabet_reuse` times in every return (an alphabet of levels); a grid of
+    distinct values is exact only at the tests' rates. Recurrence is bounded below by the
+    fewest elements counted over the most distinct values any return held. An integer
+    narrowing is never proved: that needs the range at each size, which the facts lack.
+    """
+    stored, fits = np.dtype(row["dtype"]), np.dtype(row["fits"])
+    if stored.kind == "c" and fits == np.complex64:
+        return STRUCTURAL, None
+    if stored.kind == "c" and fits.kind == "f":
+        if len(row["tests"]) < 2:
+            return None, "no imaginary part in one test"
+        return STRUCTURAL, None
+    if stored.kind in "iu":
+        if row["bytes"].low == row["bytes"].high:
+            return None, "seen at one size"
+        return None, "no range per size in the facts"
+    distinct = row["distinct"] or 0
+    if stored.kind != "f" or not distinct or distinct > policy.alphabet_distinct:
+        return None, "many distinct values"
+    if min(row["bytes"].low // stored.itemsize, sample) // distinct < (
+        policy.alphabet_reuse
+    ):
+        return None, "few values, but few repeats: a grid"
+    return ALPHABET, None
+
+
+def _narrowing(row: dict, policy: Policy, sample: int, out: Verdict, unproved):
+    """Add a returned array's narrowing to `out`: a finding when proved, else to
+    `unproved` for the notes. Not when every return's dtype was one the call was handed:
+    that width is the caller's."""
+    if not row["narrower"] or row["inherited"] >= row["calls"]:
+        return
+    stored, fits = np.dtype(row["dtype"]), np.dtype(row["fits"])
+    where, size = _where(row["func"], row["index"]), row["bytes"].high or 0
+    key = f"{NARROW}{where} -> {stored.name}:{fits.name}"
+    out.occurred.add(key)
+    if size < policy.memory_min_bytes:
+        return
+    saved = size - size // stored.itemsize * fits.itemsize
+    why, why_not = _proof(row, policy, sample)
+    if why is None:
+        unproved.append((saved, where, f"{stored.name}:{fits.name}", why_not))
+        return
+    out.found[key] = (
+        f"{where} returns {stored.name} arrays whose values fit {fits.name} exactly in "
+        f"every traced call ({why}; {plural(row['calls'], 'call')} in "
+        f"{plural(len(row['tests']), 'test')}, up to {mb(size)}; {mb(saved)} less as "
+        f"{fits.name}) [{key}]"
+    )
+
+
+def _broadcast(row: dict, policy: Policy, out: Verdict) -> None:
+    """Add a materialized broadcast: along some axis every slice equals the first at each
+    of at least `Policy.broadcast_calls` returns that had the axis longer than one, and not
+    along every axis (that is a constant: a note)."""
+    axes = row["axes"]
+    held = sorted(
+        int(a) for a, (seen, same) in axes.items()
+        if policy.broadcast_calls <= seen == same
+    )  # fmt: skip
+    if not held or len(held) == len(axes):
+        return
+    where, size = _where(row["func"], row["index"]), row["bytes"].high or 0
+    names = ",".join(map(str, held))
+    key = f"{BROADCAST}{where} -> axis {names}"
+    out.occurred.add(key)
+    if size < policy.memory_min_bytes:
+        return
+    calls = min(axes[str(a)][0] for a in held)
+    out.found[key] = (
+        f"{where} returns arrays whose every slice along axis {names} is equal, in each "
+        f"of {calls} returns in {plural(len(row['tests']), 'test')} (up to {mb(size)}): "
+        f"keep one slice and np.broadcast_to it, or let the consumer broadcast [{key}]"
+    )
+
+
+def _replicas(facts: churn.Facts, policy: Policy, out: Verdict) -> list:
+    """Add the replicas, merged over return positions; the functions that returned the
+    same values twice while both were alive, for the notes."""
+    merged: dict = {}
+    for (func, _, held), got in facts.replicas.items():
+        one = merged.setdefault((func, held), {"count": 0, "bytes": 0})
+        one["count"] += got["count"]
+        one["bytes"] = max(one["bytes"], got["bytes"])
+    twice = []
+    for (func, held), got in sorted(merged.items()):
+        big = got["bytes"] >= policy.memory_min_bytes
+        if func == held:
+            twice += [(func, got)] if big else []
+            continue
+        key = f"{REPLICA}{func} -> {held}"
+        out.occurred.add(key)
+        if big:
+            out.found[key] = (
+                f"{func} returns an array holding the same values as a live one {held} "
+                f"returned, sharing no memory with it ({plural(got['count'], 'time')}, up "
+                f"to {mb(got['bytes'])} held twice): return the input, a view, or the "
+                f"array already held [{key}]"
+            )
+    return twice
+
+
+def _retained(facts: churn.Facts, policy: Policy, out: Verdict) -> list:
+    """Add the views found to be the only holders of a buffer at least
+    `Policy.arrays_retain_ratio` times their size, whatever its bytes; the candidates of
+    that ratio never found alone, for the notes."""
+    ratio, loose = policy.arrays_retain_ratio, []
+    for (func, where), got in sorted(facts.retained.items()):
+        if not got["held"]:
+            if got["root"] >= ratio * max(got["view"], 1):
+                loose.append((f"{func}{where}", got))
+            continue
+        key = f"{RETAIN}{func}{where}"
+        out.occurred.add(key)
+        if (got["ratio"] or 0) >= ratio:
+            out.found[key] = (
+                f"{func}{where} returns a view of {mb(got['view'])} that alone keeps a "
+                f"{mb(got['root'])} buffer alive, {got['ratio']:.0f}x the views of it "
+                f"returned: nothing else held the buffer at "
+                f"{plural(got['held'], 'check')} ({plural(got['calls'], 'return')}; "
+                f"last in {got['test']}). Copy the part kept (.copy()) so the rest can "
+                f"be freed, or return the indices [{key}]"
+            )
+    return loose
+
+
+def memory_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
+    """The arrays backend's facts as findings (``narrow:``, ``replica:``, ``broadcast:``,
+    ``retain:``) and notes; see the module's docstring."""
+    out, unproved, constant = Verdict({}, set(), ""), [], []
+    sample = _distinct_sample(facts)
+    for row in facts.returned():
+        _broadcast(row, policy, out)
+        size = row["bytes"].high or 0
+        if row["calls"] == row["constant"] and size >= policy.memory_min_bytes:
+            constant.append(row)
+        _narrowing(row, policy, sample, out, unproved)
+    twice = _replicas(facts, policy, out)
+    loose = _retained(facts, policy, out)
+    top = policy.notes_top or None
+    lines = []
+    if loose:
+        lines.append(
+            f"{len(loose)} functions returned views of a buffer at least "
+            f"{policy.arrays_retain_ratio:g}x their size that something else still held "
+            "at every check (the largest first):"
+        )
+        loose.sort(key=lambda t: (t[1]["view"] - t[1]["root"], t[0]))
+        lines += [
+            f"  {name}: {mb(got['view'])} of {mb(got['root'])}, "
+            f"{plural(got['calls'], 'return')}"
+            for name, got in loose[:top]
+        ]
+    if constant:
+        lines.append(
+            f"{len(constant)} functions returned only constant arrays (a scalar, or a "
+            "buffer the caller fills?):"
+        )
+        constant.sort(key=lambda r: (-r["bytes"].high, r["func"], r["index"]))
+        lines += [
+            f"  {_where(r['func'], r['index'])}: {plural(r['calls'], 'call')} in "
+            f"{plural(len(r['tests']), 'test')}, up to {mb(r['bytes'].high)}"
+            for r in constant[:top]
+        ]
+    if unproved:
+        lines.append(
+            f"{len(unproved)} narrowings left out: exact in every traced call, but the "
+            "width may be the tests' (the largest first):"
+        )
+        lines += [
+            f"  {where} {change}: {why_not} ({mb(saved)})"
+            for saved, where, change, why_not in sorted(unproved, reverse=True)[:top]
+        ]
+    if twice:
+        lines.append(
+            f"{len(twice)} functions returned the same values twice while both were "
+            "alive: the storage side of repeated computation (see the repeat findings):"
+        )
+        twice.sort(key=lambda t: (-t[1]["bytes"], t[0]))
+        lines += [
+            f"  {func}: {plural(got['count'], 'time')}, up to {mb(got['bytes'])}"
+            for func, got in twice[:top]
+        ]
+    return out._replace(notes="\n".join(lines))
+
+
+def _probed(row: dict) -> str:
+    return (
+        f"{row['dtype']} {'x'.join(map(str, row['shape']))}, up to {mb(row['bytes'])}"
+    )
+
+
+def sensitivity_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
+    """The probes backend's facts as findings (``void:``, ``partial:``) and notes
+    (``precision:``, and the tests two observed runs disagreed on), each over arrays of at
+    least `Policy.probes_min_bytes`."""
+    out = Verdict({}, set(), "")
+    void, partial, precision = _probe_rows(facts, 0)
+    for row in void:
+        where = _where(row["func"], row["index"])
+        key = f"{VOID}{where}"
+        out.occurred.add(key)
+        if row["bytes"] >= policy.probes_min_bytes:
+            out.found[key] = (
+                f"{where} returns an array ({_probed(row)}) that changes nothing: under "
+                "every fill (NaN, zero, huge, a comb), every value project code returned "
+                f"after it and the test's outcome were the same in "
+                f"{plural(row['tests'], 'test')}: its computation is dead there; drop it "
+                f"or compute it on demand [{key}]"
+            )
+    for row in partial:
+        where = _where(row["func"], row["index"])
+        axis, half = row["half"].split(":")
+        which = "first" if half == "lo" else "second"
+        key = f"{PARTIAL}{where} -> axis {axis} {which} half"
+        out.occurred.add(key)
+        if row["bytes"] >= policy.probes_min_bytes:
+            out.found[key] = (
+                f"{where} returns an array ({_probed(row)}) whose {which} half along "
+                f"axis {axis} is never read: under every fill, nothing downstream changed "
+                f"in {plural(row['tests'], 'test')}; compute and keep only the half used "
+                f"[{key}]"
+            )
+    lines = []
+    unstable = [r for r in facts.skipped if r.get("why") == "unstable"]
+    if unstable:
+        lines.append(f"{len(unstable)} tests left out: two observed runs differed")
+    precision = [r for r in precision if r["bytes"] >= policy.probes_min_bytes]
+    if precision:
+        lines.append(
+            f"Advice, not gated: {len(precision)} arrays whose precision the tests "
+            "cannot tell from the narrower type "
+            f"({sum(1 for r in precision if r['tests'] >= 2)} in two or more tests; the "
+            "largest first). The width may be the tests' blind spot rather than the "
+            "code's waste:"
+        )
+        precision.sort(key=lambda r: (r["tests"] < 2, -r["bytes"], r["func"]))
+        for row in precision[: policy.notes_top or None]:
+            where = _where(row["func"], row["index"])
+            stored = np.dtype(row["dtype"])
+            narrow = "float32" if stored.kind == "f" else "complex64"
+            lines.append(
+                f"  {where} returns {stored.name} ({_probed(row)}) that the tests do not "
+                f"need: rounded through {narrow}, every non-float value project code "
+                f"returned after it and the outcome held in "
+                f"{plural(row['tests'], 'test')} [{PRECISION}{where} -> "
+                f"{stored.name}:{narrow}]"
+            )
+    return out._replace(notes="\n".join(lines))
+
+
+def verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
+    """Every verdict the loaded backends' facts can give, merged: the memory findings with
+    the arrays backend's facts, the sensitivity ones with the probes backend's."""
+    backends = facts.backends()
+    parts = [
+        one(facts, policy)
+        for backend, one in (
+            ("arrays", memory_verdict), ("probes", sensitivity_verdict)
+        )
+        if backend in backends
+    ]  # fmt: skip
+    return Verdict(
+        {k: v for part in parts for k, v in part.found.items()},
+        set().union(*(part.occurred for part in parts)),
+        "\n\n".join(part.notes for part in parts if part.notes),
+    )
+
+
+def judged_keys(facts: churn.Facts) -> tuple:
+    """The gate-key prefixes the loaded facts can judge: an allowlist entry under another
+    prefix is no verdict's to call stale."""
+    backends = facts.backends()
+    return tuple(p for backend, ps in KEYS.items() if backend in backends for p in ps)
