@@ -84,6 +84,26 @@ valuable first, the loops where a manual change pays (vectorize, spread independ
 iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 [docs/vectorize.md](docs/vectorize.md).
 
+```
+pysayme peak -- -n 4 tests                 # rank calls by peak memory, name the lines (advice)
+pysayme peak --facts f.jsonl -- -n 4 tests # ... and keep the facts it was judged on
+pysayme churn collect --backend memray --facts f.jsonl -- -n 4 tests  # every allocation (pysayme[churn])
+pysayme churn report f.jsonl --policy p.toml  # judge saved facts with your own settings
+```
+
+`peak` and `churn` measure memory and never fail. `peak` ranks project calls by what they
+held beyond their inputs and result, for their size, leaving out one-time costs such as a
+cache filled or an import. It then reruns each top call's test and names the lines live at
+its peak, inside dependencies too. `churn collect --backend memray` (needs the
+`pysayme[churn]` extra) records every allocation:
+- the bytes each project line, and the dependency line beneath it, allocated;
+- how many allocations, and how long they lived;
+- what outlived its test.
+
+Both write a facts file. `churn report` judges the facts with the default policy, whose
+settings a TOML file overrides, and `pysayme.churn.load` reads them for a policy of your
+own. See [docs/churn.md](docs/churn.md).
+
 ## Configuration
 
 | Key | Default | Meaning |
