@@ -399,6 +399,7 @@ class Facts:
         self.skipped: list = []
         self.processes: dict = {}
         self.copies: dict = {}
+        self.kernels: dict = {}
         self.noise: dict = {}
         self.noise_runs = 0
 
@@ -415,6 +416,7 @@ class Facts:
             "probe": lambda r: self.probes.append({**r, "worker": worker}),
             "probe_skip": self.skipped.append, "process": self._process,
             "copy": self._copy, "noise": self._noise, "noise_run": self._noise_run,
+            "kernel": self._kernel,
         }.get(record.get("kind"))  # fmt: skip
         if handle is not None:  # a kind a later schema adds is skipped
             handle(record)
@@ -483,10 +485,17 @@ class Facts:
                 **{k: record[k] for k in ("func", "index", "dtype", "fits")},
                 **dict.fromkeys(ARRAY_SUMS, 0), **dict.fromkeys(ARRAY_MAX),
                 "min": None, "max": None, "bytes": Histogram(), "tests": {},
-                "axes": {}, "ranges": {}, "ranges_dropped": 0,
+                "axes": {}, "ranges": {}, "ranges_dropped": 0, "device": "",
+                "values": "",
             }  # fmt: skip
         elif record["fits"] != got["fits"]:
             got["fits"] = wider(got["fits"], record["fits"])
+        # Older facts have neither: numpy's arrays, every value read.
+        for k in ("device", "values"):
+            got[k] = _joined(got[k], record.get(k, "cpu" if k == "device" else ""))
+        got["kernel"] = sorted(
+            set(got.get("kernel", ())) | set(record.get("kernel", ()))
+        )
         for k in ARRAY_SUMS:
             got[k] += record[k]
         for k in ARRAY_MAX:
@@ -571,6 +580,16 @@ class Facts:
 
     def _noise_run(self, record: dict) -> None:
         self.noise_runs = max(self.noise_runs, record["runs"])
+
+    def _kernel(self, record: dict) -> None:
+        key = (record["line"], record["func"], record["kernel"])
+        got = self.kernels.setdefault(
+            key,
+            {"line": key[0], "func": key[1], "kernel": key[2], "calls": 0, "tests": {}},
+        )
+        got["calls"] += record["calls"]
+        for test, calls in record["tests"].items():
+            got["tests"][test] = got["tests"].get(test, 0) + calls
 
     def _copy(self, record: dict) -> None:
         key = tuple(record[k] for k in ("line", "func", "callable", "from", "to"))
@@ -735,7 +754,17 @@ def wider(one: str, other: str) -> str:
 
 
 def _narrower(fits: str, dtype: str) -> bool:
-    return np.dtype(fits).itemsize < np.dtype(dtype).itemsize
+    """Whether `fits` is narrower than `dtype`; never for a dtype numpy has not (a torch
+    ``bfloat16``), whose values are not read."""
+    try:
+        return np.dtype(fits).itemsize < np.dtype(dtype).itemsize
+    except TypeError:
+        return False
+
+
+def _joined(one: str, other: str) -> str:
+    """Two comma-joined sets of names (devices, reasons) as one."""
+    return ",".join(sorted({n for n in f"{one},{other}".split(",") if n}))
 
 
 def load(paths) -> Facts:

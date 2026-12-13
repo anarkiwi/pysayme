@@ -99,7 +99,9 @@ def header(tool: str, floor: int = MIN_BYTES) -> dict:
         "caps": {"candidates": CANDIDATES, "distinct_sample": DISTINCT_SAMPLE,
                  "distinct_max": DISTINCT_MAX, "sizes": SIZES,
                  "retain_floor": RETAIN_FLOOR,
-                 "retain_check": CHECK, "retain_held": HELD},
+                 "retain_check": CHECK, "retain_held": HELD,
+                 "kernels": "numba dispatchers are not monitored: each call is a kernel "
+                            "record at the calling line"},
         "exactness": EXACTNESS, "metrics": ["bytes"],
     }  # fmt: skip
 
@@ -161,10 +163,15 @@ def repeated(value: np.ndarray, axis: int) -> bool:
     return np.array_equal(value, np.broadcast_to(first, value.shape), equal_nan=nan)
 
 
-def root_bytes(view: np.ndarray) -> int:
+def root_bytes(view) -> int:  # pylint: disable=too-many-return-statements
     """The bytes of the buffer `view` lies in: its base array's, or the ``bytes``,
-    ``bytearray`` or ``memoryview`` under it; 0 for a file mapping or a buffer of unknown
-    size (they cost no resident memory, or cannot be told)."""
+    ``bytearray`` or ``memoryview`` under it, or a tensor's storage; 0 for a file mapping
+    or a buffer of unknown size (they cost no resident memory, or cannot be told)."""
+    if not isa(view, np.ndarray):
+        try:
+            return int(view.untyped_storage().nbytes())
+        except Exception:  # pylint: disable=broad-exception-caught
+            return 0
     base = view.base
     while isa(base, np.ndarray) and not base.flags.owndata:
         if base.base is None:
@@ -190,6 +197,10 @@ def views(value, where: str = "", depth: int = 0, out=None) -> list:
         if value.base is not None and not value.dtype.hasobject:
             out.append((where, value))
         return out
+    if arraylike.is_tensor(value):
+        if _base(value) is not None:
+            out.append((where, value))
+        return out
     if depth >= DEPTH or len(out) >= MEMBERS:
         return out
     if isa(value, tuple):
@@ -213,12 +224,13 @@ def views(value, where: str = "", depth: int = 0, out=None) -> list:
 
 
 def returned(value) -> list:
-    """``(position, array)`` of the arrays a function returned: itself (-1), or the
-    members of a tuple."""
-    if isa(value, np.ndarray):
+    """``(position, array)`` of the arrays (`arraylike.is_array`: numpy's, tensors, any
+    array-API or DLPack array) a function returned: itself (-1), or the members of a
+    tuple."""
+    if arraylike.is_array(value):
         return [(-1, value)]
     if type(value) is tuple:  # pylint: disable=unidiomatic-typecheck
-        return [(at, one) for at, one in enumerate(value) if isa(one, np.ndarray)]
+        return [(at, one) for at, one in enumerate(value) if arraylike.is_array(one)]
     return []
 
 
@@ -237,7 +249,7 @@ def handed(frame, code) -> set:
             parts = value
         else:
             parts = (value,)
-        seen.update(one.dtype.str for one in parts if isa(one, np.ndarray))
+        seen.update(arraylike.dtype(one) for one in parts if arraylike.is_array(one))
     return seen
 
 
@@ -251,6 +263,47 @@ def equal(one: np.ndarray, other: np.ndarray) -> bool:
     )
 
 
+def _base(array):
+    """What `array` is a view of: an ndarray's ``base``, a tensor's ``_base``; None for
+    an array that owns its memory, or one that cannot say."""
+    if isa(array, np.ndarray):
+        return array.base
+    if arraylike.is_tensor(array):
+        return array._base  # pylint: disable=protected-access
+    return None
+
+
+#: The holders a tensor's base has when only views of it hold it (`_tensor_alone`).
+_TENSOR_SOLE: dict = {}
+
+
+def _tensor_alone(view) -> bool:
+    """Whether only views (no Python reference) hold the base of tensor `view`. torch
+    keeps a base's Python object alive for its views, with the holders measured here on
+    first use; any other holder adds to them, however many views there are."""
+    sole = _TENSOR_SOLE.get("holders")
+    if sole is None:
+        made = sys.modules["torch"].ones(8)[2:4]
+        sole = _TENSOR_SOLE["holders"] = trace.holders(_base(made))
+    return trace.holders(_base(view)) == sole
+
+
+def _buffer(view) -> int:
+    """What two views of one buffer share: the base's id, a tensor's storage address."""
+    if isa(view, np.ndarray):
+        return id(view.base)
+    return view.untyped_storage().data_ptr()
+
+
+def _alone(members: list) -> bool:
+    """Whether only the candidate views `members` (``(view, where)``) of one buffer hold
+    it."""
+    view = members[0][0]
+    if isa(view, np.ndarray):
+        return trace.holders(view.base) == len(members)
+    return _tensor_alone(view)
+
+
 # -- the facts of a process ------------------------------------------------------------------
 
 
@@ -259,7 +312,8 @@ def _profile() -> dict:
         "calls": 0, "bytes": churn.Histogram(), "fits": None, "min": None, "max": None,
         "nonfinite": 0, "distinct": 0, "inherited": 0, "constant": 0, "axes": {},
         "views": 0, "view_ratio": None, "ranges": {}, "ranges_dropped": 0,
-        "tests": collections.Counter(),
+        "tests": collections.Counter(), "devices": set(), "values": set(),
+        "kernels": set(),
     }  # fmt: skip
 
 
@@ -274,41 +328,67 @@ class Recorder:
         self.retained: dict = {}  # (func, where) -> profile
         self.live: dict = {}  # (dtype, shape) -> [(weakref, func)]
         self.pending: dict = {}  # id(view) -> (weakref, (func, where))
+        self.kernels: dict = {}  # (line, func, kernel) -> {test: calls}
         self.returns = 0
 
-    def add(self, func: str, value, given=frozenset()) -> None:
-        """Measure what one call of `func` returned; `given`: the dtypes it was handed."""
+    def kernel(self, line: str, func: str, kernel: str) -> None:
+        """A call of numba `kernel` at project `line`, in `func`."""
+        got = self.kernels.setdefault((line, func, kernel), collections.Counter())
+        got[self.scope] += 1
+
+    def add(self, func: str, value, given=frozenset(), kernels=()) -> None:
+        """Measure what one call of `func` returned; `given`: the dtypes it was handed;
+        `kernels`: the numba kernels it called."""
         self.returns += 1
         for at, array in returned(value):
-            if array.nbytes >= self.floor and not array.dtype.hasobject:
-                self._array(func, at, array, array.dtype.str in given)
+            if (arraylike.nbytes(array) or 0) >= self.floor:
+                key = self._array(func, at, array, given)
+                if key is not None:
+                    self.arrays[key]["kernels"].update(kernels)
         found = views(value)
         if found:
             self._candidates(func, found)
         if self.returns % CHECK == 0:
             self.check()
 
-    def _array(self, func: str, at: int, array: np.ndarray, inherited: bool) -> None:
-        got = self.arrays.get((func, at, array.dtype.str))
+    def _array(self, func: str, at: int, array, given) -> tuple | None:
+        """One returned array: numpy's, or a tensor or array-API array, whose values are
+        read through its `arraylike.host` view when its memory is on the CPU; the key of
+        its profile, None if it is not measured (an object array)."""
+        held = arraylike.host(array)
+        if held is not None and held.dtype.hasobject:
+            return None
+        dtype = arraylike.dtype(array, held)
+        size = arraylike.nbytes(array) or 0
+        got = self.arrays.get((func, at, dtype))
         if got is None:
-            got = self.arrays[(func, at, array.dtype.str)] = _profile()
+            got = self.arrays[(func, at, dtype)] = _profile()
+        where = arraylike.device(array)
+        got["devices"].add(where)
         got["calls"] += 1
-        got["bytes"].add(array.nbytes, self.scope)
-        got["tests"][self.scope] += array.nbytes
-        got["inherited"] += inherited
-        narrow = fits(array)
-        got["fits"] = (
-            narrow if got["fits"] is None else churn.wider(got["fits"], narrow)
-        )
-        self._values(got, array)
-        self._structure(got, array)
-        if array.base is not None:
+        got["bytes"].add(size, self.scope)
+        got["tests"][self.scope] += size
+        got["inherited"] += dtype in given
+        if held is None:  # on a device, or a dtype numpy has not: no value is read
+            got["values"].add("skipped: device" if where != "cpu" else "skipped: dtype")
+            narrow = dtype
+        else:
+            narrow = fits(held)
+            self._values(got, held)
+            self._structure(got, held)
+        if got["fits"] is None or got["fits"] == narrow:
+            got["fits"] = narrow
+        else:
+            got["fits"] = churn.wider(got["fits"], narrow)
+        if _base(array) is not None:
             got["views"] += 1
             root = root_bytes(array)
             if root:
-                ratio = root / max(array.nbytes, 1)
+                ratio = root / max(size, 1)
                 got["view_ratio"] = max(got["view_ratio"] or 0, ratio)
-        self._replica(func, at, array)
+        if held is not None:
+            self._replica(func, at, array, held)
+        return (func, at, dtype)
 
     @staticmethod
     def _values(got: dict, array: np.ndarray) -> None:
@@ -350,26 +430,30 @@ class Recorder:
                 counts[0] += 1
                 counts[1] += repeated(array, axis)
 
-    def _replica(self, func: str, at: int, array: np.ndarray) -> None:
+    def _replica(self, func: str, at: int, array, data: np.ndarray) -> None:
         """Compare with the live returned arrays of its dtype and shape, newest first, by
-        value now; one equal to it in other memory makes it a replica."""
-        signature = (array.dtype.str, array.shape)
+        value now (`data`, its host view); one equal to it in other memory makes it a
+        replica."""
+        signature = (data.dtype.str, data.shape)
         live = [
             (ref, f) for ref, f in self.live.get(signature, ()) if ref() is not None
         ]
         match = None
         for ref, held in reversed(live):
             other = ref()
-            if other is array or np.may_share_memory(other, array):
+            mine = arraylike.host(other) if other is not None else None
+            if mine is None:
+                continue
+            if other is array or np.may_share_memory(mine, data):
                 self.live[signature] = live
                 return
-            if match is None and equal(other, array):
+            if match is None and equal(mine, data):
                 match = held
-            del other
-        if match is not None and not _constant(array.reshape(-1)):
+            del other, mine
+        if match is not None and not _constant(data.reshape(-1)):
             got = self.replicas.setdefault((func, at, match), [0, 0])
             got[0] += 1
-            got[1] = max(got[1], array.nbytes)
+            got[1] = max(got[1], data.nbytes)
         try:
             live.append((weakref.ref(array), func))
         except TypeError:  # pragma: no cover - every ndarray takes a weak reference
@@ -387,7 +471,7 @@ class Recorder:
         noted once however many functions pass it on: the innermost's."""
         for where, view in found:
             size = root_bytes(view)
-            if size < max(RETAIN_FLOOR * view.nbytes, RETAIN_BUFFER):
+            if size < max(RETAIN_FLOOR * arraylike.nbytes(view), RETAIN_BUFFER):
                 continue
             held = self.pending.get(id(view))
             if held is not None and held[0]() is view:
@@ -399,7 +483,7 @@ class Recorder:
             )  # fmt: skip
             got["calls"] += 1
             if size > got["root"]:
-                got["root"], got["view"] = size, view.nbytes
+                got["root"], got["view"] = size, arraylike.nbytes(view)
             if len(self.pending) < HELD:
                 self.pending[id(view)] = (weakref.ref(view), (func, where))
 
@@ -412,14 +496,14 @@ class Recorder:
             view = ref()
             if view is not None:
                 alive[key] = (ref, where)
-                groups[id(view.base)].append((view, where))
+                groups[_buffer(view)].append((view, where))
             del view
         self.pending = alive
         for members in groups.values():
-            if trace.holders(members[0][0].base) != len(members):
+            if not _alone(members):
                 continue
             size = root_bytes(members[0][0])
-            kept = sum(view.nbytes for view, _ in members)
+            kept = sum(arraylike.nbytes(view) for view, _ in members)
             if size < RETAIN_FLOOR * kept:
                 continue
             for where in {where for _, where in members}:
@@ -434,10 +518,22 @@ class Recorder:
         self.check()
         out = [header(tool, self.floor)]
         for (func, at, dtype), got in sorted(self.arrays.items()):
+            skip = ("bytes", "tests", "devices", "values", "kernels")
+            row = {
+                "kind": "array", "func": func, "index": at, "dtype": dtype,
+                **{k: v for k, v in got.items() if k not in skip},
+                "bytes": got["bytes"].to_json(), "tests": top_tests(got["tests"]),
+                "device": ",".join(sorted(got["devices"])),
+            }  # fmt: skip
+            if got["values"]:
+                row["values"] = ",".join(sorted(got["values"]))
+            if got["kernels"]:
+                row["kernel"] = sorted(got["kernels"])
+            out.append(row)
+        for (line, func, kernel), tests in sorted(self.kernels.items()):
             out.append(
-                {"kind": "array", "func": func, "index": at, "dtype": dtype,
-                 **{k: v for k, v in got.items() if k not in ("bytes", "tests")},
-                 "bytes": got["bytes"].to_json(), "tests": top_tests(got["tests"])}
+                {"kind": "kernel", "line": line, "func": func, "kernel": kernel,
+                 "calls": sum(tests.values()), "tests": top_tests(tests)}
             )  # fmt: skip
         for (func, at, held), (count, size) in sorted(self.replicas.items()):
             out.append(
@@ -460,6 +556,40 @@ class Watch(trace.Tool):
         self.facts = Recorder(floor)
         self.tool = None
         self.busy = False
+        self.calling: dict = {}  # id(frame) -> the kernels it called, until it returns
+
+    def called(self, code, _offset, function, _arg0):
+        """``CALL`` at a project line: a numba kernel (a dispatcher, compiled: no Python
+        event of its own) is noted at the line. A call site whose callable is not a
+        kernel is not watched again."""
+        kernel = self.kernel(function)
+        if kernel is None or trace.accessor(code):
+            return sys.monitoring.DISABLE
+        rel = self.names.project(code.co_filename)
+        if not rel:
+            return sys.monitoring.DISABLE
+        if self.busy or _ident() != _MAIN:
+            return None
+        frame = sys._getframe(1)  # pylint: disable=protected-access
+        self.calling.setdefault(id(frame), set()).add(kernel)
+        line = churn.line_key(
+            code.co_filename, frame.f_lineno, f"{rel}:{frame.f_lineno}"
+        )
+        self.facts.kernel(line, f"{rel}:{code.co_qualname}", kernel)
+        return None
+
+    def kernel(self, function) -> str | None:
+        """The name of a numba dispatcher (``path:qualname`` of its Python function, as
+        project functions are named), else None."""
+        dispatcher = arraylike.numba_dispatcher()
+        if dispatcher is None or not isa(function, dispatcher):
+            return None
+        python = arraylike.static(function, "py_func")
+        code = arraylike.static(python, "__code__")
+        if code is None:
+            return type(function).__name__
+        rel = self.names.project(code.co_filename) or code.co_filename
+        return f"{rel}:{code.co_qualname}"
 
     def returned(self, code, _offset, value):
         if code.co_flags & _GENERATOR or trace.accessor(code):
@@ -473,8 +603,9 @@ class Watch(trace.Tool):
         try:
             frame = sys._getframe(1)  # pylint: disable=protected-access
             given = handed(frame, code) if returned(value) else ()
+            kernels = self.calling.pop(id(frame), ()) if self.calling else ()
             del frame
-            self.facts.add(f"{rel}:{code.co_qualname}", value, given)
+            self.facts.add(f"{rel}:{code.co_qualname}", value, given, kernels)
         except Exception:  # pylint: disable=broad-exception-caught
             pass  # a watch is never the reason a test fails
         finally:
@@ -483,7 +614,10 @@ class Watch(trace.Tool):
 
     def start(self) -> bool:
         events = sys.monitoring.events
-        self.tool = trace.watch("pysayme.arrays", {events.PY_RETURN: self.returned})
+        self.tool = trace.watch(
+            "pysayme.arrays",
+            {events.PY_RETURN: self.returned, events.CALL: self.called},
+        )
         return self.tool is not None
 
 
@@ -503,6 +637,7 @@ class Plugin:
         if self.watch.facts.pending:
             self.watch.facts.check()
         self.watch.facts.scope = item.nodeid
+        self.watch.calling.clear()
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         self.watch.stop()

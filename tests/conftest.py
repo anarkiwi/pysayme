@@ -304,7 +304,11 @@ def collect(where, out, *options, tests=(), passed=False):
     `where`; the facts it wrote. With `passed`, the tests must have passed too."""
     from pysayme import churn  # pylint: disable=import-outside-toplevel
 
-    env = {**os.environ, "PYTHONPATH": str(where)}
+    ahead = os.environ.get("PYTHONPATH")  # where pysayme itself comes from, if set
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(filter(None, [str(where), ahead])),
+    }
     done = subprocess.run(
         [sys.executable, "-m", "pysayme.cli", "churn", "collect", "--facts", str(out),
          *options, "--", *tests, "-q", "-p", "no:cacheprovider", "-p", "no:pysayme",
