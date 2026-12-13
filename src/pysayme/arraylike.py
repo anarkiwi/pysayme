@@ -14,8 +14,9 @@ from __future__ import annotations
 
 # A descriptor's ``__get__`` is called directly: that is how a type's own slot is read
 # without the attribute lookup a project class can hook.
-# pylint: disable=unnecessary-dunder-call,unidiomatic-typecheck
+# pylint: disable=unnecessary-dunder-call,unidiomatic-typecheck,too-many-return-statements
 
+import sys
 import types
 
 import numpy as np
@@ -95,17 +96,151 @@ def static(value, name: str, default=None):
     return found
 
 
+#: DLPack's device types (``DLDeviceType``), as `device` names them.
+DLPACK_DEVICES = {
+    1: "cpu", 2: "cuda", 3: "cuda_host", 4: "opencl", 7: "vulkan", 8: "metal", 9: "vpi",
+    10: "rocm", 11: "rocm_host", 13: "cuda_managed", 14: "oneapi", 15: "webgpu",
+    16: "hexagon", 17: "maia",
+}  # fmt: skip
+#: ``torch.Tensor``, once torch has been imported.
+_TENSOR: dict = {}
+#: torch dtypes (as ``str(dtype)``) -> numpy's ``dtype.str``, or the torch name.
+_TORCH_DTYPES: dict = {}
+
+
+def tensor_type():
+    """``torch.Tensor`` when torch is already imported, else None."""
+    held = _TENSOR.get("type")
+    if held is None:
+        torch = sys.modules.get("torch")
+        if torch is None:
+            return None
+        try:
+            held = object.__getattribute__(torch, "__dict__").get("Tensor")
+        except Exception:  # pylint: disable=broad-exception-caught
+            return None
+        if not isa(held, type):
+            return None  # torch is still being imported
+        _TENSOR["type"] = held
+    return held
+
+
+def numba_dispatcher():
+    """numba's ``Dispatcher`` (what ``@njit`` makes) when numba is already imported, else
+    None."""
+    module = sys.modules.get("numba.core.dispatcher")
+    if module is None:
+        return None
+    held = object.__getattribute__(module, "__dict__").get("Dispatcher")
+    return held if isa(held, type) else None
+
+
+def is_tensor(value) -> bool:
+    """Whether `value` is a torch ``Tensor``."""
+    tensor = tensor_type()
+    return tensor is not None and issubclass(type(value), tensor)
+
+
 def is_array_api(value) -> bool:
     """Whether `value`'s type declares the array API (``__array_namespace__``)."""
     return on_type(type(value), "__array_namespace__") is not None
 
 
+def is_array(value) -> bool:
+    """Whether `value` is an array: numpy's, a torch tensor, or one whose type declares
+    the array API or DLPack."""
+    return (
+        isa(value, np.ndarray)
+        or is_tensor(value)
+        or is_array_api(value)
+        or on_type(type(value), "__dlpack__") is not None
+    )
+
+
+def device(value) -> str:
+    """Where an array's memory is: ``"cpu"``, or the device and its index
+    (``"cuda:0"``), as torch names it or from ``__dlpack_device__``; ``"?"`` if neither
+    says."""
+    if isa(value, np.ndarray):
+        return "cpu"
+    try:
+        if is_tensor(value):
+            return str(value.device)
+        if on_type(type(value), "__dlpack_device__") is not None:
+            kind, at = value.__dlpack_device__()
+            name = DLPACK_DEVICES.get(int(kind), str(kind))
+            return name if name == "cpu" else f"{name}:{int(at)}"
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+    inner = static(value, "_array")  # a wrapper of numpy's, as array_api_strict's
+    return "cpu" if isa(inner, np.ndarray) else "?"
+
+
+def host(value) -> np.ndarray | None:
+    """An ``ndarray`` over the memory of an array on the CPU, made without copying: the
+    array itself, a CPU tensor's ``numpy()``, a DLPack array's ``from_dlpack``. None for
+    an array on a device, for a dtype numpy has not (``bfloat16``), and for anything
+    else."""
+    if isa(value, np.ndarray):
+        return value
+    if not is_array(value) or device(value) != "cpu":
+        return None
+    try:
+        if is_tensor(value):
+            got = value.detach()
+            if got.is_conj() or got.is_neg():
+                return None  # a lazy conjugate or negation: its memory is not its value
+            return got.numpy()
+        inner = static(value, "_array")
+        if isa(inner, np.ndarray):
+            return inner
+        return np.from_dlpack(value)
+    except Exception:  # pylint: disable=broad-exception-caught
+        return None
+
+
+def dtype(value, held: np.ndarray | None = None) -> str:
+    """An array's dtype as numpy's ``dtype.str`` (``"<f4"``), from `held` (its `host`)
+    when given; a torch dtype numpy has not keeps its torch name (``"torch.bfloat16"``).
+    """
+    if held is not None:
+        return held.dtype.str
+    try:
+        if is_tensor(value):
+            name = str(value.dtype)
+            got = _TORCH_DTYPES.get(name)
+            if got is None:
+                try:
+                    probe = sys.modules["torch"].empty(0, dtype=value.dtype)
+                    got = probe.numpy().dtype.str
+                except Exception:  # pylint: disable=broad-exception-caught
+                    got = name
+                _TORCH_DTYPES[name] = got
+            return got
+        return np.dtype(str(value.dtype)).str
+    except Exception:  # pylint: disable=broad-exception-caught
+        return "?"
+
+
+def shape(value) -> tuple:
+    """An array's shape, as a tuple of ints; ``()`` if it cannot say."""
+    try:
+        return tuple(int(n) for n in value.shape)
+    except Exception:  # pylint: disable=broad-exception-caught
+        return ()
+
+
 def nbytes(value) -> int | None:
-    """The bytes of an array of any array-API library (numpy's, or a wrapper such as
-    ``array_api_strict``'s), or None for anything else."""
+    """The bytes of an array (`is_array`): a tensor's ``numel * element_size``, wherever
+    its memory is; None for anything else."""
     if isa(value, np.ndarray):
         return value.nbytes
-    if not is_array_api(value):
+    if is_tensor(value):
+        try:
+            return int(value.numel()) * int(value.element_size())
+        except Exception:  # pylint: disable=broad-exception-caught
+            return 0
+    if not is_array(value):
         return None
     size = static(value, "nbytes")
     if isa(size, int):

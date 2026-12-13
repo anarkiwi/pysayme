@@ -110,6 +110,19 @@ def _array(value: np.ndarray, full, decision, depth) -> bool:
     return True
 
 
+def _other(value, full, decision, depth) -> bool:
+    """A tensor or another library's array: its host view's bytes, or for one on a
+    device only its dtype, shape and device (its values are never copied to the host).
+    """
+    held = arraylike.host(value)
+    if held is not None:
+        return _array(held, full, decision, depth)
+    tag = f"d{arraylike.dtype(value)}{arraylike.shape(value)}{arraylike.device(value)}"
+    full.update(tag.encode())
+    decision.update(tag.encode())
+    return False
+
+
 def _members(value, full, decision, depth) -> bool:
     if isa(value, (set, frozenset)):
         items = sorted(value, key=repr)
@@ -130,6 +143,8 @@ def _digest(value, full, decision, depth=0) -> bool:
     dtype and shape of float arrays); whether it held a non-float leaf."""
     if isa(value, np.ndarray):
         return _array(value, full, decision, depth)
+    if arraylike.is_array(value):
+        return _other(value, full, decision, depth)
     if isa(value, (float, complex, np.floating, np.complexfloating)):
         full.update(repr(value).encode())
         decision.update(b"f")
@@ -284,7 +299,7 @@ class Watch(trace.Tool):
         """One return of project function `func` from `frame`."""
         if self.target is not None and func == self.target[0]:
             _, index, probe = self.target
-            for at, one in returned(value):
+            for at, one in _hosted(value):
                 if at == index and _own(frame, code, one) and perturb(one, probe):
                     self.applied += 1
         self.prints.append((func, *digest(value)))
@@ -296,7 +311,7 @@ class Watch(trace.Tool):
         rel = self.name(caller.f_code) if caller is not None else ""
         if not rel or trace.testing(rel) or trace.testing(func.partition(":")[0]):
             return
-        for at, one in returned(value):
+        for at, one in _hosted(value):
             if one.nbytes < self.min_bytes or one.dtype.hasobject:
                 continue
             if not _own(frame, code, one):
@@ -314,12 +329,25 @@ class Watch(trace.Tool):
         return self.tool is not None
 
 
+def _hosted(value) -> list:
+    """`returned`, each array as its `arraylike.host` view: a CPU tensor's or another
+    library's memory as an ``ndarray``. An array on a device is left out: it is never
+    copied to the host to be probed."""
+    out = []
+    for at, one in returned(value):
+        held = arraylike.host(one)
+        if held is not None:
+            out.append((at, held))
+    return out
+
+
 def _own(frame, code, value) -> bool:
     """Whether `value` is the function's own: writeable, and no argument shares its
     memory."""
     names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
     f_locals = frame.f_locals
-    given = [f_locals[n] for n in names if isa(f_locals.get(n), np.ndarray)]
+    given = [arraylike.host(f_locals.get(n)) for n in names]
+    given = [one for one in given if one is not None]
     return value.flags.writeable and not any(
         np.may_share_memory(value, one) for one in given
     )

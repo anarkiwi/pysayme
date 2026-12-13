@@ -116,7 +116,8 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `site` | memray | one project line, the dependency line beneath it (`within`), its function, heap `volume`, `mapped` bytes, `allocations`, bytes `freed` and `outlived` within their test, a size histogram, a lifetime histogram, and the eight tests that allocated most there |
 | `volume` | memray | one function in one process: bytes and allocations of its own (`self`) and with its callees (`inclusive`) |
 | `test` | memray | one test: whether it was tracked, its volume, mapped bytes, allocations, peak and bytes left allocated |
-| `array` | `arrays` | one function, return position and dtype in one process: calls, a histogram of bytes, `fits`, `min`, `max`, `ranges` (element count -> `[min, max]`), `ranges_dropped`, `nonfinite`, `distinct`, `inherited`, `constant`, `axes`, `views`, `view_ratio`, and the eight tests that returned the most bytes |
+| `array` | `arrays` | one function, return position and dtype in one process: calls, a histogram of bytes, `fits`, `min`, `max`, `ranges` (element count -> `[min, max]`), `ranges_dropped`, `nonfinite`, `distinct`, `inherited`, `constant`, `axes`, `views`, `view_ratio`, the eight tests that returned the most bytes, `device` (where its memory was: `cpu`, `cuda:0`, comma-joined), `values` (`skipped: device` or `skipped: dtype` when some returns' values were not read; absent when every one was) and `kernel` (the numba kernels the function called, when any) |
+| `kernel` | `arrays` | one project line, its function and the numba kernel (`path:qualname` of its Python function) it called: calls, and the eight tests that called it most |
 | `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
 | `probe_skip` | `probes` | a test not probed, and why: `failed` or `skipped` when observed, `died`, `unstable` (two observed runs returned in a different order), or `threads` (forking was unsafe; `threads` holds the count of `native` threads and the names of the `python` ones started since the first test) |
@@ -179,8 +180,11 @@ as the line itself did (see below); a hook that raises there makes the dtype `?`
 
 `sys.monitoring` numbers each project call. Each call resets the `tracemalloc` peak at its
 entry, so a nested call keeps its own peak, and the parent folds it into its own.
-- **Inputs** count the arrays of any array-API library, in containers and in objects'
-  fields, each buffer once.
+- **Inputs** count the arrays of any array-API or DLPack library and torch tensors, in
+  containers and in objects' fields, each buffer once. `tracemalloc` sees numpy's buffers
+  but not torch's allocator, nor any device's memory: a tensor counts in a call's inputs
+  and result, never in its `excess`. The memray backend sees CPU tensors' buffers, as it
+  sees every `malloc`; no backend sees device memory.
 - **The result** counts the arrays returned.
 - **Tests that drive `tracemalloc`** (start, stop, clear, reset) are survived where
   possible and named (`tracemalloc` records). A test that starts it while the survey
@@ -258,6 +262,27 @@ measured:
 Comparing and digesting arrays allocates and takes time, so this backend runs in its own
 pass, never with the `tracemalloc` or memray backends.
 
+**Other libraries' arrays.** A torch tensor (once torch is imported; pysayme never imports
+it), and any value whose type declares the array API or DLPack (JAX, CuPy,
+`array_api_strict`), is measured as an ndarray is:
+- **bytes** are `numel * element_size`, wherever the memory is, and `device` names it
+  (torch's `cuda:0`, or DLPack's device type and index);
+- **values** (`fits`, `min`, `max`, `ranges`, `distinct`, `constant`, `axes`, replicas)
+  are read through an ndarray over the same memory (`Tensor.numpy()`, `from_dlpack`), for
+  memory on the CPU only. An array on a device is never copied to the host nor
+  synchronised: its values are not read, `values` says `skipped: device`, and `fits` is
+  its own dtype. A dtype numpy has not (`bfloat16`) keeps torch's name and is
+  `skipped: dtype`;
+- **views** are a tensor's `_base`, and the buffer is its storage
+  (`untyped_storage().nbytes()`). torch keeps a base's Python object alive for its views,
+  so retention is confirmed when nothing else in Python holds the base (its holders,
+  measured on first use, are those views alone give it).
+
+**numba.** A dispatcher (`@njit`) runs compiled code, which `sys.monitoring` cannot see:
+its returns are never `array` facts of its own. Each call a project line makes to one is
+a `kernel` record at that line, and the array its caller returns lists the kernels the
+caller called (`kernel`). What happens inside a kernel is invisible.
+
 ### How the probes backend changes arrays
 
 Each test is first run in forked children, then as usual. The children fork after
@@ -267,7 +292,9 @@ every value project code returns, in order. A float is digested twice: in full, 
 `decisions` digest that keeps only its dtype and shape, so a change to floats alone shows
 apart from a change to an index, a count, a mask or a shape. The arrays of at least 64 kB
 (`--min-bytes`) that a project function returned, as its own memory, to a project caller
-are candidates. A test whose observed run failed, or skipped, is not probed.
+are candidates. A test whose observed run failed, or skipped, is not probed. A tensor or another
+library's array on the CPU is probed through an ndarray over its memory; one on a device
+is digested by its dtype, shape and device only, and never probed.
 
 A fork copies only the thread that forks. A thread pool another thread held a lock of
 (torch's intra-op pool, OpenMP's, a DataLoader's) deadlocks the child the first time it is
