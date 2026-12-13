@@ -45,11 +45,11 @@ from pathlib import Path
 import numpy as np
 
 from . import churn, trace
+from .trace import SOLE as _SOLE
+from .trace import SOLE_BASE as _SOLE_BASE
 
 #: The caller's frame, cheaply (monitoring callbacks run on every project call).
 _frame = sys._getframe  # pylint: disable=protected-access
-#: sys.monitoring tool ids to try, in order.
-_TOOL_IDS = (4, 3, 2, 5)
 
 
 ENV = "PYSAYME_PEAK"
@@ -117,29 +117,6 @@ def _arrays(value, depth=0, seen=None) -> int:
             return 0
         members = list(fields.values())[:MEMBERS]
     return sum(_arrays(one, depth + 1, seen) for one in members)
-
-
-def _sole_counts() -> tuple[int, int]:
-    """The reference counts `_dying` sees for an array only a frame's locals hold, and for
-    the buffer only such a view holds. Measured, with `_dying`'s own loop, since they
-    differ by version: ``f_locals`` caches a dict on the frame before 3.13 (PEP 667), and
-    3.14 borrows references on the stack."""
-
-    def probe():
-        held = np.empty(4)[1:]
-        counts = (0, 0)
-        for _, one in list(_frame().f_locals.items()):
-            if one is held:
-                base = one.base
-                counts = (sys.getrefcount(one), sys.getrefcount(base))
-                del base
-                break
-        return counts
-
-    return probe()
-
-
-_SOLE, _SOLE_BASE = _sole_counts()
 
 
 def _dying(frame, value) -> int:
@@ -213,31 +190,6 @@ class _Names:
     def line(self, filename: str, lineno: int) -> str:
         rel = self.project(filename)
         return f"{rel or _site(filename)}:{lineno}"
-
-
-def _tool(name: str):
-    for tool in _TOOL_IDS:
-        try:
-            sys.monitoring.use_tool_id(tool, name)
-        except ValueError:
-            continue
-        return tool
-    return None
-
-
-def _free(tool) -> None:
-    monitoring = sys.monitoring
-    monitoring.set_events(tool, 0)
-    for event in (
-        monitoring.events.PY_START,
-        monitoring.events.PY_RETURN,
-        monitoring.events.PY_UNWIND,
-        monitoring.events.CALL,
-        monitoring.events.C_RETURN,
-        monitoring.events.C_RAISE,
-    ):
-        monitoring.register_callback(tool, event, None)
-    monitoring.free_tool_id(tool)
 
 
 # -- tracemalloc, shared with the tests ----------------------------------------------------
@@ -432,7 +384,7 @@ class Survey:
         return self.facts.lines(__version__, self.guard.lines())
 
     def start(self) -> bool:
-        self.tool = _tool("pysayme.peak")
+        self.tool = trace.claim_tool("pysayme.peak")
         if self.tool is None:
             return False
         if not _is_tracing():
@@ -462,9 +414,8 @@ class Survey:
 
     def stop(self) -> None:
         self.guard.uninstall()
-        if self.tool is not None:
-            _free(self.tool)
-            self.tool = None
+        trace.release_tool(self.tool)
+        self.tool = None
 
 
 # -- the focus -------------------------------------------------------------------------------
@@ -665,7 +616,8 @@ class Focus:
         self.snapshot = None
 
     def start(self) -> bool:
-        self.outer, self.inner = _tool("pysayme.peak"), _tool("pysayme.peak-focus")
+        self.outer = trace.claim_tool("pysayme.peak")
+        self.inner = trace.claim_tool("pysayme.peak-focus")
         if self.outer is None or self.inner is None:
             return False
         if _is_tracing():
@@ -696,8 +648,7 @@ class Focus:
     def stop(self) -> None:
         self.guard.uninstall()
         for tool in (self.outer, self.inner):
-            if tool is not None:
-                _free(tool)
+            trace.release_tool(tool)
         self.outer = self.inner = None
 
 

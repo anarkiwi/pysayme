@@ -1945,3 +1945,56 @@ def test_the_start_callback_numbers_project_code_and_silences_libraries():
     assert tr._invocations() != before
     assert tr._started(None, 0) is None  # a fault is swallowed
     tr._PROJECT_FILES.clear()
+
+
+def test_two_watchers_get_distinct_tool_ids_and_release_frees_them():
+    first = tr.claim_tool("pysayme.one")
+    second = tr.claim_tool("pysayme.two")
+    try:
+        assert first is not None and second is not None and first != second
+        assert {first, second} <= set(tr.TOOL_IDS) and not {0, 1} & {first, second}
+        assert sys.monitoring.get_tool(first) == "pysayme.one"
+        assert tr.TOOLS[second] == "pysayme.two"
+        with tr.Trace():  # a third watcher in the same process
+            tool = tr._MONITOR["tool"]  # pylint: disable=protected-access
+            assert tool not in (first, second, None)
+    finally:
+        tr.release_tool(first)
+        tr.release_tool(second)
+    assert sys.monitoring.get_tool(first) is None and first not in tr.TOOLS
+    assert sys.monitoring.get_tool(second) is None
+    again = tr.claim_tool("pysayme.again")
+    assert again == first  # the first in order is free again
+    tr.release_tool(again)
+    tr.release_tool(again)  # twice, or None, or an id pysayme does not hold: nothing
+    tr.release_tool(None)
+
+
+def test_no_tool_id_is_claimed_when_every_one_is_taken():
+    held = [tr.claim_tool(f"pysayme.{n}") for n in range(len(tr.TOOL_IDS))]
+    try:
+        assert None not in held and tr.claim_tool("pysayme.more") is None
+    finally:
+        for tool in held:
+            tr.release_tool(tool)
+    assert not tr.TOOLS
+
+
+def test_the_sole_counts_are_measured():
+    # pylint: disable=protected-access,unused-variable
+    def frame():
+        own = np.ones(4)
+        view = np.ones(8)[1:]
+        counts = {}
+        for name, one in list(sys._getframe().f_locals.items()):
+            if name in ("own", "view"):
+                counts[name] = sys.getrefcount(one)
+            if name == "view":
+                base = one.base
+                counts["base"] = sys.getrefcount(base)
+                del base
+        return counts, own
+
+    counts = frame()[0]
+    assert counts == {"own": tr.SOLE, "view": tr.SOLE, "base": tr.SOLE_BASE}
+    assert tr.sole_counts() == (tr.SOLE, tr.SOLE_BASE)
