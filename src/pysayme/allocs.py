@@ -59,19 +59,16 @@ BACKEND = "memray"
 TESTS = 8
 #: Frames read from each stack.
 DEPTH = 64
-EXACTNESS = {
-    "peak": "per test",  # memray's high-water mark of the test, every allocator
-    "over": "absent",
-    "kept": "absent",
-    "input": "absent",
-    "result": "absent",
-    "volume": "exact",
-    "mapped": "exact",
-    "allocations": "exact",
-    "lifetime": "exact",  # on the allocation clock
-    "outlived": "exact",
-    "byte_seconds": "absent",
-}
+EXACTNESS = churn.exactness(
+    {
+        "peak": "per test",  # memray's high-water mark of the test, every allocator
+        "volume": "exact",
+        "mapped": "exact",
+        "allocations": "exact",
+        "lifetime": "exact",  # on the allocation clock
+        "outlived": "exact",
+    }
+)
 #: What memray cannot see, stated in the header.
 FLOOR = "malloc and mmap calls; pymalloc's small objects only as its arenas"
 

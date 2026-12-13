@@ -546,6 +546,25 @@ def sole_counts() -> tuple[int, int]:
 SOLE, SOLE_BASE = sole_counts()
 
 
+#: The references passing an object to `holders` adds: measured just below.
+PASSING = 0
+
+
+def holders(value) -> int:
+    """How many references hold `value`, less those passing it here made. Pass the result
+    of an expression (an attribute, an item), as the measurement does, not a bare local
+    name, which 3.14 may lend without a reference."""
+    return sys.getrefcount(value) - PASSING
+
+
+def _passing() -> int:
+    box = [object()]
+    return holders(box[0]) - 1  # less the list's
+
+
+PASSING = _passing()
+
+
 # -- invocations -----------------------------------------------------------------------------
 
 
@@ -1212,7 +1231,7 @@ def _share(seconds: float, total: float) -> str:
     return f"{seconds * 1e3:.1f} ms, {part:.1f}% of traced time"
 
 
-def _plural(count: int, noun: str) -> str:
+def plural(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
@@ -1339,8 +1358,8 @@ def _message(key: str, row: dict, total: float) -> str:
     by = f" (made in {', '.join(made[:3])})" if made else ""
     return (
         f"{row['shared']} repeats {row['op']} on identical input{by}: "
-        f"{_plural(row['calls'], 'repeated call')} in "
-        f"{_plural(len(row['scopes']), 'test')} ({_share(row['seconds'], total)}; "
+        f"{plural(row['calls'], 'repeated call')} in "
+        f"{plural(len(row['scopes']), 'test')} ({_share(row['seconds'], total)}; "
         f"information only) via {' | '.join(sorted(row['paths'])[:3])} [{key}]"
     )
 
@@ -1414,7 +1433,7 @@ def _test_lines(rows: dict) -> list[str]:
         return []
     count = sum(row["calls"] for row in rows.values())
     out = [
-        f"{_plural(count, 'test-driven repeat')} left out of the gate (the shared "
+        f"{plural(count, 'test-driven repeat')} left out of the gate (the shared "
         "function is test code; trace-tests = true gates them), most first:"
     ]
     return out + [

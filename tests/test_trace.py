@@ -1998,3 +1998,17 @@ def test_the_sole_counts_are_measured():
     counts = frame()[0]
     assert counts == {"own": tr.SOLE, "view": tr.SOLE, "base": tr.SOLE_BASE}
     assert tr.sole_counts() == (tr.SOLE, tr.SOLE_BASE)
+
+
+def test_holders_counts_the_references_that_hold_an_object():
+    # Counted outside each assert: its rewriting holds what it evaluates.
+    base = np.ones(100)
+    views = [(base[1:], 0), (base[2:], 1)]
+    got = tr.holders(views[0][0].base)
+    assert got == 3  # two views and the name `base`
+    del base
+    got = tr.holders(views[0][0].base)
+    assert got == 2
+    box = [object()]
+    got = tr.holders(box[0])
+    assert got == 1
