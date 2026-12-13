@@ -1,0 +1,126 @@
+"""Looking at a value runs none of the project's attribute hooks."""
+
+# pylint: disable=protected-access
+import types
+
+import numpy as np
+import pytest
+
+from conftest import collect, write_tree
+from pysayme import arraylike, arrays, copies, peak, probes
+
+ASKED: list = []
+
+
+class Hostile:  # pylint: disable=too-few-public-methods
+    """Every attribute read through the instance raises, as a half-built object can."""
+
+    def __init__(self, held=None):
+        object.__setattr__(self, "held", held)
+
+    def __getattribute__(self, key):
+        ASKED.append(key)
+        raise KeyError(key)
+
+
+class Lazy:  # pylint: disable=too-few-public-methods
+    """Attributes computed on demand: a property and ``__getattr__``."""
+
+    @property
+    def nbytes(self):
+        ASKED.append("nbytes")
+        return 1
+
+    def __getattr__(self, key):
+        ASKED.append(key)
+        return 1
+
+
+@pytest.fixture(name="asked")
+def fixture_asked():
+    ASKED.clear()
+    yield ASKED
+    ASKED.clear()
+
+
+def test_type_level_checks_never_ask_the_instance(asked):
+    a = np.ones(8)
+    one, lazy = Hostile(a), Lazy()
+    assert not arraylike.isa(one, np.ndarray) and arraylike.isa(a, np.ndarray)
+    assert arraylike.fields(one) == {"held": a}
+    assert arraylike.fields(Hostile) is None and arraylike.fields(types) is None
+    assert arraylike.fields(3) is None  # no instance dictionary
+    assert arraylike.static(one, "held") is a
+    assert arraylike.static(one, "missing", "no") == "no"
+    assert arraylike.static(lazy, "nbytes") is None  # a property is not run
+    assert arraylike.static(lazy, "anything") is None  # nor __getattr__
+    assert arraylike.static(len, "__qualname__") == "len"  # a C getset is read
+    assert arraylike.static(Lazy, "__getattr__", None) is None
+    assert arraylike.nbytes(one) is None and arraylike.nbytes(lazy) is None
+    assert arraylike.nbytes(a) == 64
+    assert not asked
+
+
+def test_no_backend_reads_an_attribute_through_a_project_hook(asked):
+    a = np.ones(1024)
+    one = Hostile(a)
+    assert peak._arrays(one) == a.nbytes  # its field, read from its dictionary
+    assert peak._arrays([one, {"k": Lazy()}]) == a.nbytes
+    assert not peak._python(one)
+    assert arrays.views(one) == [] and arrays.returned(one) == []
+    assert arrays.views(Hostile(a[2:]))[0][0] == ".held"
+    assert probes.digest(one)[0] != "?"
+    assert copies._source(one) == "Hostile"
+    assert not asked
+
+
+PROJECT = {
+    "proj.py": """
+        import numpy as np
+
+
+        class Meta:
+            def __init__(self, n):
+                self.data = np.ones(n)
+                self.ready = True
+
+            def __getattribute__(self, key):
+                if key != "ready" and not object.__getattribute__(self, "__dict__").get(
+                    "ready"
+                ):
+                    raise KeyError(key)
+                return super().__getattribute__(key)
+
+            def scaled(self, k):
+                return self.data * k
+
+
+        def build(n):
+            return Meta(n).scaled(2.0).astype(np.float32)
+    """,
+    "tests/test_proj.py": """
+        from proj import build
+
+
+        def test_build():
+            assert build(1 << 12).sum() == 2 << 12
+    """,
+}
+
+
+@pytest.mark.parametrize(
+    "backend", ["tracemalloc", "arrays", "copies", "probes", "process"]
+)
+def test_a_class_whose_getattribute_raises_runs_under_every_backend(tmp_path, backend):
+    write_tree(tmp_path, PROJECT)
+    out = tmp_path / "f.jsonl"
+    facts = collect(
+        tmp_path, out, "--backend", backend, "--min-bytes", "1", passed=True
+    )
+    assert facts.backends() == {backend}
+    text = out.read_text()
+    assert "KeyError" not in text
+    if backend == "probes":
+        assert not facts.skipped, facts.skipped
+    if backend == "copies":
+        assert any(c["func"] == "proj.py:build" for c in facts.copies.values())

@@ -37,6 +37,7 @@ import tracemalloc
 import numpy as np
 
 from . import __version__, churn, trace
+from .arraylike import isa
 from .allocs import top_tests
 from .peak import _Names
 
@@ -125,9 +126,9 @@ def dtype_argument(text: str | None, at: int | None):
 
 
 def _source(value) -> str:
-    dtype = getattr(value, "dtype", None)
-    if isinstance(value, np.ndarray) and dtype is not None:
-        return dtype.str
+    """The dtype of an array, else the name of `value`'s type (read from the type alone)."""
+    if isa(value, np.ndarray):
+        return value.dtype.str
     return type(value).__name__
 
 
@@ -207,7 +208,7 @@ class Watch(trace.Tool):
         if found is None:
             found = self.dtypes[site] = dtype_argument(_span(code, offset), at)
         if found is ABSENT:
-            return source if isinstance(arg0, np.ndarray) else "?"
+            return source if isa(arg0, np.ndarray) else "?"
         if found is UNREAD:
             return "?"
         try:
