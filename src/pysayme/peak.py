@@ -45,6 +45,7 @@ from pathlib import Path
 import numpy as np
 
 from . import churn, trace
+from .churn import mb
 from .trace import SOLE as _SOLE
 from .trace import SOLE_BASE as _SOLE_BASE
 
@@ -707,10 +708,6 @@ def _python(function) -> bool:
     wrapper of one (``functools.lru_cache``, ``functools.wraps``)."""
     inner = getattr(function, "__func__", function)
     return hasattr(inner, "__code__") or hasattr(inner, "__wrapped__")
-
-
-def mb(n):
-    return f"{n / 1e6:.1f} MB" if abs(n) >= 1e5 else f"{n / 1e3:.0f} kB"
 
 
 def report(row: dict, focus: dict | None) -> list[str]:

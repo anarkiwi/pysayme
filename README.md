@@ -125,7 +125,9 @@ measure grew outside that noise by at least a ratio (1.1 by default) and a floor
 
 Each backend writes a facts file. `churn report` judges the facts with the default policy, whose
 settings a TOML file overrides, and `pysayme.churn.load` reads them for a policy of your
-own. See [docs/churn.md](docs/churn.md).
+own. The arrays and probes facts also give findings keyed for the allowlist (`narrow:`,
+`replica:`, `broadcast:`, `retain:`, `void:`, `partial:`); `churn report` prints them and
+`pysayme.gate.check_facts` fails on new ones. See [docs/churn.md](docs/churn.md).
 
 ## Configuration
 

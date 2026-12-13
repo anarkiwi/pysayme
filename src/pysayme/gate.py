@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from packaging.utils import canonicalize_name
 from tqdm import tqdm
 
-from . import behaviour, claims, extract, sources, trace, vectorize
+from . import behaviour, claims, extract, policy, sources, trace, vectorize
 from .match import allow_key, find, find_constants, find_self
 
 HOW = """\
@@ -38,6 +38,12 @@ the deepest invocation both calls were made under: the shared function is where 
 compute once and reuse the result, or cache it. Only if the repeat is deliberate, add its
 key (in brackets) to [tool.pysayme.allow] in pyproject.toml with the reason as the
 value."""
+
+FACTS_HOW = """\
+Each line above is an array a project function returned that held memory it need not, as
+the memory facts showed it (pysayme churn collect; docs/churn.md). Its key names the
+function and what was found. Only if it is deliberate, add its key (in brackets) to
+[tool.pysayme.allow] in pyproject.toml with the reason as the value."""
 
 
 def _facts(cfg, files):
@@ -320,10 +326,11 @@ def _verdict(cfg, allow, found, present, verify, **more):
 def check(cfg, found=None, owners=None):
     """Result of `cfg`: new duplicates, and allowlist entries that are stale (so the
     list only shrinks), lack a reason, are malformed, or claim what is false. The
-    ``repeat:`` entries are a traced run's (`check_trace`) and are not judged here."""
+    ``repeat:`` entries are a traced run's (`check_trace`), and the memory facts' keys
+    (``narrow:``, ``retain:``, ...) are `check_facts`'; neither is judged here."""
     if found is None:
         found, owners = scan(cfg)
-    allow = {k: v for k, v in cfg.allow.items() if not claims.repeat(k)}
+    allow = {k: v for k, v in cfg.allow.items() if not claims.judged(k)}
     return _verdict(
         cfg,
         allow,
@@ -333,6 +340,15 @@ def check(cfg, found=None, owners=None):
         narrowing=narrowings(cfg),
         unchecked=unchecked(cfg),
     )
+
+
+def _partial(result, deselected):
+    """`result` of a run with `deselected` tests left out: its stale entries are notices,
+    since the tests that would make their keys may not have run."""
+    if deselected:
+        result.unexercised, result.stale = result.stale, []
+        result.deselected = deselected
+    return result
 
 
 def check_trace(cfg, calls, deselected=0):
@@ -354,7 +370,20 @@ def check_trace(cfg, calls, deselected=0):
         how=TRACE_HOW,
         info=info,
     )
-    if deselected:
-        result.unexercised, result.stale = result.stale, []
-        result.deselected = deselected
-    return result
+    return _partial(result, deselected)
+
+
+def check_facts(cfg, facts, rules=None, deselected=0):
+    """Result of loaded memory facts (`pysayme.churn.load`) through the policy's verdicts
+    (`policy.verdict`, with `rules` or the defaults), against the allowlist entries of the
+    keys those facts can judge (`policy.judged_keys`: the arrays backend's ``narrow:``,
+    ``replica:``, ``broadcast:`` and ``retain:``; the probes backend's ``void:`` and
+    ``partial:``). An entry is stale when its key held nowhere in the facts, at any size;
+    when `deselected` tests did not run, that is only a notice."""
+    found, occurred, info = policy.verdict(facts, rules or policy.Policy())
+    prefixes = policy.judged_keys(facts)
+    allow = {k: v for k, v in cfg.allow.items() if prefixes and k.startswith(prefixes)}
+    result = _verdict(
+        cfg, allow, found, occurred, claims.Verifier(cfg), how=FACTS_HOW, info=info
+    )
+    return _partial(result, deselected)

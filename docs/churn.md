@@ -407,6 +407,11 @@ copies-top = 10                # copies: lines; 0 for all
 gate-ratio = 1.1               # churn gate: see "A regression gate"
 gate-min-bytes = 1048576
 gate-min-count = 1000
+memory-min-bytes = 4096        # verdicts: least bytes a narrowing, replica or broadcast holds
+broadcast-calls = 2            # verdicts: returns a broadcast must hold at
+alphabet-distinct = 256        # verdicts: most distinct values a float alphabet holds
+alphabet-reuse = 8             # verdicts: least times each of them recurs in a return
+notes-top = 10                 # verdicts: rows per note; 0 for all
 ```
 
 The peak rules:
@@ -458,6 +463,34 @@ the most bytes held over the run, at least `copies-min-bytes`, each with its thr
 callable and dtype pairs and memray's volume at the line where loaded.
 
 These are advice: `churn report` exits 0 whatever they find.
+
+### Verdicts: findings a gate fails on
+
+`policy.verdict(facts, rules)` turns the arrays and probes backends' facts into findings
+keyed for `[tool.pysayme.allow]`, as `pysayme memory` and `sensitivity` judged them in the
+prototype. It returns `(found, occurred, notes)`: key to message, every key that held at
+any size, and the advice. `gate.check_facts(cfg, facts)` judges them against the
+allowlist: a new key fails, and an entry is stale when its key held nowhere in the facts.
+Only the keys of the backends loaded are judged, so a `void:` entry is not stale in a run
+that had no probes. `churn report` prints them after the advice.
+
+| Key | Finding |
+|---|---|
+| `narrow:func[i] -> stored:narrowest` | a return held wider than every return's values need, when the width is proved the code's: a `complex128` exact as `complex64`; a complex array with no imaginary part in two or more tests; a float array of at most `alphabet-distinct` values, each recurring at least `alphabet-reuse` times in every return |
+| `replica:func -> earlier` | a return holding the values of a live array another function returned, in other memory |
+| `broadcast:func[i] -> axis a` | every slice along the axis equal, at `broadcast-calls` returns or more, and not along every axis |
+| `retain:func<where>` | a view found to be the only holder of a buffer at least `arrays-retain-ratio` times the views of it, whatever its size |
+| `void:func[i]` | the probes' arrays that changed nothing, at least `probes-min-bytes` |
+| `partial:func[i] -> axis a first half` | the same, for a half |
+
+The notes name the narrowings left unproved, and why; constant arrays; a function's
+replicas of its own live returns; views of a large buffer never found alone; the
+`precision:` advice; and the tests two observed runs disagreed on. An integer narrowing
+is always a note: telling an index that grows with its input from a fixed range needs the
+range at each size, which the arrays backend does not record. Recurrence in a float
+alphabet is bounded below by the fewest elements a return held (at most the distinct
+sample) over the most distinct values any return held, so it is proved more rarely than
+the prototype, which counted each return's.
 
 ## On a real suite
 
