@@ -119,7 +119,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `array` | `arrays` | one function, return position and dtype in one process: calls, a histogram of bytes, `fits`, `min`, `max`, `ranges` (element count -> `[min, max]`), `ranges_dropped`, `nonfinite`, `distinct`, `inherited`, `constant`, `axes`, `views`, `view_ratio`, and the eight tests that returned the most bytes |
 | `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
-| `probe_skip` | `probes` | a test not probed, and why: `failed` when observed, `died`, or `unstable` (two observed runs returned in a different order) |
+| `probe_skip` | `probes` | a test not probed, and why: `failed` or `skipped` when observed, `died`, `unstable` (two observed runs returned in a different order), or `threads` (forking was unsafe; `threads` holds the count of `native` threads and the names of the `python` ones started since the first test) |
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
 | `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), and the eight tests with the most bytes |
 | `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
@@ -256,7 +256,16 @@ every value project code returns, in order. A float is digested twice: in full, 
 `decisions` digest that keeps only its dtype and shape, so a change to floats alone shows
 apart from a change to an index, a count, a mask or a shape. The arrays of at least 64 kB
 (`--min-bytes`) that a project function returned, as its own memory, to a project caller
-are candidates. A test whose observed run failed is not probed.
+are candidates. A test whose observed run failed, or skipped, is not probed.
+
+A fork copies only the thread that forks. A thread pool another thread held a lock of
+(torch's intra-op pool, OpenMP's, a DataLoader's) deadlocks the child the first time it is
+used there. So before a test is forked, the threads the process runs are compared with
+those it ran before its first test: Python's (`threading.enumerate()`) and, on Linux, the
+native ones (`/proc/self/task`). If any was started since, the test is not forked and its
+`probe_skip` says `threads`. Pools started at import, as OpenBLAS's is, were already
+running before the first test and do not stop a probe. A suite whose first torch test
+starts torch's pool is probed up to that test only.
 
 Up to six candidates a test, the largest first, each in at most two tests, are probed. A
 second observed run finds the functions whose digests differ run to run; they are left
