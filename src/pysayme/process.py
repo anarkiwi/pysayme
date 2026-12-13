@@ -10,14 +10,20 @@
   mark during the test. On Linux the mark is reset before the test by writing ``5`` to
   ``/proc/self/clear_refs`` and read after it as ``VmHWM`` in ``/proc/self/status``. Where
   either cannot be done, the mark is ``absent``.
+- **Children**: ``getrusage(RUSAGE_CHILDREN)``: the page faults of the child processes that
+  ended and were waited for during the test (``children_minor_faults``,
+  ``children_major_faults``), and the largest resident high-water mark of any child waited
+  for so far in the session (``children_maxrss``, not the test's own: the kernel keeps one
+  maximum). A worker still running when the test ends is counted in a later test.
 - **The malloc arena**: glibc's ``mallinfo2()`` after the test, through ``ctypes``: the
   bytes the arena holds from the system (``arena``), in use (``in_use``), free within it
   (``free``), mapped apart (``mapped``) and releasable at its top (``releasable``), and how
   the arena grew over the test. ``absent`` where the C library is not glibc 2.33 or later.
 
-The counters are the whole process's, every thread's. Each worker of an xdist run writes
-its own records. ``churn report`` joins them by test id with the memray backend's ``test``
-records.
+The counters are the whole process's, every thread's. A test's worker processes write
+``process`` records of their own, with their ``parent`` pid (`pysayme.workers`). Each
+worker of an xdist run writes its own records. ``churn report`` joins them by test id
+with the memray backend's ``test`` records.
 """
 
 from __future__ import annotations
@@ -27,7 +33,7 @@ import resource
 
 import pytest
 
-from . import __version__, churn
+from . import __version__, churn, workers
 
 ENV = "PYSAYME_PROCESS"
 BACKEND = "process"
@@ -101,14 +107,17 @@ class Counters:
 
     def before(self) -> None:
         usage = resource.getrusage(resource.RUSAGE_SELF)
+        children = resource.getrusage(resource.RUSAGE_CHILDREN)
         reset = reset_peak()
         self.held = {
             "minor": usage.ru_minflt, "major": usage.ru_majflt, "reset": reset,
             "rss": status().get("VmRSS"), "malloc": self.malloc(),
+            "children_minor": children.ru_minflt, "children_major": children.ru_majflt,
         }  # fmt: skip
 
     def after(self, test: str) -> dict:
         usage = resource.getrusage(resource.RUSAGE_SELF)
+        children = resource.getrusage(resource.RUSAGE_CHILDREN)
         now = status()
         held = self.held
         malloc = self.malloc()
@@ -119,6 +128,9 @@ class Counters:
             "major_faults": usage.ru_majflt - held["major"],
             "rss_start": _or_absent(held["rss"]), "rss_end": _or_absent(now.get("VmRSS")),
             "rss_peak": _or_absent(peak), "malloc": ABSENT,
+            "children_minor_faults": children.ru_minflt - held["children_minor"],
+            "children_major_faults": children.ru_majflt - held["children_major"],
+            "children_maxrss": children.ru_maxrss * 1024,
         }  # fmt: skip
         if malloc is not None:
             grown = (
@@ -177,4 +189,12 @@ class Plugin:
 
 
 def pytest_configure(config):
-    churn.configure(config, ENV, 0, Plugin, "pysayme-process")
+    made = churn.configure(config, ENV, 0, Plugin, "pysayme-process")
+    if made is not None:
+        workers.register(config, BACKEND, made.path)
+
+
+@workers.collector(BACKEND)
+def child(spec: dict, held):  # pylint: disable=unused-argument
+    """A worker's counters are `pysayme.workers`' own: nothing more to collect."""
+    return None

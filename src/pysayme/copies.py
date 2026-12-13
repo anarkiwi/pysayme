@@ -35,7 +35,7 @@ import threading
 
 import numpy as np
 
-from . import __version__, churn, tensorcopies, trace
+from . import __version__, churn, tensorcopies, trace, workers
 from .arraylike import isa
 from .allocs import top_tests
 from .peak import Guard, _is_tracing, _Names, _start, _stop, _traced
@@ -380,4 +380,25 @@ class Plugin:
 
 
 def pytest_configure(config):
-    churn.configure(config, ENV, 0, Plugin, "pysayme-copies")
+    made = churn.configure(config, ENV, 0, Plugin, "pysayme-copies")
+    if made is not None:
+        workers.register(config, BACKEND, made.path, 0, made.watch)
+
+
+def _renew(watch: Watch, test: str) -> None:
+    watch.facts = Recorder()
+    watch.facts.scope = test
+    watch.open = []
+
+
+@workers.collector(BACKEND)
+def child(spec: dict, held):
+    """A worker's watch (`pysayme.workers`)."""
+    held = held if isinstance(held, Watch) else None
+    return workers.watched(
+        spec,
+        held,
+        Watch,
+        _renew,
+        lambda w: w.facts.records(__version__) + w.guard.lines(),
+    )

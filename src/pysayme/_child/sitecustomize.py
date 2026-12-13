@@ -6,6 +6,9 @@ sets ``REDUNDANCY_CHILD_OUTPUT``, so a spawned worker (a ``ProcessPoolExecutor``
 ``spawn`` start method, a ``subprocess``) starts tracing before it imports the project.
 Nothing happens where that variable is unset.
 
+A churn backend (``pysayme.workers``) sets ``PYSAYME_CHILD`` while a test runs instead: then
+this calls ``pysayme.workers.start_child``, and the child collects that backend's facts.
+
 ``pysayme.trace`` is loaded from its file, without the ``pysayme`` package's own imports,
 so a traced child imports numpy and the tracer and nothing else of pysayme.
 """
@@ -46,6 +49,16 @@ if os.environ.get("REDUNDANCY_CHILD_OUTPUT"):
                 f"pysayme.trace: not tracing this interpreter: {bad!r}",
                 file=sys.stderr,
             )
+
+if os.environ.get("PYSAYME_CHILD"):
+    # As above: following a worker is never the reason it fails.
+    try:
+        if importlib.util.find_spec("pysayme") is None:
+            sys.path.append(os.path.dirname(os.path.dirname(_HERE)))
+        importlib.import_module("pysayme.workers").start_child()
+    except Exception as bad:  # pylint: disable=broad-exception-caught
+        if os.environ.get("REDUNDANCY_DEBUG"):
+            print(f"pysayme.workers: not following: {bad!r}", file=sys.stderr)
 
 # Another `sitecustomize` on the path, one this file shadows, still runs.
 _OTHER = importlib.machinery.PathFinder.find_spec(

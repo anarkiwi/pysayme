@@ -41,6 +41,7 @@ from __future__ import annotations
 # pylint: disable=too-few-public-methods
 
 import ast
+import glob
 import os
 import tempfile
 from collections import defaultdict
@@ -48,7 +49,7 @@ from pathlib import Path
 
 import pytest
 
-from . import __version__, churn, trace
+from . import __version__, churn, trace, workers
 from .peak import _Names, _site
 
 ENV = "PYSAYME_CHURN"
@@ -290,6 +291,7 @@ class Plugin:
 
     def __init__(self, path: str, keep: str | None, native: bool):
         self.path, self.keep, self.native = path, keep, native
+        self.follow = os.environ.get("PYSAYME_CHILDREN", "1") != "0"
         self.folder = Folder()
         self.tmp = tempfile.mkdtemp(prefix="pysayme-churn-")
         self.count = 0
@@ -303,7 +305,9 @@ class Plugin:
         self.count += 1
         path = os.path.join(self.keep or self.tmp, f"{os.getpid()}-{self.count}.bin")
         try:
-            tracker = Tracker(path, native_traces=self.native)
+            # A forked worker cannot start a tracker of its own: memray follows it into
+            # ``<path>.<pid>`` (`pysayme.workers`).
+            tracker = Tracker(path, native_traces=self.native, follow_fork=self.follow)
             tracker.__enter__()  # pylint: disable=unnecessary-dunder-call
         except (RuntimeError, OSError) as err:  # another tracker active, say
             self.folder.untracked(item.nodeid, str(err) or type(err).__name__)
@@ -315,6 +319,22 @@ class Plugin:
             tracker.__exit__(None, None, None)
         try:
             self.folder.fold(path, item.nodeid)
+        finally:
+            if not self.keep:
+                os.remove(path)
+        for forked in sorted(glob.glob(glob.escape(path) + ".*")):
+            self.fold_forked(forked, item.nodeid)
+
+    def fold_forked(self, path: str, test: str) -> None:
+        """A forked worker's capture, written as that worker's facts: what it had
+        captured by the end of the test that forked it."""
+        folder = Folder(self.folder.stacks.names)
+        try:
+            folder.fold(path, test)
+            churn.append(self.path, folder.lines(__version__))
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            folder.untracked(test, f"forked worker {path}: {err!r}")
+            churn.append(self.path, folder.lines(__version__))
         finally:
             if not self.keep:
                 os.remove(path)
@@ -344,3 +364,41 @@ def pytest_configure(config):
         os.makedirs(keep, exist_ok=True)
     plugin = Plugin(path, keep, bool(os.environ.get(NATIVE)))
     config.pluginmanager.register(plugin, "pysayme-churn")
+    workers.register(config, BACKEND, path, native=plugin.native)
+
+
+class _Tracker:
+    """memray over a spawned worker's life, folded as it exits (`pysayme.workers`)."""
+
+    def __init__(self, spec: dict):
+        from memray import Tracker
+
+        self.spec = spec
+        fd, self.path = tempfile.mkstemp(prefix="pysayme-child-", suffix=".bin")
+        os.close(fd)
+        os.remove(self.path)
+        self.tracker = Tracker(self.path, native_traces=bool(spec.get("native")))
+        self.tracker.__enter__()  # pylint: disable=unnecessary-dunder-call
+
+    def stop(self) -> None:
+        if self.tracker is not None:
+            self.tracker.__exit__(None, None, None)
+            self.tracker = None
+
+    def __call__(self) -> list[dict]:
+        if self.tracker is None:
+            return []
+        self.stop()
+        folder = Folder()
+        try:
+            folder.fold(self.path, self.spec["test"])
+        finally:
+            os.remove(self.path)
+        return folder.lines(__version__)
+
+
+@workers.collector(BACKEND)
+def child(spec: dict, held):  # pylint: disable=unused-argument
+    """A spawned worker's tracker. memray cannot start one in a forked worker: the test's
+    tracker follows it (`Plugin.fold_forked`)."""
+    return _Tracker(spec)

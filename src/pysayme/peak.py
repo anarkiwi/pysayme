@@ -45,7 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import arraylike, churn, trace
+from . import arraylike, churn, trace, workers
 from .arraylike import isa
 from .churn import mb
 from .trace import SOLE as _SOLE
@@ -706,6 +706,22 @@ def pytest_configure(config):
             path, os.environ.get(FOCUS), min_bytes, int(given) if given else None
         )
         config.pluginmanager.register(plugin, "pysayme-peak")
+        if isinstance(plugin.watch, Survey):  # a focus measures this process alone
+            workers.register(config, churn.BACKEND, path, min_bytes, plugin.watch)
+
+
+def _renew(watch: Survey, test: str) -> None:
+    watch.facts = churn.Recorder(watch.min_bytes)
+    watch.scope = test
+
+
+@workers.collector(churn.BACKEND)
+def child(spec: dict, held):
+    """A worker's survey (`pysayme.workers`)."""
+    held = held if isinstance(held, Survey) else None
+    return workers.watched(
+        spec, held, lambda: Survey(spec["floor"]), _renew, Survey.lines
+    )
 
 
 # -- judging ---------------------------------------------------------------------------------

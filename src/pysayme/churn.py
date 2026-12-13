@@ -140,13 +140,16 @@ def append(path, lines) -> None:
             fcntl.flock(out, fcntl.LOCK_UN)
 
 
-def configure(config, env: str, floor: int, plugin, name: str) -> None:
+def configure(config, env: str, floor: int, plugin, name: str):
     """Register ``plugin(path, floor)`` with pytest as `name` when the variable `env` names
-    a facts file; ``<env>_MIN_BYTES`` overrides `floor`."""
+    a facts file, and return it; ``<env>_MIN_BYTES`` overrides `floor`."""
     path = os.environ.get(env)
-    if path:
-        floor = int(os.environ.get(env + "_MIN_BYTES", floor))
-        config.pluginmanager.register(plugin(path, floor), name)
+    if not path:
+        return None
+    floor = int(os.environ.get(env + "_MIN_BYTES", floor))
+    made = plugin(path, floor)
+    config.pluginmanager.register(made, name)
+    return made
 
 
 def line_key(filename: str, lineno: int, shown: str) -> str:
@@ -377,7 +380,8 @@ class Facts:
     `replicas` ((function, position, earlier function) -> count and bytes) and `retained`
     ((function, where) -> its views' buffers), and the probes backend's `probes` (each
     ``probe`` record, with its ``worker``) and `skipped` (the tests not probed, and why),
-    and the process backend's `processes` (node id -> its counters), and the copies
+    and the process backend's `processes` (node id -> its counters), and `workers` (the
+    ``process`` records of the worker processes tests started, any backend), and the copies
     backend's `copies` ((line, function, callable, from, to) -> calls and bytes), and
     what ``churn collect --repeat`` measured of run-to-run noise: `noise` ((key, metric)
     -> its spread) and `noise_runs` (the most runs it was measured over; 0: never).
@@ -398,6 +402,7 @@ class Facts:
         self.probes: list = []
         self.skipped: list = []
         self.processes: dict = {}
+        self.workers: list = []
         self.copies: dict = {}
         self.kernels: dict = {}
         self.noise: dict = {}
@@ -561,7 +566,12 @@ class Facts:
         return out
 
     def _process(self, record: dict) -> None:
-        """The same test in two runs keeps the larger of each count it has in both."""
+        """The same test in two runs keeps the larger of each count it has in both. A
+        worker process's own record (it names its `parent`) is kept apart, in `workers`.
+        """
+        if "parent" in record:
+            self.workers.append(record)
+            return
         got = self.processes.get(record["test"])
         if got is None:
             self.processes[record["test"]] = dict(record)

@@ -47,7 +47,7 @@ import weakref
 
 import numpy as np
 
-from . import __version__, arraylike, churn, trace
+from . import __version__, arraylike, churn, trace, workers
 from .arraylike import isa
 from .allocs import top_tests
 from .peak import _Names
@@ -646,4 +646,26 @@ class Plugin:
 
 
 def pytest_configure(config):
-    churn.configure(config, ENV, MIN_BYTES, Plugin, "pysayme-arrays")
+    made = churn.configure(config, ENV, MIN_BYTES, Plugin, "pysayme-arrays")
+    if made is not None:
+        floor = made.watch.facts.floor
+        workers.register(config, BACKEND, made.path, floor, made.watch)
+
+
+def _renew(watch: Watch, test: str) -> None:
+    watch.facts = Recorder(watch.facts.floor)
+    watch.facts.scope = test
+    watch.calling.clear()
+
+
+def _records(watch: Watch) -> list[dict]:
+    if watch.facts.pending:
+        watch.facts.check()
+    return watch.facts.lines(__version__)
+
+
+@workers.collector(BACKEND)
+def child(spec: dict, held):
+    """A worker's watch (`pysayme.workers`)."""
+    held = held if isinstance(held, Watch) else None
+    return workers.watched(spec, held, lambda: Watch(spec["floor"]), _renew, _records)
