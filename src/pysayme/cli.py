@@ -372,7 +372,9 @@ def _peak(a):
     _peak_notes(facts, rules)
     if lowers:
         good = sum(1 for why in lowers.values() if not why)
-        print(f"pysayme: {good} of {len(lowers)} ranked functions would lower through XLA")
+        print(
+            f"pysayme: {good} of {len(lowers)} ranked functions would lower through XLA"
+        )
     if not rows:
         print(
             f"pysayme: no call held {rules.min_bytes} bytes beyond its inputs and result"

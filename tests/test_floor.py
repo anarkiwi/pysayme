@@ -60,7 +60,10 @@ def test_an_augmented_name_rebinds_and_lowers():
 @pytest.mark.parametrize(
     "body, why",
     [
-        ("out = x * 1\n    out.real, out.imag = x, x\n    return out", "stores an attr"),
+        (
+            "out = x * 1\n    out.real, out.imag = x, x\n    return out",
+            "stores an attr",
+        ),
         ("out = x * 1\n    out[0], out[1] = 1, 2\n    return out", "writes in place"),
         ("out = x * 1\n    [a, *out[1:]] = x\n    return a", "writes in place"),
         ("out = x * 1\n    for out[0] in x:\n        pass\n    return out", "in place"),
