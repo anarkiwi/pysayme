@@ -48,12 +48,18 @@ The rules:
   whose calls to numpy's copying and converting callables left the most bytes held, at
   least `copies-min-bytes` over the run, with memray's volume at the same line where it
   was loaded too. Advice only.
+- **Regressions** (`regressions`, over `churn.diff`'s ``delta`` rows): a measure that grew,
+  outside the run-to-run noise where the facts measured it, by at least `gate-ratio` times
+  (a measure new in the later run, or 0 before, counts as grown by any ratio) and by at
+  least `gate-min-bytes` (`gate-min-count` for a metric that counts, `churn.COUNT_METRICS`).
+  ``gate-metrics`` sets a ``ratio`` and ``floor`` per metric; the metrics in
+  ``gate-ignore`` are never failed on. ``pysayme churn gate`` exits 1 on any.
 """
 
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from typing import NamedTuple
 
 import numpy as np
@@ -78,6 +84,13 @@ CHURN_MIN_BYTES = 16 << 20
 RETAIN_RATIO = 4
 #: Bytes an array probed must hold to be named.
 PROBES_MIN_BYTES = 1 << 16
+#: A regression: the least growth, as a ratio and in bytes or counts.
+GATE_RATIO, GATE_MIN_BYTES, GATE_MIN_COUNT = 1.1, 1 << 20, 1000
+#: Metrics a regression is never named for: what the tests asked of the code, not what
+#: it cost.
+GATE_IGNORE = ("calls", "all_calls", "input")
+#: The settings a ``gate-metrics`` entry may give.
+GATE_LIMITS = ("ratio", "floor")
 #: Sites that are no project line.
 NOT_PROJECT = ("(test)", "(other)")
 #: The verdicts' gate keys, by the backend whose facts judge them.
@@ -118,6 +131,11 @@ class Policy:
     process_top: int = 10
     copies_min_bytes: int = CHURN_MIN_BYTES
     copies_top: int = 10
+    gate_ratio: float = GATE_RATIO
+    gate_min_bytes: int = GATE_MIN_BYTES
+    gate_min_count: int = GATE_MIN_COUNT
+    gate_metrics: dict = field(default_factory=dict)
+    gate_ignore: tuple = GATE_IGNORE
     memory_min_bytes: int = MEMORY_MIN_BYTES
     broadcast_calls: int = BROADCAST_CALLS
     alphabet_distinct: int = ALPHABET_DISTINCT
@@ -143,6 +161,11 @@ def read_policy(path=None) -> Policy:
     if unknown:
         raise ValueError(f"unknown policy keys: {', '.join(sorted(unknown))}")
     policy = Policy(**{names[k]: v for k, v in doc.items()})
+    for metric, limits in policy.gate_metrics.items():
+        if not isinstance(limits, dict) or set(limits) - set(GATE_LIMITS):
+            raise ValueError(
+                f"policy gate-metrics.{metric}: a table of {', '.join(GATE_LIMITS)}"
+            )
     if policy.by not in RANKS:
         raise ValueError(f"policy by = {policy.by!r}: one of {', '.join(RANKS)}")
     for key, allowed in (
@@ -715,3 +738,34 @@ def judged_keys(facts: churn.Facts) -> tuple:
     prefix is no verdict's to call stale."""
     backends = facts.backends()
     return tuple(p for backend, ps in KEYS.items() if backend in backends for p in ps)
+
+
+def gate_limits(metric: str, policy: Policy = Policy()) -> tuple:
+    """``(ratio, floor)``: how much `metric` must grow to be a regression."""
+    floor = (
+        policy.gate_min_count
+        if metric in churn.COUNT_METRICS
+        else policy.gate_min_bytes
+    )
+    given = policy.gate_metrics.get(metric, {})
+    return given.get("ratio", policy.gate_ratio), given.get("floor", floor)
+
+
+def regressions(rows, policy: Policy = Policy()) -> list[dict]:
+    """The ``delta`` rows (`churn.diff`) that are regressions: grown, not within the
+    noise, by at least `gate_limits` both as a ratio and in units; each row with its
+    ``limit_ratio`` and ``limit_floor``, the largest growth for its floor first."""
+    out = []
+    for row in rows:
+        if row.get("kind") != "delta" or row["metric"] in policy.gate_ignore:
+            continue
+        if row["delta"] <= 0 or row["within_noise"]:
+            continue
+        ratio, floor = gate_limits(row["metric"], policy)
+        if row["delta"] < floor or (row["ratio"] is not None and row["ratio"] < ratio):
+            continue
+        out.append({**row, "limit_ratio": ratio, "limit_floor": floor})
+    out.sort(
+        key=lambda r: (-r["delta"] / max(r["limit_floor"], 1), r["key"], r["metric"])
+    )
+    return out

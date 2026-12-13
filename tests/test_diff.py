@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from conftest import collect
-from pysayme import arrays, churn, copies, process
+from pysayme import arrays, churn, copies, policy, process
 from pysayme.cli import main
 
 PROJECT = """
@@ -172,3 +172,89 @@ def test_process_counters_are_absent_not_zero(tmp_path):
 )
 def test_only_numbers_are_measures(value, number):
     assert churn._number(value) == number  # pylint: disable=protected-access
+
+
+def _delta(metric, a, b, noise=None, key="site p.py:3#ab"):
+    return churn.delta_row(key, metric, a, b, noise)
+
+
+def test_regressions_grew_past_both_limits_outside_noise():
+    big = 4 << 20
+    rows = [
+        _delta("volume", big, 2 * big),  # a regression
+        _delta("volume", big, 2 * big, noise=big, key="noisy"),  # within its noise
+        _delta("volume", big, 2 * big, noise=1, key="measured"),  # outside it
+        _delta("volume", 100 * big, 101 * big, key="relative"),  # under the ratio
+        _delta("volume", 1, 1 << 19, key="absolute"),  # under the floor
+        _delta("volume", None, big, key="new"),  # new: any ratio
+        _delta("volume", 2 * big, big, key="shrunk"),
+        _delta("minor_faults", 100, 5000, key="faults"),  # counts: their own floor
+        _delta("minor_faults", 100, 500, key="few"),
+        _delta("calls", 1, 10**6, key="asked"),  # ignored: what the tests asked
+        {"kind": "other"},
+    ]
+    found = policy.regressions(rows)
+    assert [(r["key"], r["metric"]) for r in found] == [
+        ("faults", "minor_faults"), ("measured", "volume"), ("new", "volume"),
+        ("site p.py:3#ab", "volume"),
+    ]  # fmt: skip
+    assert found[1]["limit_ratio"] == 1.1 and found[1]["limit_floor"] == 1 << 20
+    rules = policy.Policy(
+        gate_metrics={"volume": {"ratio": 1.005}, "minor_faults": {"floor": 10**4}},
+        gate_ignore=(),
+    )
+    keys = {r["key"] for r in policy.regressions(rows, rules)}
+    assert keys == {"new", "measured", "site p.py:3#ab", "relative", "asked"}
+    assert policy.gate_limits("minor_faults", rules) == (1.1, 10**4)
+
+
+def test_the_gate_command_fails_on_a_regression_and_diff_does_not(tmp_path, capsys):
+    before = _facts(tmp_path, "a.jsonl")
+    after = _facts(tmp_path, "b.jsonl", scale=1 << 20)
+    assert main(["churn", "diff", str(before), str(after)]) == 0
+    capsys.readouterr()
+    assert main(["churn", "gate", str(before), str(after)]) == 1
+    out, err = capsys.readouterr()
+    assert "  copy p.py:3#ab numpy.copy <f8-><f8 copied: 0 kB -> 67.1 MB" in out
+    assert "  process t minor_faults: 7 -> 7340032 (+7340025, 1048576.00x;" in out
+    assert "regressions among" in err and "no noise estimate" in err
+    assert main(["churn", "gate", str(before), str(before)]) == 0
+    assert main(["churn", "gate", "--ratio", "1e9", str(before), str(after)]) == 0
+    capsys.readouterr()
+    assert main(["churn", "gate", "--min-bytes", "1", "--min-count", "1",
+                 str(before), str(_facts(tmp_path, "c.jsonl", scale=2))]) == 1  # fmt: skip
+    deltas = tmp_path / "d.jsonl"
+    main(["churn", "diff", str(before), str(after), "--out", str(deltas)])
+    capsys.readouterr()
+    assert main(["churn", "gate", "--deltas", str(deltas)]) == 1
+    assert out == capsys.readouterr().out
+    assert main(["churn", "gate", str(before)]) == 2
+    assert "two facts files or --deltas" in capsys.readouterr().err
+    assert main(["churn", "gate", str(before), str(tmp_path / "none.jsonl")]) == 2
+    assert "no facts in" in capsys.readouterr().err
+
+
+def test_a_noise_estimate_quiets_the_gate(tmp_path, capsys):
+    noisy = [{"kind": "noise_run", "runs": 2, "measures": 1}] + [
+        {"kind": "noise", "key": key, "metric": metric, "runs": 2, "min": 0,
+         "max": 1 << 40, "spread": 1 << 40}
+        for key, metric in churn.measures(churn.load(_facts(tmp_path, "m.jsonl")))
+    ]  # fmt: skip
+    before = _facts(tmp_path, "a.jsonl", noise=noisy)
+    after = _facts(tmp_path, "b.jsonl", scale=1 << 20)
+    assert main(["churn", "gate", str(before), str(after)]) == 0
+    assert "no noise estimate" not in capsys.readouterr().err
+
+
+def test_a_policy_file_sets_limits_per_metric(tmp_path):
+    path = tmp_path / "p.toml"
+    path.write_text(
+        "gate-ratio = 1.5\ngate-ignore = []\n[gate-metrics]\nvolume = {floor = 0}\n"
+    )
+    rules = policy.read_policy(path)
+    assert policy.gate_limits("volume", rules) == (1.5, 0)
+    assert policy.gate_limits("drag", rules) == (1.5, 1 << 20)
+    assert not rules.gate_ignore
+    path.write_text("[gate-metrics]\nvolume = {limit = 2}\n")
+    with pytest.raises(ValueError, match="gate-metrics.volume: a table of ratio"):
+        policy.read_policy(path)

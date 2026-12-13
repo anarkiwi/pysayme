@@ -94,6 +94,7 @@ pysayme churn collect --backend process --append --facts f.jsonl -- -n 4 tests #
 pysayme churn collect --backend copies --append --facts f.jsonl -- -n 4 tests  # copies, conversions
 pysayme churn report f.jsonl --policy p.toml  # judge saved facts with your own settings
 pysayme churn diff a.jsonl b.jsonl         # per-measure deltas as JSON lines, noise marked
+pysayme churn gate a.jsonl b.jsonl         # exit 1 on a measure that grew past the policy's limits
 ```
 
 `peak` and `churn` measure memory and never fail. `peak` ranks project calls by what they
@@ -118,7 +119,9 @@ they converted between, by project line.
 
 `churn diff` compares two facts files measure by measure, as JSON lines for a CI job's own
 thresholds; `churn collect --repeat 2` records each measure's run-to-run spread, and the
-diff marks the deltas within it.
+diff marks the deltas within it. `churn diff` always exits 0. `churn gate` exits 1 when a
+measure grew outside that noise by at least a ratio (1.1 by default) and a floor (1 MiB, or
+1000 for a count), each settable per metric in the policy file.
 
 Each backend writes a facts file. `churn report` judges the facts with the default policy, whose
 settings a TOML file overrides, and `pysayme.churn.load` reads them for a policy of your

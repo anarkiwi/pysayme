@@ -71,6 +71,7 @@ pysayme churn collect --backend memray --repeat 2 --facts a.jsonl -- -n 4 tests
 ```
 ```bash
 pysayme churn diff a.jsonl b.jsonl --out d.jsonl  # per-measure deltas, as facts
+pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
 ```
 
 - **`peak`** runs the tests under the `tracemalloc` survey and ranks calls with the
@@ -93,6 +94,9 @@ pysayme churn diff a.jsonl b.jsonl --out d.jsonl  # per-measure deltas, as facts
 - **`churn diff A B`** compares two facts files measure by measure and prints one JSON
   line per measure that changed (`--all`: every measure), to stdout or `--out`. It judges
   nothing and exits 0; a CI job applies its own thresholds.
+- **`churn gate A B`** (or `--deltas D`, a `churn diff` output) applies the policy's
+  regression limits to the same deltas. It exits 1 on a regression, 2 without facts. See
+  [A regression gate](#a-regression-gate).
 
 memray is an optional dependency: `pip install 'pysayme[churn]'` (Linux and macOS).
 Under pytest-xdist each worker appends its own records to the file, under a lock.
@@ -335,6 +339,44 @@ for row in churn.diff(churn.load("a.jsonl"), churn.load("b.jsonl")):
         print(row["key"], row["delta"])
 ```
 
+### A regression gate
+
+`churn diff` reports and exits 0. `churn gate` judges the same deltas with the policy and
+exits 1 on a regression, so a CI job can fail on one:
+
+```
+pysayme churn collect --repeat 2 --backend memray --facts main.jsonl -- tests   # on main
+pysayme churn collect --backend memray --facts pr.jsonl -- tests                # on the PR
+pysayme churn gate main.jsonl pr.jsonl --policy gate.toml
+pysayme churn diff main.jsonl pr.jsonl --out d.jsonl && pysayme churn gate --deltas d.jsonl
+```
+
+A delta row is a regression (`policy.regressions`) when all of these hold:
+- the measure grew (`delta > 0`);
+- it is not within the run-to-run noise. Without a noise estimate, the limits alone
+  judge it;
+- it grew by at least `gate-ratio` times. A measure absent from the earlier run, or 0 in
+  it, counts as grown by any ratio;
+- it grew by at least `gate-min-bytes`, or `gate-min-count` for a metric that counts
+  (`calls`, `all_calls`, `allocations`, `count`, `minor_faults`, `major_faults`).
+
+`gate-metrics` sets a `ratio` and `floor` per metric. The metrics in `gate-ignore` never
+fail; by default these are `calls`, `all_calls` and `input`, which are what the tests asked
+of the code, not what it cost. `--ratio`, `--min-bytes` and `--min-count` override the
+policy file. Each regression is printed with both values, its growth, the noise and the
+limits it passed.
+
+```toml
+gate-ratio = 1.1               # least growth ratio
+gate-min-bytes = 1048576       # least growth in bytes
+gate-min-count = 1000          # least growth of a count
+gate-ignore = ["calls", "all_calls", "input"]
+
+[gate-metrics]
+volume = {ratio = 1.05, floor = 16777216}
+major_faults = {floor = 1}
+```
+
 ## The default policy
 
 `pysayme.policy` reads loaded facts and nothing else. Its settings come from a TOML file
@@ -362,6 +404,9 @@ process-by = "rss_growth"      # tests: rss_growth, minor_faults, major_faults o
 process-top = 10               # tests: rows; 0 for all
 copies-min-bytes = 16777216    # copies: least bytes a line's copies left held
 copies-top = 10                # copies: lines; 0 for all
+gate-ratio = 1.1               # churn gate: see "A regression gate"
+gate-min-bytes = 1048576
+gate-min-count = 1000
 memory-min-bytes = 4096        # verdicts: least bytes a narrowing, replica or broadcast holds
 broadcast-calls = 2            # verdicts: returns a broadcast must hold at
 alphabet-distinct = 256        # verdicts: most distinct values a float alphabet holds

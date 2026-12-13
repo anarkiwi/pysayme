@@ -100,6 +100,10 @@ ARRAY_MAX = ("distinct", "view_ratio")
 PROCESS_COUNTS = ("minor_faults", "major_faults", "rss_start", "rss_end", "rss_peak")
 #: Counts a ``retain`` record sums, and those it keeps the largest of.
 RETAIN_SUMS = ("calls", "held", "drag")
+#: The `measures` metrics that count events; every other one is in bytes.
+COUNT_METRICS = frozenset(
+    ("calls", "all_calls", "allocations", "count", "minor_faults", "major_faults")
+)
 #: The floor of the size a call's memory is compared with (`ratio`).
 RATIO_FLOOR = 1 << 16
 
@@ -860,11 +864,17 @@ def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
             s for s in (_spread(a, (key, metric)), _spread(b, (key, metric)))
             if s is not None
         ]  # fmt: skip
-        spread = max(spreads) if spreads else None
-        out.append(
-            {"kind": "delta", "key": key, "metric": metric, "a": one, "b": two,
-             "delta": delta, "ratio": two / one if one and two is not None else None,
-             "noise": spread,
-             "within_noise": None if spread is None else abs(delta) <= spread}
-        )  # fmt: skip
+        out.append(delta_row(key, metric, one, two, max(spreads) if spreads else None))
     return out
+
+
+def delta_row(key: str, metric: str, one, two, spread=None) -> dict:
+    """The ``delta`` record of one measure, `one` before and `two` after (None where
+    absent), with run-to-run `spread` (None: not measured); see `diff`."""
+    delta = (two or 0) - (one or 0)
+    return {
+        "kind": "delta", "key": key, "metric": metric, "a": one, "b": two,
+        "delta": delta, "ratio": two / one if one and two is not None else None,
+        "noise": spread,
+        "within_noise": None if spread is None else abs(delta) <= spread,
+    }  # fmt: skip
