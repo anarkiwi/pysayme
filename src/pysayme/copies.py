@@ -35,7 +35,7 @@ import threading
 
 import numpy as np
 
-from . import __version__, churn, naming, tensorcopies, trace, workers
+from . import __version__, backend, churn, naming, tensorcopies, trace
 from .arraylike import isa
 from .peak import Guard, _is_tracing, _start, _stop, _traced
 
@@ -343,50 +343,30 @@ class Watch(trace.Tool):
             _stop()
         self.started = False
 
+    def begin(self, test: str) -> None:
+        self.facts.scope = test
+        self.resume()
 
-class Plugin:
+    def renew(self, test: str) -> None:
+        """In a worker: what the parent held is dropped (`backend.follow`)."""
+        self.facts = Recorder()
+        self.facts.scope = test
+        self.open = []
+
+    def records(self) -> list[dict]:
+        """The facts, and the tests that drove ``tracemalloc`` themselves."""
+        return self.facts.records(__version__) + self.guard.lines()
+
+
+class Plugin(backend.Plugin):
     """Copies watched from the session's start; the facts written at its end."""
 
     def __init__(self, path: str, _floor: int = 0):
-        self.path = path
-        self.watch = Watch()
-        self.count = 0
-
-    def pytest_sessionstart(self, session):  # pylint: disable=unused-argument
-        self.watch.start()
-
-    def pytest_runtest_setup(self, item):
-        self.count += 1
-        self.watch.facts.scope = item.nodeid
-        self.watch.resume()
-
-    def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
-        self.watch.stop()
-        if self.count:  # not an xdist controller: its workers ran the tests
-            lines = self.watch.facts.records(__version__) + self.watch.guard.lines()
-            churn.append(self.path, lines)
+        super().__init__(path, Watch())
 
 
 def pytest_configure(config):
-    made = churn.configure(config, ENV, 0, Plugin, "pysayme-copies")
-    if made is not None:
-        workers.register(config, BACKEND, made.path, 0, made.watch)
+    backend.configure(config, ENV, 0, lambda _: Watch(), "pysayme-copies", BACKEND)
 
 
-def _renew(watch: Watch, test: str) -> None:
-    watch.facts = Recorder()
-    watch.facts.scope = test
-    watch.open = []
-
-
-@workers.collector(BACKEND)
-def child(spec: dict, held):
-    """A worker's watch (`pysayme.workers`)."""
-    held = held if isinstance(held, Watch) else None
-    return workers.watched(
-        spec,
-        held,
-        Watch,
-        _renew,
-        lambda w: w.facts.records(__version__) + w.guard.lines(),
-    )
+backend.follow(BACKEND, Watch, lambda _: Watch())

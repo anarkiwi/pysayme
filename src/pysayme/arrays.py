@@ -47,7 +47,7 @@ import weakref
 
 import numpy as np
 
-from . import __version__, arraylike, churn, naming, trace, workers
+from . import __version__, arraylike, backend, churn, naming, trace
 from .arraylike import isa
 
 ENV = "PYSAYME_ARRAYS"
@@ -609,55 +609,37 @@ class Watch(trace.Tool):
         )
         return self.tool is not None
 
+    def begin(self, test: str) -> None:
+        """Before a test: the retention candidates the last left are checked, and what
+        is returned from now on is `test`'s."""
+        if self.facts.pending:
+            with trace.paused():
+                self.facts.check()
+        self.facts.scope = test
+        self.calling.clear()
 
-class Plugin:
+    def renew(self, test: str) -> None:
+        """In a worker: what the parent held is dropped (`backend.follow`)."""
+        self.facts = Recorder(self.facts.floor)
+        self.facts.scope = test
+        self.calling.clear()
+
+    def records(self) -> list[dict]:
+        """The facts, the retention candidates still alive checked first; a running
+        trace records none of the work."""
+        with trace.paused():
+            return self.facts.lines(__version__)
+
+
+class Plugin(backend.Plugin):
     """The watch over the session; the facts appended to `path` when it ends."""
 
-    def __init__(self, path: str, floor: int):
-        self.path = path
-        self.watch = Watch(floor)
-        self.count = 0
-
-    def pytest_sessionstart(self, session):  # pylint: disable=unused-argument
-        self.watch.start()
-
-    def pytest_runtest_setup(self, item):
-        self.count += 1
-        if self.watch.facts.pending:
-            with trace.paused():
-                self.watch.facts.check()
-        self.watch.facts.scope = item.nodeid
-        self.watch.calling.clear()
-
-    def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
-        self.watch.stop()
-        if self.count:  # not an xdist controller: its workers ran the tests
-            with trace.paused():
-                lines = self.watch.facts.lines(__version__)
-            churn.append(self.path, lines)
+    def __init__(self, path: str, floor: int = MIN_BYTES):
+        super().__init__(path, Watch(floor), floor)
 
 
 def pytest_configure(config):
-    made = churn.configure(config, ENV, MIN_BYTES, Plugin, "pysayme-arrays")
-    if made is not None:
-        floor = made.watch.facts.floor
-        workers.register(config, BACKEND, made.path, floor, made.watch)
+    backend.configure(config, ENV, MIN_BYTES, Watch, "pysayme-arrays", BACKEND)
 
 
-def _renew(watch: Watch, test: str) -> None:
-    watch.facts = Recorder(watch.facts.floor)
-    watch.facts.scope = test
-    watch.calling.clear()
-
-
-def _records(watch: Watch) -> list[dict]:
-    if watch.facts.pending:
-        watch.facts.check()
-    return watch.facts.lines(__version__)
-
-
-@workers.collector(BACKEND)
-def child(spec: dict, held):
-    """A worker's watch (`pysayme.workers`)."""
-    held = held if isinstance(held, Watch) else None
-    return workers.watched(spec, held, lambda: Watch(spec["floor"]), _renew, _records)
+backend.follow(BACKEND, Watch, Watch)
