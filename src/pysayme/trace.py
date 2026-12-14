@@ -585,9 +585,10 @@ def release_tool(tool: int | None) -> None:
         monitoring.free_tool_id(tool)
 
 
-def watch(name: str, callbacks: dict) -> int | None:
+def watch(name: str, callbacks: dict, on: bool = True) -> int | None:
     """A tool id claimed under `name` with `callbacks` (``event -> callable``) registered
-    and their events on; None when no id is free. `release_tool` undoes it."""
+    and, with `on`, their events on (else ``sys.monitoring.set_events`` turns them on
+    later); None when no id is free. `release_tool` undoes it."""
     tool = claim_tool(name)
     if tool is None:
         return None
@@ -596,7 +597,7 @@ def watch(name: str, callbacks: dict) -> int | None:
     for event, callback in callbacks.items():
         monitoring.register_callback(tool, event, callback)
         events |= event
-    monitoring.set_events(tool, events)
+    monitoring.set_events(tool, events if on else 0)
     # Code a disabled event left silent under an earlier watch reports again.
     monitoring.restart_events()
     return tool
@@ -688,16 +689,12 @@ def _monitor() -> bool:
     global _INVOKED  # pylint: disable=global-statement
     if _MONITOR["tool"] is not None:
         return True
-    tool = claim_tool("pysayme.trace")  # never the debugger's or coverage's id
-    if tool is None:
-        return False
-    monitoring = sys.monitoring
     _INVOKED = threading.local()
     _PROJECT_FILES.clear()
-    monitoring.register_callback(tool, monitoring.events.PY_START, _started)
-    monitoring.set_events(tool, monitoring.events.PY_START)
-    # Code a disabled event left silent under an earlier trace reports again.
-    monitoring.restart_events()
+    # Never the debugger's or coverage's id (`TOOL_IDS`).
+    tool = watch("pysayme.trace", {sys.monitoring.events.PY_START: _started})
+    if tool is None:
+        return False
     _MONITOR["tool"] = tool
     return True
 

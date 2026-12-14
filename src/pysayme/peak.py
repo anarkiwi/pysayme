@@ -42,7 +42,7 @@ import types
 
 import numpy as np
 
-from . import arraylike, churn, naming, trace, workers
+from . import arraylike, backend, churn, naming, trace, workers
 from .arraylike import isa
 from .churn import mb
 from .trace import SOLE as _SOLE
@@ -351,21 +351,17 @@ class Survey:
         return self.facts.lines(__version__, self.guard.lines())
 
     def start(self) -> bool:
-        self.tool = trace.claim_tool("pysayme.peak")
+        events = sys.monitoring.events
+        self.tool = trace.watch(
+            "pysayme.peak",
+            {events.PY_START: self.started, events.PY_RETURN: self.returned,
+             events.PY_UNWIND: self.unwound},
+        )  # fmt: skip
         if self.tool is None:
             return False
         if not _is_tracing():
             _start(1)
         self.guard.install()
-        monitoring = sys.monitoring
-        events = monitoring.events
-        monitoring.register_callback(self.tool, events.PY_START, self.started)
-        monitoring.register_callback(self.tool, events.PY_RETURN, self.returned)
-        monitoring.register_callback(self.tool, events.PY_UNWIND, self.unwound)
-        monitoring.set_events(
-            self.tool, events.PY_START | events.PY_RETURN | events.PY_UNWIND
-        )
-        monitoring.restart_events()
         return True
 
     def unwound(self, code, offset, _exc):
@@ -378,6 +374,18 @@ class Survey:
         if not _is_tracing():
             _start(1)
         self.tracing = True
+
+    def begin(self, test: str) -> None:
+        self.resume()
+        self.scope = test
+
+    def renew(self, test: str) -> None:
+        """In a worker: what the parent held is dropped (`backend.follow`)."""
+        self.facts = churn.Recorder(self.min_bytes)
+        self.scope = test
+
+    def records(self) -> list[dict]:
+        return self.lines()
 
     def stop(self) -> None:
         self.guard.uninstall()
@@ -581,34 +589,45 @@ class Focus:
         self.snapshot = None
 
     def start(self) -> bool:
-        self.outer = trace.claim_tool("pysayme.peak")
-        self.inner = trace.claim_tool("pysayme.peak-focus")
-        if self.outer is None or self.inner is None:
+        """Tool A on, tool B registered with its events off (`started` turns them on
+        while the focus function runs); False, holding neither, when either is taken."""
+        events = sys.monitoring.events
+        self.outer = trace.watch(
+            "pysayme.peak",
+            {events.PY_START: self.started, events.PY_RETURN: self.returned,
+             events.PY_UNWIND: self.unwound},
+        )  # fmt: skip
+        if self.outer is None:
+            return False
+        self.inner = trace.watch(
+            "pysayme.peak-focus",
+            {events.CALL: self.called, events.C_RETURN: self.c_returned,
+             events.C_RAISE: self.c_returned, events.PY_RETURN: self.any_returned},
+            on=False,
+        )  # fmt: skip
+        if self.inner is None:
+            trace.release_tool(self.outer)
+            self.outer = None
             return False
         if _is_tracing():
             _stop()
         _start(FRAMES)
         self.guard.install()
-        monitoring = sys.monitoring
-        events = monitoring.events
-        register = monitoring.register_callback
-        register(self.outer, events.PY_START, self.started)
-        register(self.outer, events.PY_RETURN, self.returned)
-        register(self.outer, events.PY_UNWIND, self.unwound)
-        register(self.inner, events.CALL, self.called)
-        register(self.inner, events.C_RETURN, self.c_returned)
-        register(self.inner, events.C_RAISE, self.c_returned)
-        register(self.inner, events.PY_RETURN, self.any_returned)
-        monitoring.set_events(
-            self.outer, events.PY_START | events.PY_RETURN | events.PY_UNWIND
-        )
-        monitoring.restart_events()
         return True
 
     def resume(self) -> None:
         self.guard.resume()
         if not _is_tracing():
             _start(FRAMES)
+
+    def begin(self, test: str) -> None:
+        self.resume()
+        self.scope = test
+
+    def records(self) -> list[dict]:
+        """The call to report (`best`), if one ran."""
+        best = self.best
+        return [best] if best else []
 
     def stop(self) -> None:
         self.guard.uninstall()
@@ -620,33 +639,13 @@ class Focus:
 # -- the plugin ------------------------------------------------------------------------------
 
 
-class Plugin:
+class Plugin(backend.Plugin):
     """The survey (records by function) or a focus, written at the session's end by a
     process that ran tests: an xdist controller writes nothing, its workers ran them."""
 
     def __init__(self, path: str, focus: str | None, min_bytes: int, given=None):
-        self.path = path
-        self.watch = Focus(focus, given=given) if focus else Survey(min_bytes)
-        self.count = 0
-
-    def pytest_sessionstart(self, session):  # pylint: disable=unused-argument
-        self.watch.start()
-
-    def pytest_runtest_setup(self, item):
-        self.count += 1
-        self.watch.resume()
-        self.watch.scope = item.nodeid
-
-    def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
-        self.watch.stop()
-        if not self.count:
-            return
-        if isinstance(self.watch, Survey):
-            lines = self.watch.lines()
-        else:
-            best = self.watch.best
-            lines = [best] if best else []
-        churn.append(self.path, lines)
+        watch = Focus(focus, given=given) if focus else Survey(min_bytes)
+        super().__init__(path, watch, min_bytes)
 
 
 def _plugin(path: str, min_bytes: int) -> Plugin:
@@ -659,23 +658,10 @@ def pytest_configure(config):
     plugin = churn.configure(config, ENV, MIN_BYTES, _plugin, "pysayme-peak")
     if plugin is not None and isinstance(plugin.watch, Survey):
         # A focus measures this process alone.
-        workers.register(
-            config, churn.BACKEND, plugin.path, plugin.watch.min_bytes, plugin.watch
-        )
+        workers.register(config, churn.BACKEND, plugin.path, plugin.floor, plugin.watch)
 
 
-def _renew(watch: Survey, test: str) -> None:
-    watch.facts = churn.Recorder(watch.min_bytes)
-    watch.scope = test
-
-
-@workers.collector(churn.BACKEND)
-def child(spec: dict, held):
-    """A worker's survey (`pysayme.workers`)."""
-    held = held if isinstance(held, Survey) else None
-    return workers.watched(
-        spec, held, lambda: Survey(spec["floor"]), _renew, Survey.lines
-    )
+backend.follow(churn.BACKEND, Survey, Survey)
 
 
 # -- judging ---------------------------------------------------------------------------------
