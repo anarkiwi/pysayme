@@ -622,7 +622,7 @@ class Focus:
 
 class Plugin:
     """The survey (records by function) or a focus, written at the session's end by a
-    process that ran tests (an xdist controller writes nothing: its workers ran them)."""
+    process that ran tests: an xdist controller writes nothing, its workers ran them."""
 
     def __init__(self, path: str, focus: str | None, min_bytes: int, given=None):
         self.path = path
