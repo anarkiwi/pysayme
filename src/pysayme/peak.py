@@ -621,21 +621,26 @@ class Focus:
 
 
 class Plugin:
-    """The survey (records by function) or a focus, written at the session's end."""
+    """The survey (records by function) or a focus, written at the session's end by a
+    process that ran tests: an xdist controller writes nothing, its workers ran them."""
 
     def __init__(self, path: str, focus: str | None, min_bytes: int, given=None):
         self.path = path
         self.watch = Focus(focus, given=given) if focus else Survey(min_bytes)
+        self.count = 0
 
     def pytest_sessionstart(self, session):  # pylint: disable=unused-argument
         self.watch.start()
 
     def pytest_runtest_setup(self, item):
+        self.count += 1
         self.watch.resume()
         self.watch.scope = item.nodeid
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         self.watch.stop()
+        if not self.count:
+            return
         if isinstance(self.watch, Survey):
             lines = self.watch.lines()
         else:
