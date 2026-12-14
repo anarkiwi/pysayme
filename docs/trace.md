@@ -260,9 +260,11 @@ else that shares the name) when it starts, so a second run does not double the f
 Threads are traced independently. A worker process is a fresh interpreter, so a traced
 process (with `trace-children`, the default) puts `pysayme/_child`, which holds only a
 `sitecustomize.py`, on `PYTHONPATH` and sets `REDUNDANCY_CHILD_OUTPUT`; any Python it then
-starts, including a `ProcessPoolExecutor` under the `spawn` start method, starts a trace
-before it imports the project. The child loads `pysayme/trace.py` without the rest of
-pysayme, and imports numpy and not pytest. Each child writes `output.child-<pid>` (as an
+starts, including a `ProcessPoolExecutor` under the `spawn` or `forkserver` start method
+(the default on Linux from Python 3.14), starts a trace before it imports the project. A
+process forked from a traced interpreter, as a forkserver's workers are, traces on into a
+file of its own and writes it as it exits, through `os._exit` too. The child loads
+`pysayme/trace.py` without the rest of pysayme, and imports numpy and not pytest. Each child writes `output.child-<pid>` (as an
 absolute path, whatever its working directory) every 1000 calls or 5 seconds and when it
 exits, so a worker that is killed loses little. A child does not read the `pyproject.toml`
 of its own working directory, and names functions relative to the parent's project.
