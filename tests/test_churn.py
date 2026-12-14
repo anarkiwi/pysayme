@@ -242,3 +242,29 @@ def test_only_files_in_the_roots_count_as_the_project(tmp_path, backend):
     named = {f.partition(":")[0] for f in facts.totals}
     named |= {f.partition(":")[0] for f, _, _ in facts.arrays}
     assert named <= {"pkg/core.py", "pkg/__init__.py"} and "pkg/core.py" in named, named
+
+
+def test_churn_collect_sets_each_backend_s_variables(tmp_path, monkeypatch):
+    """`cli.BACKENDS`: each backend's facts file, and a floor only where it takes one."""
+    import argparse  # pylint: disable=import-outside-toplevel
+
+    from pysayme import cli, peak  # pylint: disable=import-outside-toplevel
+
+    monkeypatch.setenv(peak.FOCUS, "left:over")
+    path = str(tmp_path / "f.jsonl")
+    floors = {}
+    for name, (module, _) in cli.BACKENDS.items():
+        a = argparse.Namespace(
+            backend=name, no_children=name == "copies", min_bytes=None, native=True,
+            keep_captures=None,
+        )  # fmt: skip
+        env, plugin = cli._backend(a, path)  # pylint: disable=protected-access
+        assert plugin == module.__name__ and env[module.ENV] == path
+        floors[name] = env.get(module.ENV + "_MIN_BYTES")
+        assert (peak.FOCUS in env) == (name != "tracemalloc")
+        assert (env.get("PYSAYME_CHURN_NATIVE") == "1") == (name == "memray")
+        assert (env.get("PYSAYME_CHILDREN") == "0") == (name == "copies")
+    assert floors == {
+        "tracemalloc": str(1 << 20), "memray": None, "arrays": "4096",
+        "probes": str(1 << 16), "process": None, "copies": None,
+    }  # fmt: skip
