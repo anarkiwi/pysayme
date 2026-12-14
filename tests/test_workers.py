@@ -6,7 +6,7 @@ import os
 import pytest
 
 from conftest import collect, write_tree
-from pysayme import churn, process, workers
+from pysayme import churn, process, trace, workers
 
 WORKERS = {
     "proj.py": """
@@ -118,7 +118,7 @@ def test_a_child_writes_once_and_a_dropped_one_never(monkeypatch, tmp_path):
     spec = {"backend": "process", "path": str(out), "floor": 0, "test": "t"}
     monkeypatch.setenv(workers.ENV, json.dumps(spec))
     monkeypatch.setattr(workers, "_RUNNING", [None])
-    monkeypatch.setattr(workers, "_finalized", lambda child: None)
+    monkeypatch.setattr(trace, "on_exit", lambda leave: None)
     workers.start_child()
     child = workers._RUNNING[0]  # pylint: disable=protected-access
     child.leave()

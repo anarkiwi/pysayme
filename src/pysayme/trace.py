@@ -870,35 +870,20 @@ class Trace:
             _monitor()
             self.patch_all(load=False)
         if self.children:
-            self._env = {
-                name: os.environ.get(name)
-                for name in (
-                    "REDUNDANCY_CHILD_OUTPUT",
-                    "REDUNDANCY_SCOPE",
-                    "REDUNDANCY_TAG",
-                    "REDUNDANCY_BASE",
-                    "PYTHONPATH",
-                    *(f"REDUNDANCY_{key.upper()}" for key in _LISTS),
-                )
-            }
             # The child reads its settings from here, not from its own working directory.
-            for key in _LISTS:
-                os.environ[f"REDUNDANCY_{key.upper()}"] = ",".join(settings()[key])
-            os.environ["REDUNDANCY_CHILD_OUTPUT"] = os.path.abspath(self.output)
-            os.environ["REDUNDANCY_SCOPE"] = self._scope
-            os.environ["REDUNDANCY_TAG"] = self._tag
-            os.environ["REDUNDANCY_BASE"] = settings()["base"]
-            ahead = os.environ.get("PYTHONPATH")
-            os.environ["PYTHONPATH"] = _CHILD + (os.pathsep + ahead if ahead else "")
+            handed = {
+                f"REDUNDANCY_{key.upper()}": ",".join(settings()[key]) for key in _LISTS
+            }
+            self._env = export(
+                {**handed, "REDUNDANCY_CHILD_OUTPUT": os.path.abspath(self.output),
+                 "REDUNDANCY_SCOPE": self._scope, "REDUNDANCY_TAG": self._tag,
+                 "REDUNDANCY_BASE": settings()["base"]}
+            )  # fmt: skip
         _warn_compiled()
         return self
 
     def __exit__(self, *_) -> None:
-        for name, value in self._env.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+        restore(self._env)
         self._env = {}
         with _LOCK:
             if self in _STACK:
@@ -1201,6 +1186,28 @@ def _warn_compiled() -> None:
 
 if os.environ.get("REDUNDANCY_NO_JIT") == "1":
     no_jit()
+
+
+def export(values: dict) -> dict:
+    """Hand the interpreters this process starts from now on the environment variables
+    `values` (name -> text), with `_CHILD` (only ``sitecustomize.py``) ahead on their
+    ``PYTHONPATH``; what each variable was, for `restore`. Tracing and a churn backend
+    following a test's workers (`pysayme.workers`) both start a child this way."""
+    saved = {name: os.environ.get(name) for name in (*values, "PYTHONPATH")}
+    os.environ.update(values)
+    ahead = saved["PYTHONPATH"]
+    if _CHILD not in (ahead or "").split(os.pathsep):
+        os.environ["PYTHONPATH"] = _CHILD + (os.pathsep + ahead if ahead else "")
+    return saved
+
+
+def restore(saved: dict) -> None:
+    """The environment variables as `export` found them."""
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 #: Keeps `multiprocessing.util.register_after_fork`'s weak reference alive.
