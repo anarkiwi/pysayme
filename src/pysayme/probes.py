@@ -390,8 +390,22 @@ class Threads:  # pylint: disable=too-few-public-methods
         return {"native": more, "python": names}
 
 
+def single_threaded() -> None:
+    """In a forked child: torch's intra-op work on this thread alone. The OpenMP team the
+    parent started (torch's, MKL's inside it) is not in the child, and a parallel region
+    there waits for it until the alarm; torch's own DataLoader workers do the same."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    try:
+        torch.set_num_threads(1)
+    except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
+
 def _child(item, target, min_bytes, write) -> None:
     signal.alarm(TIMEOUT)
+    single_threaded()
     watch = Watch(target, min_bytes)
     watch.start()
     try:

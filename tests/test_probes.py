@@ -3,6 +3,7 @@
 # pylint: disable=protected-access
 import json
 import sys
+import types
 
 import numpy as np
 import pytest
@@ -390,3 +391,15 @@ def test_threads_started_since_are_named(monkeypatch):
     assert probes.threads()[0] is None
     seen.native = None
     assert seen.since() is None
+
+
+def test_a_forked_child_runs_torch_on_one_thread(monkeypatch):
+    asked = []
+    fake = types.SimpleNamespace(set_num_threads=asked.append)
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    probes.single_threaded()
+    assert asked == [1]
+    fake.set_num_threads = None  # not callable: nothing raises
+    probes.single_threaded()
+    monkeypatch.delitem(sys.modules, "torch")
+    probes.single_threaded()
