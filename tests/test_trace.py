@@ -820,15 +820,19 @@ import worker
 if __name__ == '__main__':
     with tr.Trace(output='t.jsonl', children=True) as trace:
         trace.scope = 'the test'
-        context = multiprocessing.get_context('spawn')
+        context = multiprocessing.get_context(START)
         with ProcessPoolExecutor(2, mp_context=context) as pool:
             print(list(pool.map(worker.job, [1, 2])))
 """
 
 
-def test_a_spawned_pool_worker_is_traced(tmp_path):
+@pytest.mark.parametrize("start", ["spawn", "forkserver"])
+def test_a_spawned_pool_worker_is_traced(tmp_path, start):
+    """A ``forkserver``'s workers (3.14's default on Linux) fork from a traced
+    interpreter: each writes what it traced, though it leaves through ``os._exit``."""
     (tmp_path / "worker.py").write_text(WORKER, encoding="utf-8")
-    done = run_python(tmp_path, POOL, f"{CHILD}{os.pathsep}{tmp_path}")
+    pool = POOL.replace("START", repr(start))
+    done = run_python(tmp_path, pool, f"{CHILD}{os.pathsep}{tmp_path}")
     assert done.returncode == 0, done.stdout + done.stderr
     assert sorted(tmp_path.glob("t.jsonl.child-*"))
     data = tr.analysis([str(tmp_path / "t.jsonl")])
