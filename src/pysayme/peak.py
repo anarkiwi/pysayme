@@ -641,8 +641,7 @@ class Focus:
 
 class Plugin(backend.Plugin):
     """The survey (records by function) or a focus, written at the session's end by a
-    process that ran tests (an xdist controller writes nothing: its workers ran them).
-    """
+    process that ran tests: an xdist controller writes nothing, its workers ran them."""
 
     def __init__(self, path: str, focus: str | None, min_bytes: int, given=None):
         watch = Focus(focus, given=given) if focus else Survey(min_bytes)
