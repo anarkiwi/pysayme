@@ -36,14 +36,13 @@ from __future__ import annotations
 
 import os
 import sys
-import sysconfig
 import threading
 import tracemalloc
 import types
 
 import numpy as np
 
-from . import arraylike, churn, trace, workers
+from . import arraylike, churn, naming, trace, workers
 from .arraylike import isa
 from .churn import mb
 from .trace import SOLE as _SOLE
@@ -66,8 +65,7 @@ FRAMES = 25
 NESTED = 0.9
 #: Lines reported per focus.
 LINES = 6
-_GENERATOR = 0x20 | 0x80 | 0x100 | 0x200  # generator, coroutine, async: they suspend
-_MAIN = threading.main_thread().ident
+_MAIN = naming.MAIN
 #: Bound now: at interpreter exit a module's globals are cleared before its callbacks.
 _ident = threading.get_ident
 
@@ -107,8 +105,7 @@ def _dying(frame, value) -> int:
     The parameters never count: what the call was handed existed before it started, so it
     is no part of what the call grew, even when (a temporary, on 3.14) it dies too.
     """
-    code = frame.f_code
-    params = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+    params = naming.parameters(frame.f_code)
     out = 0
     for name, one in list(frame.f_locals.items()):
         if one is value or name in params or not isa(one, np.ndarray):
@@ -126,54 +123,14 @@ def _dying(frame, value) -> int:
 
 def _given(code, frame) -> int:
     """The bytes of the arrays a call was handed, each once."""
-    names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
     f_locals = frame.f_locals
     seen: set = set()
-    return sum(_arrays(f_locals.get(n), 0, seen) for n in names)
+    return sum(_arrays(f_locals.get(n), 0, seen) for n in naming.parameters(code))
 
 
-_STDLIB = {
-    os.path.join(os.path.realpath(sysconfig.get_paths()[k]), "")
-    for k in ("stdlib", "platstdlib")
-}
-
-
-def _site(name: str) -> str:
-    """A file named as a dependency reads it: from its package directory on, or from the
-    standard library's directory on (``ast.py``, ``email/feedparser.py``)."""
-    for marker in ("site-packages" + os.sep, "dist-packages" + os.sep):
-        if marker in name:
-            return name.split(marker, 1)[1]
-    if not os.path.isabs(name):
-        return name
-    real = os.path.realpath(name)
-    for lib in _STDLIB:
-        if real.startswith(lib):
-            return real[len(lib) :]
-    return os.path.relpath(name)
-
-
-class _Names:
-    def __init__(self):
-        self.base = trace.settings()["base"]
-        self.files: dict = {}
-
-    def project(self, filename: str) -> str:
-        """The project-relative path of a project file that is no test, else ``""``: a
-        file under ``[tool.pysayme]`` ``roots`` and in no ``exclude`` (`trace.in_scope`).
-        """
-        rel = self.files.get(filename)
-        if rel is None:
-            rel = ""
-            if trace.project_file(filename):
-                rel = trace.relative(filename, self.base)
-                rel = "" if trace.testing(rel) or not trace.in_scope(rel) else rel
-            self.files[filename] = rel
-        return rel
-
-    def line(self, filename: str, lineno: int) -> str:
-        rel = self.project(filename)
-        return f"{rel or _site(filename)}:{lineno}"
+#: How the facts name files, functions and lines (`pysayme.naming`).
+_Names = naming.Names
+_site = naming.dependency
 
 
 # -- tracemalloc, shared with the tests ----------------------------------------------------
@@ -305,12 +262,6 @@ class Survey:
         self.guard = Guard(self)
         self.tracing = True
 
-    def _func(self, code) -> str:
-        if code.co_flags & _GENERATOR or trace.accessor(code):
-            return ""
-        rel = self.names.project(code.co_filename)
-        return f"{rel}:{code.co_qualname}" if rel else ""
-
     def lost(self) -> None:
         """Tracing stopped or its traces were cleared: no open call can be measured."""
         for entry in self.stack:
@@ -329,7 +280,7 @@ class Survey:
     def started(self, code, _offset):
         if _ident() != _MAIN:
             return None
-        func = self._func(code)
+        func = self.names.watched(code)
         if not func:
             return sys.monitoring.DISABLE
         tracing = _is_tracing()
@@ -350,7 +301,7 @@ class Survey:
     def returned(self, code, _offset, value):
         if _ident() != _MAIN:
             return None
-        func = self._func(code)
+        func = self.names.watched(code)
         if not func:
             return sys.monitoring.DISABLE
         frame = _frame(1)
@@ -484,8 +435,7 @@ class Focus:
 
     # tool A: the focus function's own entry and exit
     def started(self, code, _offset):
-        rel = self.names.project(code.co_filename)
-        if not rel or f"{rel}:{code.co_qualname}" != self.func:
+        if self.names.function(code) != self.func:
             return sys.monitoring.DISABLE
         if _ident() != _MAIN:
             return None
@@ -509,8 +459,7 @@ class Focus:
         return None
 
     def returned(self, code, _offset, _value):
-        rel = self.names.project(code.co_filename)
-        if not rel or f"{rel}:{code.co_qualname}" != self.func:
+        if self.names.function(code) != self.func:
             return sys.monitoring.DISABLE
         if _ident() != _MAIN or not self.depth:
             return None
@@ -613,7 +562,7 @@ class Focus:
                     else self.names.line(deep.filename, deep.lineno)
                 )
                 live[(place, within)] = live.get((place, within), 0) + stat.size
-                keys.setdefault(place, churn.line_key(own.filename, own.lineno, place))
+                keys.setdefault(place, self.names.key(own.filename, own.lineno))
         self.pools[self.key] = {
             "func": self.func,
             "excess": excess,

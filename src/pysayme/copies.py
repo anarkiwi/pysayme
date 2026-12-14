@@ -35,9 +35,9 @@ import threading
 
 import numpy as np
 
-from . import __version__, churn, tensorcopies, trace, workers
+from . import __version__, churn, naming, tensorcopies, trace, workers
 from .arraylike import isa
-from .peak import Guard, _is_tracing, _Names, _start, _stop, _traced
+from .peak import Guard, _is_tracing, _start, _stop, _traced
 
 ENV = "PYSAYME_COPIES"
 BACKEND = "copies"
@@ -55,7 +55,7 @@ CALLABLES = {
     "numpy.array": (np.array, 1, False),
 }
 _WATCHED = {id(one): (name, at) for name, (one, at, _) in CALLABLES.items()}
-_MAIN = threading.main_thread().ident
+_MAIN = naming.MAIN
 _ident = threading.get_ident
 _frame = sys._getframe  # pylint: disable=protected-access
 #: The node types a dtype argument may be made of to be evaluated again.
@@ -218,13 +218,12 @@ class Watch(trace.Tool):
     """``CALL`` and ``C_RETURN`` at project lines, into a `Recorder`."""
 
     def __init__(self):
-        self.names = _Names()
+        self.names = naming.Names()
         self.facts = Recorder()
         self.tool = None
         self.open: list = []  # [(id(code), offset, key, held at the call, bytes)]
         self.dtypes: dict = {}  # (id(code), offset) -> the compiled dtype argument
         self.torch: dict = {}  # tensorcopies.callables(), once torch is imported
-        self.keys: dict = {}  # (filename, lineno) -> line key
         self.started = False  # whether `start` started tracemalloc
         self.guard = Guard(self)
 
@@ -251,14 +250,14 @@ class Watch(trace.Tool):
     def called(self, code, offset, function, arg0):
         if _ident() != _MAIN:
             return None
-        rel = self.names.project(code.co_filename)
-        if not rel or trace.accessor(code):
+        func = self.names.function(code)
+        if not func or trace.accessor(code):
             return sys.monitoring.DISABLE
         watched = _WATCHED.get(id(function))
         if watched is None:
             torch = self.torch.get(id(function))
             if torch is not None and torch[1] is function:
-                self._tensor(code, offset, rel, torch[0], arg0)
+                self._tensor(code, offset, func, torch[0], arg0)
             return None
         if not _is_tracing():
             return None
@@ -266,20 +265,12 @@ class Watch(trace.Tool):
         frame = _frame(1)
         source = _source(arg0)
         target = self._target(code, offset, at, frame, arg0, source)
-        key = (self._line(code, frame, rel), f"{rel}:{code.co_qualname}", name, source,
-               target, "same")  # fmt: skip
+        line = self.names.key(code.co_filename, frame.f_lineno)
+        key = (line, func, name, source, target, "same")
         self.open.append((id(code), offset, key, _traced()[0], None))
         return None
 
-    def _line(self, code, frame, rel) -> str:
-        lineno = frame.f_lineno
-        line = self.keys.get((code.co_filename, lineno))
-        if line is None:
-            line = churn.line_key(code.co_filename, lineno, f"{rel}:{lineno}")
-            self.keys[(code.co_filename, lineno)] = line
-        return line
-
-    def _tensor(self, code, offset, rel, name, arg0) -> None:
+    def _tensor(self, code, offset, func, name, arg0) -> None:
         """A torch call: what it copies, worked out now (`tensorcopies.event`), noted
         when it returns."""
         frame = _frame(2)
@@ -294,8 +285,8 @@ class Watch(trace.Tool):
             got = tensorcopies.event(name, arg0, args, keywords)
         except Exception:  # pylint: disable=broad-exception-caught
             return
-        key = (self._line(code, frame, rel), f"{rel}:{code.co_qualname}", name,
-               got["from"], got["to"], got["direction"])  # fmt: skip
+        line = self.names.key(code.co_filename, frame.f_lineno)
+        key = (line, func, name, got["from"], got["to"], got["direction"])
         self.open.append((id(code), offset, key, None, got["bytes"]))
 
     def _target(self, code, offset, at, frame, arg0, source) -> str:
