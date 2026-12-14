@@ -87,11 +87,14 @@ iterations over cores, JIT a scalar recurrence, or fix an O(n^2) pattern). See
 ```
 pysayme peak -- -n 4 tests                 # rank calls by peak memory, name the lines (advice)
 pysayme peak --facts f.jsonl -- -n 4 tests # ... and keep the facts it was judged on
+pysayme peak --floor -- -n 4 tests         # ... and say which ranked calls would lower through XLA
 pysayme churn collect --backend memray --facts f.jsonl -- -n 4 tests  # every allocation (pysayme[churn])
 pysayme churn collect --backend arrays --append --facts f.jsonl -- -n 4 tests  # returned arrays
 pysayme churn collect --backend probes --append --facts f.jsonl -- -n 4 tests  # change them, watch
 pysayme churn collect --backend process --append --facts f.jsonl -- -n 4 tests # faults, RSS, arena
 pysayme churn collect --backend copies --append --facts f.jsonl -- -n 4 tests  # copies, conversions
+pysayme churn collect --backend arrays --no-children --facts f.jsonl -- tests  # test processes only
+pysayme churn collect --backend arrays --repeat 2 --facts f.jsonl -- tests  # ... and the noise
 pysayme churn report f.jsonl --policy p.toml  # judge saved facts with your own settings
 pysayme churn diff a.jsonl b.jsonl         # per-measure deltas as JSON lines, noise marked
 pysayme churn gate a.jsonl b.jsonl         # exit 1 on a measure that grew past the policy's limits
@@ -117,6 +120,19 @@ project code returned afterwards, or the test's outcome, changed.
 mark and glibc malloc arena. `churn collect --backend copies` records the bytes numpy's
 copying and converting calls (`astype`, `copy`, `asarray`, ...) left held, and the dtypes
 they converted between, by project line.
+
+The backends read torch tensors and other array-API arrays as they read numpy's, without
+importing torch: values on the CPU only, nothing on a device copied or synchronised, and
+no device memory measured. A numba kernel's work is put down to the line that called it.
+Every backend but probes also follows the worker processes a test starts (a `DataLoader`'s,
+a `multiprocessing` pool's), spawned or forked, each writing facts of its own;
+`--no-children` measures the test processes alone. probes does not fork a test once
+threads have started since the first one, and runs torch on one thread in each child.
+`peak --floor` checks, statically,
+which ranked functions would lower through XLA (`jax.numpy` under `jit`); it measures no
+floor. `trace-memory = true` writes the arrays backend's facts beside a traced run.
+[docs/churn.md](docs/churn.md#instruments) lists every instrument, what it records and
+what it cannot see.
 
 `churn diff` compares two facts files measure by measure, as JSON lines for a CI job's own
 thresholds; `churn collect --repeat 2` records each measure's run-to-run spread, and the

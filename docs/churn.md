@@ -37,6 +37,44 @@ dtypes they converted between, by the project line that made them.
 Each file's header says, for every metric, whether its backend measures it (`exact`),
 measures part of it (`sampled`, `bounded`, `per test`), or cannot see it (`absent`).
 
+## Instruments
+
+Every instrument here measures and writes facts, or prints what it found. None of them
+fails a build: the policy (`churn report`, `churn gate`) and the trace gate judge.
+
+| Instrument | Entry point | Records | Overhead | Where it is described |
+|---|---|---|---|---|
+| peak survey (`tracemalloc`) | `pysayme peak`; `churn collect --backend tracemalloc` | `function`, `call`, `totals`, `tracemalloc` | about +80%; 6.1x on a suite whose accessors run per attribute lookup | [How the `tracemalloc` survey measures](#how-the-tracemalloc-survey-measures) |
+| peak focus | `pysayme peak` (one rerun per ranked call; `--no-focus` skips) | the lines live at the call's peak, printed | one test rerun per ranked call, a snapshot at each new high | [Commands](#commands) |
+| memray | `churn collect --backend memray` (`pysayme[churn]`) | `site`, `volume`, `test` | +30% to within noise | [How the memray backend attributes](#how-the-memray-backend-attributes) |
+| arrays | `churn collect --backend arrays`; `trace-memory = true` | `array`, `replica`, `retain`, `kernel` | 1.6x on tactira-torchsig's datasets tests | [How the arrays backend measures](#how-the-arrays-backend-measures), [Arrays beside a trace](#arrays-beside-a-trace-trace-memory) |
+| probes | `churn collect --backend probes` | `probe`, `probe_skip` | each test forked once observed and once per change; 120 s alarm a child | [How the probes backend changes arrays](#how-the-probes-backend-changes-arrays) |
+| process counters | `churn collect --backend process` | `process` (with `children_*`) | 1.7x on tactira-torchsig's datasets tests | [How the process backend counts](#how-the-process-backend-counts) |
+| copies | `churn collect --backend copies` | `copy`, `tracemalloc` | 2.7x on tactira-torchsig's `test_lora.py` | [How the copies backend sees a copy](#how-the-copies-backend-sees-a-copy) |
+| worker processes | every backend above but probes; `--no-children` turns it off | each worker's records and a `process` record with its `parent` | about 1 s of imports per spawned interpreter, then its backend's | [Worker processes](#worker-processes) |
+| run-to-run noise | `churn collect --repeat N` | `noise`, `noise_run` | N runs | [Comparing runs](#comparing-runs) |
+| deltas | `churn diff A B` | one JSON line per changed measure | none: reads two files | [Comparing runs](#comparing-runs) |
+| XLA coverage check | `pysayme peak --floor` | printed under each ranked call | imports the ranked functions' modules; runs none of them | [The XLA coverage check](#the-xla-coverage-check-peak---floor) |
+| repeated computation | `trace = true`, `pytest --pysayme-trace`, `check --trace` | the trace file | digests every traced array; see docs/trace.md | [docs/trace.md](trace.md) |
+
+What every backend can and cannot see:
+- **torch and other array libraries**: tensors and array-API arrays are recognised by type,
+  and torch is never imported by pysayme. Values are read on the CPU only; an array on a
+  device is recorded by dtype, shape and device, never copied or synchronised (`values:
+  "skipped: device"`). No backend measures device memory, and `tracemalloc` cannot see
+  torch's CPU allocator either: only memray sees a CPU tensor's buffer. See
+  [What a backend reads of a value](#what-a-backend-reads-of-a-value) and
+  [Other libraries' arrays](#how-the-arrays-backend-measures).
+- **numba**: a compiled kernel runs no Python, so nothing inside it is seen. The arrays
+  backend puts what a project function returns after calling one down to that function,
+  with a `kernel` field and a `kernel` record for the calling line.
+- **Worker processes**: followed while they exit normally; see
+  [Worker processes](#worker-processes) for what is lost.
+- **Forking**: the probes backend forks each test, and does not when threads were started
+  since the first test ran (`probe_skip`, `why: "threads"`), as a fork with a live thread
+  pool deadlocks. A forked child with torch imported runs torch on one thread
+  (`torch.set_num_threads(1)`), as the OpenMP team the parent started is not in it.
+
 ## Commands
 
 ```bash
@@ -44,6 +82,9 @@ pysayme peak -- -n 4 tests                        # rank calls by peak, name the
 ```
 ```bash
 pysayme peak --facts f.jsonl -- -n 4 tests        # ... and keep the facts
+```
+```bash
+pysayme peak --floor -- -n 4 tests                # ... and say which would lower through XLA
 ```
 ```bash
 pysayme churn collect --backend memray --facts f.jsonl -- -n 4 tests
@@ -716,8 +757,45 @@ The ratios separate two kinds of high volume:
 Ranked by `outlived`, `matched.py:103` left 1.8 GB alive past its tests, none of it freed,
 which reads as a cache with no bound.
 
-## Not built
+### tactira-torchsig
 
+A torch and numba suite: 7 984 tests, `-n 4 --dist loadfile`, plain pytest 577 s, CPU only.
+
+| Pass | Wall time | Facts |
+|---|---|---|
+| `peak`, the survey | 58 min 36 s (6.1x) | 17 MB; the same 25 environment failures as plain pytest |
+| `peak`, each focus rerun | 10 to 40 min | the lines live at the peak; 5 reruns took the next hour |
+| `copies`, `tests/test_lora.py` | 54 s (plain 20 s) | 85 copy sites; numpy's and torch's calls |
+| `probes`, the two resident test files | 561 s (plain 334 s) | 117 probes of 66 functions; the 26 CUDA tests skipped, none died |
+| `arrays`, `tests/datasets` | 182 s (plain 114 s) | 97 array records; 56 worker processes (48 spawned, 8 forked) |
+| `process`, `tests/datasets` | 193 s (plain 114 s) | 55 worker processes; the largest child 1 GB resident |
+
+The survey's cost is its input count at each project call: a metadata accessor that runs
+on every attribute lookup walks its object's fields each time. A focus rerun of a test
+that calls the focused function thousands of times takes a `tracemalloc` snapshot in each
+call; `--no-focus` skips the reruns.
+
+## Not built yet
+
+- **`--backend ops` (step 1):** a `TorchDispatchMode` that records, per project line, the
+  aten ops run; each host/device crossing, with a content hash of what crossed (so a tensor
+  sent twice shows); the syncs a line forces (`aten::_local_scalar_dense`: `.item()`,
+  `bool(t)`, printing); `float64` on a device; and device outputs never read.
+- **`--backend cuda` (step 2):** `torch.profiler` (CUPTI) per test and line: kernel counts
+  and times, memcpy in each direction, the time spent waiting on syncs, idle gaps between
+  kernels, and cuFFT's plan cache (hits, misses, size).
+- **JAX and XLA (step 3):** compile events and their causes, `jax.transfer_guard` logs of
+  implicit transfers, `memory_analysis()` and `cost_analysis()` of each compiled
+  function, and torch dynamo's graph breaks and recompiles.
+- **The XLA floor itself:** `peak --floor` checks which functions would lower; nothing
+  lowers them or reads XLA's temporary bytes.
 - **`churn export`:** pprof, with `alloc_space`, `alloc_objects`, `peak_space` and
   `kept_space` sample types, for `pprof`, speedscope or Pyroscope.
-- **Device memory:** CuPy and JAX arrays, and the memory pools they keep.
+- **Device memory:** CuPy and JAX arrays, torch's CUDA caching allocator, and the memory
+  pools they keep.
+
+Judgements built on the prototype branch and not in this release, as they decide rather
+than measure: the static memory checks (`pysayme memory`: `COPY`, `FRESH`, `ROUNDTRIP`,
+`CHAIN`, `WIDEN`), `pysayme sensitivity` (the probes backend as a gate), the report notes
+of `peak` and `churn report`, the trace gate judging `trace-memory` facts with
+`trace-retain-ratio`, and the policy's structural and alphabet narrowing verdicts.
