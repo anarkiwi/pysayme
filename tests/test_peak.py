@@ -415,3 +415,24 @@ def test_floor_says_which_ranked_functions_would_lower_through_xla(project):
     assert done.returncode == 0, done.stdout + done.stderr
     assert "XLA floor: lowers" in done.stdout, done.stdout
     assert "ranked functions would lower through XLA" in done.stdout
+
+
+def test_an_xdist_controller_writes_no_survey(tmp_path):
+    """A process that ran no test (an xdist controller) writes no ``run`` header: before,
+    every ``-n`` run of the survey counted one process more than ran tests."""
+    out = tmp_path / "f.jsonl"
+    plugin = peak.Plugin(str(out), None, 1 << 20)
+    plugin.pytest_sessionstart(None)
+    plugin.pytest_sessionfinish(None)
+    assert not out.exists()
+
+    class Item:  # pylint: disable=too-few-public-methods
+        """A test, as the plugin's hooks see it."""
+
+        nodeid = "t.py::test"
+
+    plugin = peak.Plugin(str(out), None, 1 << 20)
+    plugin.pytest_sessionstart(None)
+    plugin.pytest_runtest_setup(Item())
+    plugin.pytest_sessionfinish(None)
+    assert [one["kind"] for one in churn.read_records(out)] == ["run"]
