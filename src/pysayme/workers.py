@@ -6,8 +6,9 @@ pool, a ``ProcessPoolExecutor``, a ``subprocess`` running Python.
 
 - **Spawned** (a new interpreter: the ``spawn`` and ``forkserver`` start methods, a
   ``subprocess``): during each test ``PYSAYME_CHILD`` holds the backend, the facts file and
-  the test, and ``PYTHONPATH`` starts with ``pysayme/_child``, whose ``sitecustomize.py``
-  calls `start_child` before the child imports anything else. The child runs the backend
+  the test, and ``PYTHONPATH`` starts with ``pysayme/_child`` (`trace.export`, as a traced
+  run hands its children theirs), whose ``sitecustomize.py`` calls `start_child` before
+  the child imports anything else. The child runs the backend
   for its whole life.
 - **Forked**: ``os.register_at_fork`` starts the child's collection in the child, from
   the parent's watch as it was at the fork (its tool id, its tracemalloc traces), with

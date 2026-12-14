@@ -360,7 +360,7 @@ def _peak(a):
                     peak.__name__, [*flags, "-q", row["test"]], run_env,
                     capture_output=True,
                 )  # fmt: skip
-                got = peak.read(out)
+                got = churn.read_records(out)
                 focus = got[0] if got else None
             print("\n".join(peak.report(row, focus)))
             if row["func"] in lowers:
