@@ -151,7 +151,7 @@ class Survey:
     policy's (`pysayme.policy`)."""
 
     def __init__(self, min_bytes=MIN_BYTES):
-        self.names = _Names()
+        self.names = naming.Names()
         self.min_bytes = min_bytes
         # [func, frame id, entry, inner, in, within, valid, modules at entry]
         self.stack: list = []
@@ -299,7 +299,7 @@ class Focus:
 
     def __init__(self, func: str, min_bytes=BLOCK, given: int | None = None):
         self.func = func
-        self.names = _Names()
+        self.names = naming.Names()
         self.min_bytes = min_bytes
         self.given = given  # the input size the survey ranked, if it said
         self.depth = 0
