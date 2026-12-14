@@ -196,7 +196,9 @@ code (a `tests/` directory, `test_*.py`, `conftest.py`) is still told apart, as 
 whether or not a root names it. Anything else, such as `scripts/` outside the roots or a
 module a test writes under `/tmp`, is a dependency: its frames are not watched, and its
 allocations are charged to the project line that called into it. `PYSAYME_ROOTS` and
-`PYSAYME_EXCLUDE` (joined by `os.pathsep`) override the table.
+`PYSAYME_EXCLUDE` (joined by `os.pathsep`) override the table. Every backend names files,
+functions (`path:qualname`) and lines (`path:lineno#hash`) through one `pysayme.naming`,
+so facts from two backends join on the same keys.
 
 ### What a backend reads of a value
 

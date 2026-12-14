@@ -46,7 +46,7 @@ import numpy as np
 import pytest
 from _pytest.runner import runtestprotocol
 
-from . import __version__, arraylike, churn, trace
+from . import __version__, arraylike, churn, naming, trace
 from .arraylike import isa
 from .arrays import returned
 
@@ -272,18 +272,12 @@ class Watch(trace.Tool):
         self.candidates: dict = {}
         self.applied = 0
         self.tool = None
-        self.files: dict = {}
-        self.base = trace.settings()["base"]
+        self.names = naming.Names()
 
     def name(self, code) -> str:
-        rel = self.files.get(code.co_filename)
-        if rel is None:
-            rel = ""
-            if trace.project_file(code.co_filename):
-                rel = trace.relative(code.co_filename, self.base)
-                rel = rel if trace.in_scope(rel) else ""
-            self.files[code.co_filename] = rel
-        return rel
+        """The project-relative path of `code`'s file, test code included
+        (`naming.Names.scoped`)."""
+        return self.names.scoped(code.co_filename)
 
     def returned(self, code, _offset, value):
         try:
@@ -346,9 +340,8 @@ def _hosted(value) -> list:
 def _own(frame, code, value) -> bool:
     """Whether `value` is the function's own: writeable, and no argument shares its
     memory."""
-    names = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
     f_locals = frame.f_locals
-    given = [arraylike.host(f_locals.get(n)) for n in names]
+    given = [arraylike.host(f_locals.get(n)) for n in naming.parameters(code)]
     given = [one for one in given if one is not None]
     return value.flags.writeable and not any(
         np.may_share_memory(value, one) for one in given

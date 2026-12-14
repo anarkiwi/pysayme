@@ -47,9 +47,8 @@ import weakref
 
 import numpy as np
 
-from . import __version__, arraylike, churn, trace, workers
+from . import __version__, arraylike, churn, naming, trace, workers
 from .arraylike import isa
-from .peak import _Names
 
 ENV = "PYSAYME_ARRAYS"
 BACKEND = "arrays"
@@ -72,9 +71,7 @@ SIZES = 32
 SAMPLE = 1024
 #: Integer dtypes tried, narrowest first.
 _INTS = (np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32)
-_GENERATOR = 0x20 | 0x80 | 0x100 | 0x200
-_VARARGS, _VARKEYWORDS = 0x04, 0x08  # inspect.CO_VARARGS, inspect.CO_VARKEYWORDS
-_MAIN = threading.main_thread().ident
+_MAIN = naming.MAIN
 _ident = threading.get_ident
 EXACTNESS = churn.exactness(
     {
@@ -233,11 +230,9 @@ def returned(value) -> list:
 def handed(frame, code) -> set:
     """The dtypes (as ``dtype.str``) of the arrays a returning frame was handed: its
     arguments, and the arrays in a list, tuple or dict argument."""
-    count = code.co_argcount + code.co_kwonlyargcount
-    count += bool(code.co_flags & _VARARGS) + bool(code.co_flags & _VARKEYWORDS)
     seen = set()
     f_locals = frame.f_locals
-    for name in code.co_varnames[:count]:
+    for name in naming.parameters(code, packed=True):
         value = f_locals.get(name)
         if type(value) is dict:  # pylint: disable=unidiomatic-typecheck
             parts = value.values()
@@ -548,7 +543,7 @@ class Watch(trace.Tool):
     """``PY_RETURN`` of project functions, on the main thread, into a `Recorder`."""
 
     def __init__(self, floor: int = MIN_BYTES):
-        self.names = _Names()
+        self.names = naming.Names()
         self.facts = Recorder(floor)
         self.tool = None
         self.busy = False
@@ -561,17 +556,16 @@ class Watch(trace.Tool):
         kernel = self.kernel(function)
         if kernel is None or trace.accessor(code):
             return sys.monitoring.DISABLE
-        rel = self.names.project(code.co_filename)
-        if not rel:
+        func = self.names.function(code)
+        if not func:
             return sys.monitoring.DISABLE
         if self.busy or _ident() != _MAIN:
             return None
         frame = sys._getframe(1)  # pylint: disable=protected-access
         self.calling.setdefault(id(frame), set()).add(kernel)
-        line = churn.line_key(
-            code.co_filename, frame.f_lineno, f"{rel}:{frame.f_lineno}"
+        self.facts.kernel(
+            self.names.key(code.co_filename, frame.f_lineno), func, kernel
         )
-        self.facts.kernel(line, f"{rel}:{code.co_qualname}", kernel)
         return None
 
     def kernel(self, function) -> str | None:
@@ -588,10 +582,8 @@ class Watch(trace.Tool):
         return f"{rel}:{code.co_qualname}"
 
     def returned(self, code, _offset, value):
-        if code.co_flags & _GENERATOR or trace.accessor(code):
-            return sys.monitoring.DISABLE
-        rel = self.names.project(code.co_filename)
-        if not rel:
+        func = self.names.watched(code)
+        if not func:
             return sys.monitoring.DISABLE
         if self.busy or _ident() != _MAIN:
             return None
@@ -602,7 +594,7 @@ class Watch(trace.Tool):
             kernels = self.calling.pop(id(frame), ()) if self.calling else ()
             del frame
             with trace.paused():  # a running trace records none of the measuring
-                self.facts.add(f"{rel}:{code.co_qualname}", value, given, kernels)
+                self.facts.add(func, value, given, kernels)
         except Exception:  # pylint: disable=broad-exception-caught
             pass  # a watch is never the reason a test fails
         finally:

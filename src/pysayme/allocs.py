@@ -49,8 +49,7 @@ from pathlib import Path
 
 import pytest
 
-from . import __version__, churn, trace, workers
-from .peak import _Names, _site
+from . import __version__, churn, naming, trace, workers
 
 ENV = "PYSAYME_CHURN"
 KEEP = ENV + "_KEEP"
@@ -131,7 +130,7 @@ class _Stacks:
     """What a stack is charged to, resolved once per memray stack id. Stack ids are a
     capture's own: `forget` between captures."""
 
-    def __init__(self, names: _Names):
+    def __init__(self, names: naming.Names):
         self.names = names
         self.defs = _Defs()
         self.ids: dict = {}
@@ -160,11 +159,11 @@ class _Stacks:
         if not project:
             return ("(test)" if tested else "(other)", "", "", ())
         function, filename, lineno, rel = project[0]
-        site = churn.line_key(filename, lineno, f"{rel}:{lineno}")
+        site = self.names.key(filename, lineno)
         innermost = frames[0] if frames else None
         within = ""
         if innermost is not None and not self.names.project(innermost[1]):
-            within = f"{_site(innermost[1])}:{innermost[2]}"
+            within = f"{naming.dependency(innermost[1])}:{innermost[2]}"
         funcs = []
         for function, filename, lineno, rel in project:
             func = f"{rel}:{self.defs.qualname(filename, lineno, function)}"
@@ -187,8 +186,8 @@ def _site_entry() -> dict:
 class Folder:
     """The facts of a process's tests, folded one capture at a time."""
 
-    def __init__(self, names: _Names | None = None):
-        self.stacks = _Stacks(names or _Names())
+    def __init__(self, names: naming.Names | None = None):
+        self.stacks = _Stacks(names or naming.Names())
         self.sites: dict = {}
         self.funcs: dict = defaultdict(lambda: [0, 0, 0, 0])  # self, n, incl, n
         self.tests: list = []
