@@ -42,7 +42,7 @@ import types
 
 import numpy as np
 
-from . import arraylike, backend, churn, naming, trace, workers
+from . import arraylike, backend, churn, guard, naming, trace, workers
 from .arraylike import isa
 from .churn import mb
 from .trace import SOLE as _SOLE
@@ -133,111 +133,10 @@ _Names = naming.Names
 _site = naming.dependency
 
 
-# -- tracemalloc, shared with the tests ----------------------------------------------------
-
-#: The module's own functions, bound before a test can replace or wrap them.
-_start, _stop = tracemalloc.start, tracemalloc.stop
-_clear, _reset_peak = tracemalloc.clear_traces, tracemalloc.reset_peak
-_is_tracing, _traced = tracemalloc.is_tracing, tracemalloc.get_traced_memory
-
-
-class Guard:
-    """``tracemalloc`` while a watch traces, for the tests that use it themselves. Every
-    watch that keeps ``tracemalloc`` running (the peak survey and focus, the copies backend)
-    installs one.
-
-    - ``start()`` while tracing does not restart it (as in CPython), and the matching
-      ``stop()`` keeps tracing: the test measured, and the watch goes on. In between, the
-      test sees its own numbers: ``get_traced_memory()`` is counted from the ``start()``
-      (``current`` less what was traced then, ``peak`` the most held since, every peak the
-      watch reset on its way included), as a ``start()`` of its own would have counted.
-    - ``reset_peak()`` first folds the peak into the watch's open calls.
-    - A ``stop()`` of tracing the test did not start, or ``clear_traces()``, ends it: the
-      watch drops the calls open at the time, and tracing restarts at the next test.
-
-    Each is noted against the test (`touched`), so a report can say which tests' numbers
-    are partial. A stop the guard did not see (a name bound before it was installed) is
-    found at the next project call and noted as ``stopped``. The watch resets the peak
-    through `reset`, so the test's peak keeps what each reset dropped."""
-
-    NAMES = ("start", "stop", "clear_traces", "reset_peak", "get_traced_memory")
-
-    def __init__(self, watch):
-        self.watch = watch
-        self.nested = 0
-        self.base = self.high = 0  # traced at the test's start(), and its peak since
-        self.touched: dict = {}
-        self.held: dict = {}
-
-    def note(self, what: str) -> None:
-        self.touched.setdefault(self.watch.scope, set()).add(what)
-
-    def reset(self, peak=None) -> None:
-        """Reset the peak for the watch: a test measuring keeps `peak` (read now if
-        None) as its own."""
-        if self.nested:
-            self.high = max(self.high, _traced()[1] if peak is None else peak)
-        _reset_peak()
-
-    def start(self, nframe: int = 1):
-        if _is_tracing():
-            if not self.nested:
-                self.watch.fold()
-                _reset_peak()
-                self.base = self.high = _traced()[0]
-            self.nested += 1
-            self.note("start (already tracing)")
-            return None
-        return _start(nframe)
-
-    def stop(self):
-        if self.nested:
-            self.nested -= 1
-            self.note("stop (kept tracing)")
-            return None
-        self.note("stop")
-        self.watch.lost()
-        return _stop()
-
-    def clear_traces(self):
-        self.note("clear_traces")
-        self.watch.lost()
-        if self.nested:
-            self.base = self.high = 0
-        return _clear()
-
-    def reset_peak(self):
-        self.note("reset_peak (folded)")
-        self.watch.fold()
-        _reset_peak()
-        if self.nested:
-            self.high = _traced()[0]
-
-    def get_traced_memory(self):
-        current, peak = _traced()
-        if not self.nested:
-            return current, peak
-        return max(current - self.base, 0), max(peak, self.high) - self.base
-
-    def resume(self) -> None:
-        """Between tests: a test's unmatched ``start()`` is forgotten."""
-        self.nested = 0
-
-    def install(self) -> None:
-        for name in self.NAMES:
-            self.held[name] = getattr(tracemalloc, name)
-            setattr(tracemalloc, name, getattr(self, name))
-
-    def uninstall(self) -> None:
-        for name, was in self.held.items():
-            setattr(tracemalloc, name, was)
-        self.held = {}
-
-    def lines(self) -> list[dict]:
-        return [
-            {"kind": "tracemalloc", "test": test, "did": sorted(did)}
-            for test, did in sorted(self.touched.items())
-        ]
+#: ``tracemalloc``'s own functions (`pysayme.guard`), bound before a test can replace them.
+_start, _stop = guard.start_tracing, guard.stop_tracing
+_is_tracing, _traced = guard.is_tracing, guard.traced
+Guard = guard.Guard
 
 
 # -- the survey ------------------------------------------------------------------------------
@@ -370,9 +269,7 @@ class Survey:
 
     def resume(self) -> None:
         """Between tests: tracing a test stopped starts again."""
-        self.guard.resume()
-        if not _is_tracing():
-            _start(1)
+        self.guard.resume(1)
         self.tracing = True
 
     def begin(self, test: str) -> None:
@@ -616,9 +513,7 @@ class Focus:
         return True
 
     def resume(self) -> None:
-        self.guard.resume()
-        if not _is_tracing():
-            _start(FRAMES)
+        self.guard.resume(FRAMES)
 
     def begin(self, test: str) -> None:
         self.resume()
