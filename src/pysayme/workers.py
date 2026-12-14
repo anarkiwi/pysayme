@@ -27,14 +27,12 @@ and resident memory over its life (`pysayme.process`). A child that ends through
 
 from __future__ import annotations
 
-import atexit
 import importlib
 import json
-import multiprocessing.util
 import os
 import sys
 
-from . import __version__, churn
+from . import __version__, churn, trace
 
 ENV = "PYSAYME_CHILD"
 #: ``0`` follows no worker process.
@@ -47,7 +45,6 @@ BACKENDS = {
 #: backend -> ``collect(spec, held)``: what the backend's module collects in a child, given
 #: the watch a fork inherited (else None): a callable that stops and gives the records.
 COLLECTORS: dict = {}
-_CHILD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_child")
 
 #: In a test's process: (the spec a child is given, the backend's watch) while a test runs.
 _HELD: list = [None]
@@ -90,11 +87,7 @@ class Follow:
     ):  # pylint: disable=unused-argument
         """Before the test's setup: its children are told who they work for."""
         spec = {**self.spec, "test": nodeid}
-        self.saved = {name: os.environ.get(name) for name in (ENV, "PYTHONPATH")}
-        os.environ[ENV] = json.dumps(spec)
-        ahead = self.saved["PYTHONPATH"]
-        if _CHILD not in (ahead or "").split(os.pathsep):
-            os.environ["PYTHONPATH"] = _CHILD + (os.pathsep + ahead if ahead else "")
+        self.saved = trace.export({ENV: json.dumps(spec)})
         _HELD[0] = (spec, self.held)
 
     def pytest_runtest_logfinish(
@@ -102,11 +95,7 @@ class Follow:
     ):  # pylint: disable=unused-argument
         """After its teardown: the environment as it was."""
         _HELD[0] = None
-        for name, value in self.saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+        trace.restore(self.saved)
         self.saved = {}
 
 
@@ -165,26 +154,11 @@ class _Child:
                 print(f"pysayme.workers: not written: {bad!r}", file=sys.stderr)
 
 
-#: Keeps `multiprocessing.util.register_after_fork`'s weak reference alive.
-_ANCHOR = type("_Anchor", (), {})()
-
-
-def _finalized(child: _Child) -> None:
-    """`child` writes as the process ends: at exit, and as a ``multiprocessing`` worker's
-    finalizers run (it leaves through ``os._exit``). A worker's bootstrap clears the
-    finalizers it inherited, then runs the after-fork hooks: the hook adds it again."""
-    atexit.register(child.leave)
-    multiprocessing.util.Finalize(None, child.leave, exitpriority=100)
-    multiprocessing.util.register_after_fork(
-        _ANCHOR,
-        lambda _: multiprocessing.util.Finalize(None, child.leave, exitpriority=100),
-    )
-
-
 def _begin(spec: dict, how: str, held=None) -> None:
+    """Collect in this process, writing as it ends (`trace.on_exit`)."""
     child = _Child(spec, how, held)
     _RUNNING[0] = child
-    _finalized(child)
+    trace.on_exit(child.leave)
 
 
 def start_child() -> None:
