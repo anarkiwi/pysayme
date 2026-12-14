@@ -294,6 +294,44 @@ def test_torch_tensors_under_the_backends(tmp_path, backend):
         assert {r["func"] for r in facts.probes} >= {"proj.py:wide"}, facts.skipped
 
 
+POOLED = {
+    "proj.py": """
+        import torch
+
+        # torch's OpenMP team starts here, at collection, before any test is forked.
+        torch.fft.fft(torch.ones(1 << 16, dtype=torch.complex128))
+
+
+        def spectrum(n):
+            return torch.fft.fft(torch.ones(n, dtype=torch.complex128)).abs()
+
+
+        def dc(n):
+            return float(spectrum(n)[0])
+    """,
+    "tests/test_proj.py": """
+        from proj import dc
+
+
+        def test_dc():
+            assert dc(1 << 16) == float(1 << 16)
+    """,
+}
+
+
+def test_a_forked_test_runs_torch_whose_thread_team_the_parent_started(tmp_path):
+    torch = pytest.importorskip("torch")
+    if torch.get_num_threads() < 2:
+        pytest.skip("torch runs on one thread here: no team to lose in a fork")
+    write_tree(tmp_path, POOLED)
+    facts = collect(
+        tmp_path, tmp_path / "f.jsonl", "--backend", "probes", "--min-bytes", "1024",
+        passed=True,
+    )  # fmt: skip
+    assert not facts.skipped, facts.skipped  # no child waited on a team it lacks
+    assert {r["func"] for r in facts.probes} == {"proj.py:spectrum"}
+
+
 NUMBA = {
     "proj.py": """
         import numpy as np

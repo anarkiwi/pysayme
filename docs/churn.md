@@ -348,6 +348,14 @@ native ones (`/proc/self/task`). If any was started since, the test is not forke
 running before the first test and do not stop a probe. A suite whose first torch test
 starts torch's pool is probed up to that test only.
 
+Threads already running at the first test are not compared, and torch's OpenMP team is
+often one of them: a test module that runs a tensor operation as it is imported starts
+it during collection. A forked child has none of the team's threads, and its first
+parallel region would wait for them until the alarm ends it (`died`). So in a child,
+with torch imported, `torch.set_num_threads(1)` runs before the test, as torch's own
+`DataLoader` workers do: torch's (and MKL's) work runs on the child's one thread, in
+every child of the test alike.
+
 Up to six candidates a test, the largest first, each in at most two tests, are probed. A
 second observed run finds the functions whose digests differ run to run; they are left
 out of every comparison, and a test whose returns come in another order is not probed.
