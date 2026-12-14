@@ -136,7 +136,7 @@ def _churn(sub):
     )
     g.add_argument(
         "--backend",
-        choices=("tracemalloc", "memray", "arrays", "probes", "process", "copies"),
+        choices=tuple(BACKENDS),
         default="tracemalloc",
         help="tracemalloc: each call's peak (the peak survey); memray: every "
         "allocation's volume and lifetime, by line (needs pysayme[churn]); arrays: "
@@ -329,7 +329,6 @@ def _policy(a) -> policy.Policy:
 
 def _peak(a):
     rules = _policy(a)
-    base = [sys.executable, "-m", "pytest", "-p", "pysayme.peak"]
     with tempfile.TemporaryDirectory() as tmp:
         survey = a.facts or os.path.join(tmp, "survey.jsonl")
         if a.facts and os.path.exists(a.facts):
@@ -340,7 +339,7 @@ def _peak(a):
             peak.ENV + "_MIN_BYTES": str(rules.min_bytes),
         }
         env.pop(peak.FOCUS, None)
-        subprocess.run(base + list(a.pytest_args), env=env, check=False)
+        _pytest(peak.__name__, a.pytest_args, env)
         facts = churn.load(survey)
         rows = policy.ranked(facts, rules)
         flags = _flags(a.pytest_args)
@@ -357,12 +356,10 @@ def _peak(a):
                     peak.FOCUS: row["func"],
                     peak.GIVEN: str(row["given"]),
                 }
-                subprocess.run(
-                    base + flags + ["-q", row["test"]],
-                    env=run_env,
-                    check=False,
+                _pytest(
+                    peak.__name__, [*flags, "-q", row["test"]], run_env,
                     capture_output=True,
-                )
+                )  # fmt: skip
                 got = peak.read(out)
                 focus = got[0] if got else None
             print("\n".join(peak.report(row, focus)))
@@ -398,31 +395,41 @@ def _churn_cmd(a):
     }.get(a.verb, _churn_report)(a)  # fmt: skip
 
 
+#: ``churn collect --backend``: name -> (the module that runs it, the floor its
+#: ``<ENV>_MIN_BYTES`` defaults to, None for a backend that takes no floor).
+BACKENDS = {
+    "tracemalloc": (peak, policy.MIN_BYTES), "memray": (allocs, None),
+    "arrays": (arrays, arrays.MIN_BYTES), "probes": (probes, probes.MIN_BYTES),
+    "process": (process, None), "copies": (copies, None),
+}  # fmt: skip
+
+
+def _pytest(plugin: str, args, env: dict, **kwargs):
+    """Run pytest with the pysayme `plugin` module loaded, in a process of its own."""
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", plugin, *args],
+        env=env,
+        check=False,
+        **kwargs,
+    )
+
+
 def _backend(a, path):
     """The environment and plugin that run backend `a.backend` into the facts at `path`."""
-    env = {**os.environ}
-    path = os.path.abspath(path)
+    module, floor = BACKENDS[a.backend]
+    env = {**os.environ, module.ENV: os.path.abspath(path)}
     if a.no_children:
         env[workers.FOLLOW] = "0"
-    if a.backend == "memray":
-        env[allocs.ENV] = path
+    if floor is not None:
+        low = floor if a.min_bytes is None else a.min_bytes
+        env[module.ENV + "_MIN_BYTES"] = str(low)
+    if module is peak:  # the survey, never a focus
+        env.pop(peak.FOCUS, None)
+    if module is allocs:
         if a.native:
             env[allocs.NATIVE] = "1"
         if a.keep_captures:
             env[allocs.KEEP] = os.path.abspath(a.keep_captures)
-        return env, allocs.__name__
-    if a.backend in ("process", "copies"):
-        module = process if a.backend == "process" else copies
-        env[module.ENV] = path
-        return env, module.__name__
-    module = {"arrays": arrays, "probes": probes}.get(a.backend)
-    if module is not None:
-        floor = module.MIN_BYTES
-    else:  # tracemalloc: the peak survey
-        module, floor = peak, policy.MIN_BYTES
-        env.pop(peak.FOCUS, None)
-    env[module.ENV] = path
-    env[module.ENV + "_MIN_BYTES"] = str(floor if a.min_bytes is None else a.min_bytes)
     return env, module.__name__
 
 
@@ -439,11 +446,7 @@ def _churn_collect(a):
         ]  # fmt: skip
         for path in paths:
             env, plugin = _backend(a, path)
-            done = subprocess.run(
-                [sys.executable, "-m", "pytest", "-p", plugin, *a.pytest_args],
-                env=env,
-                check=False,
-            )
+            done = _pytest(plugin, a.pytest_args, env)
         if repeat > 1:
             runs = [churn.load(path) for path in paths]
             with open(paths[0], encoding="utf-8") as first:
