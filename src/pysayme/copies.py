@@ -37,7 +37,7 @@ import numpy as np
 
 from . import __version__, backend, churn, naming, tensorcopies, trace
 from .arraylike import isa
-from .peak import Guard, _is_tracing, _start, _stop, _traced
+from .guard import Guard, is_tracing, start_tracing, stop_tracing, traced
 
 ENV = "PYSAYME_COPIES"
 BACKEND = "copies"
@@ -240,12 +240,10 @@ class Watch(trace.Tool):
 
     def resume(self) -> None:
         """Between tests: tracing a test stopped starts again, and no call is open."""
-        self.guard.resume()
+        self.guard.resume(1)
         self.open = []
         if not self.torch:
             self.torch = tensorcopies.callables()
-        if not _is_tracing():
-            _start(1)
 
     def called(self, code, offset, function, arg0):
         if _ident() != _MAIN:
@@ -259,7 +257,7 @@ class Watch(trace.Tool):
             if torch is not None and torch[1] is function:
                 self._tensor(code, offset, func, torch[0], arg0)
             return None
-        if not _is_tracing():
+        if not is_tracing():
             return None
         name, at = watched
         frame = _frame(1)
@@ -267,7 +265,7 @@ class Watch(trace.Tool):
         target = self._target(code, offset, at, frame, arg0, source)
         line = self.names.key(code.co_filename, frame.f_lineno)
         key = (line, func, name, source, target, "same")
-        self.open.append((id(code), offset, key, _traced()[0], None))
+        self.open.append((id(code), offset, key, traced()[0], None))
         return None
 
     def _tensor(self, code, offset, func, name, arg0) -> None:
@@ -313,8 +311,8 @@ class Watch(trace.Tool):
         self.open.pop()
         if held is None:
             self.facts.add(key, size)
-        elif _is_tracing():
-            self.facts.add(key, _traced()[0] - held)
+        elif is_tracing():
+            self.facts.add(key, traced()[0] - held)
         return None
 
     def raised(self, code, offset, _function, _arg0):
@@ -322,9 +320,9 @@ class Watch(trace.Tool):
             self.open.pop()
 
     def start(self) -> bool:
-        self.started = not _is_tracing()
+        self.started = not is_tracing()
         if self.started:
-            _start(1)
+            start_tracing(1)
         self.guard.install()
         self.torch = tensorcopies.callables()
         events = sys.monitoring.events
@@ -339,8 +337,8 @@ class Watch(trace.Tool):
         """Give the tool id back, and stop ``tracemalloc`` if `start` started it."""
         super().stop()
         self.guard.uninstall()
-        if self.started and _is_tracing():
-            _stop()
+        if self.started and is_tracing():
+            stop_tracing()
         self.started = False
 
     def begin(self, test: str) -> None:
