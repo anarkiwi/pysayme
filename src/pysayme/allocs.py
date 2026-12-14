@@ -56,8 +56,8 @@ ENV = "PYSAYME_CHURN"
 KEEP = ENV + "_KEEP"
 NATIVE = ENV + "_NATIVE"
 BACKEND = "memray"
-#: Tests kept per site, by volume; the rest are summed under ``"..."``.
-TESTS = 8
+#: Tests kept per site, by volume; the rest are summed under ``"..."`` (`churn.top_tests`).
+TESTS = churn.TESTS
 #: Frames read from each stack.
 DEPTH = 64
 EXACTNESS = churn.exactness(
@@ -75,12 +75,10 @@ FLOOR = "malloc and mmap calls; pymalloc's small objects only as its arenas"
 
 
 def header(tool: str) -> dict:
-    return {
-        "kind": "run", "schema": churn.SCHEMA, "tool": tool, "versions": churn.versions(),
-        "backend": BACKEND, "floor": 0, "sees": FLOOR, "caps": {"tests_per_site": TESTS},
-        "exactness": EXACTNESS, "metrics": ["volume", "mapped", "allocations",
-                                            "lifetime", "outlived"],
-    }  # fmt: skip
+    return churn.run_header(
+        tool, BACKEND, 0, {"tests_per_site": TESTS}, EXACTNESS,
+        ["volume", "mapped", "allocations", "lifetime", "outlived"], sees=FLOOR,
+    )  # fmt: skip
 
 
 # -- names -----------------------------------------------------------------------------------
@@ -263,7 +261,7 @@ class Folder:
                  **{k: entry[k] for k in ("volume", "mapped", "allocations", "freed",
                                           "outlived", "outlived_allocations")},
                  "size": entry["size"].to_json(), "lifetime": entry["lifetime"].to_json(),
-                 "tests": top_tests(entry["tests"])}
+                 "tests": churn.top_tests(entry["tests"])}
             )  # fmt: skip
         for func, (own, n, incl, m) in sorted(self.funcs.items()):
             out.append(
@@ -271,16 +269,6 @@ class Folder:
                  "inclusive": incl, "inclusive_allocations": m}
             )  # fmt: skip
         return out + self.tests
-
-
-def top_tests(tests: dict) -> dict:
-    """The `TESTS` tests with the most volume, and the rest summed under ``"..."``."""
-    order = sorted(tests.items(), key=lambda t: (-t[1], t[0]))
-    out = dict(order[:TESTS])
-    rest = sum(v for _, v in order[TESTS:])
-    if rest:
-        out["..."] = out.get("...", 0) + rest
-    return out
 
 
 # -- the plugin ------------------------------------------------------------------------------
@@ -349,10 +337,8 @@ class Plugin:
             pass
 
 
-def pytest_configure(config):
-    path = os.environ.get(ENV)
-    if not path:
-        return
+def _plugin(path: str, _floor: int) -> Plugin:
+    """The plugin `churn.configure` registers: memray is needed from here on."""
     try:
         import memray  # pylint: disable=unused-import
     except ImportError as err:
@@ -362,9 +348,13 @@ def pytest_configure(config):
     keep = os.environ.get(KEEP) or None
     if keep:
         os.makedirs(keep, exist_ok=True)
-    plugin = Plugin(path, keep, bool(os.environ.get(NATIVE)))
-    config.pluginmanager.register(plugin, "pysayme-churn")
-    workers.register(config, BACKEND, path, native=plugin.native)
+    return Plugin(path, keep, bool(os.environ.get(NATIVE)))
+
+
+def pytest_configure(config):
+    plugin = churn.configure(config, ENV, 0, _plugin, "pysayme-churn")
+    if plugin is not None:
+        workers.register(config, BACKEND, plugin.path, native=plugin.native)
 
 
 class _Tracker:

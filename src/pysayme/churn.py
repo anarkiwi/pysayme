@@ -119,12 +119,38 @@ def versions() -> dict:
     return out
 
 
-def header(floor: int, tool: str) -> dict:
+def run_header(
+    tool: str, backend: str, floor: int, caps: dict, exact: dict, metrics, **extra
+) -> dict:
+    """The ``run`` record every backend's facts start with: the schema, the tool's and the
+    libraries' versions, the `backend`, its recording `floor`, any `extra` fields of the
+    backend's own, its `caps`, what it can say of each metric (`exact`, from `exactness`)
+    and the `metrics` it measures."""
     return {
         "kind": "run", "schema": SCHEMA, "tool": tool, "versions": versions(),
-        "backend": BACKEND, "floor": floor, "caps": CAPS, "exactness": EXACTNESS,
-        "metrics": list(METRICS),
+        "backend": backend, "floor": floor, **extra, "caps": caps,
+        "exactness": exact, "metrics": list(metrics),
     }  # fmt: skip
+
+
+def header(floor: int, tool: str) -> dict:
+    """The tracemalloc backend's `run_header`."""
+    return run_header(tool, BACKEND, floor, CAPS, EXACTNESS, METRICS)
+
+
+#: Tests a record keeps by size (`top_tests`); the rest are summed under ``"..."``.
+TESTS = 8
+
+
+def top_tests(tests: dict, keep: int = TESTS) -> dict:
+    """The `keep` tests with the most of what `tests` (test -> size) counts, and the rest
+    summed under ``"..."``."""
+    order = sorted(tests.items(), key=lambda t: (-t[1], t[0]))
+    out = dict(order[:keep])
+    rest = sum(v for _, v in order[keep:])
+    if rest:
+        out["..."] = out.get("...", 0) + rest
+    return out
 
 
 def append(path, lines) -> None:
@@ -138,6 +164,15 @@ def append(path, lines) -> None:
             out.flush()
         finally:
             fcntl.flock(out, fcntl.LOCK_UN)
+
+
+def read_records(path) -> list[dict]:
+    """The JSON records of a JSON Lines file, one per line; none if it cannot be read."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
 def configure(config, env: str, floor: int, plugin, name: str):
@@ -470,8 +505,7 @@ class Facts:
             got[k] += record[k]
         for k in ("size", "lifetime"):
             got[k].merge(Histogram.from_json(record[k]))
-        for test, size in record["tests"].items():
-            got["tests"][test] = got["tests"].get(test, 0) + size
+        _add_tests(got["tests"], record["tests"])
 
     def _test(self, record: dict) -> None:
         got = self.tests.get(record["test"])
@@ -517,8 +551,7 @@ class Facts:
             was = got["axes"].setdefault(axis, [0, 0])
             was[0] += seen
             was[1] += held
-        for test, size in record["tests"].items():
-            got["tests"][test] = got["tests"].get(test, 0) + size
+        _add_tests(got["tests"], record["tests"])
 
     def _replica(self, record: dict) -> None:
         key = (record["func"], record["index"], record["held"])
@@ -598,8 +631,7 @@ class Facts:
             {"line": key[0], "func": key[1], "kernel": key[2], "calls": 0, "tests": {}},
         )
         got["calls"] += record["calls"]
-        for test, calls in record["tests"].items():
-            got["tests"][test] = got["tests"].get(test, 0) + calls
+        _add_tests(got["tests"], record["tests"])
 
     def _copy(self, record: dict) -> None:
         key = tuple(record[k] for k in ("line", "func", "callable", "from", "to"))
@@ -614,8 +646,7 @@ class Facts:
         for k in ("direction", "bytes_from"):  # older facts have neither
             got[k] = _joined(got.get(k, ""), record.get(k, ""))
         got["bytes"].merge(Histogram.from_json(record["bytes"]))
-        for test, size in record["tests"].items():
-            got["tests"][test] = got["tests"].get(test, 0) + size
+        _add_tests(got["tests"], record["tests"])
 
     def copy_lines(self) -> list[dict]:
         """Per project line the copies backend saw: its function, the bytes copied and
@@ -744,6 +775,12 @@ class Facts:
         return [c for c in self.calls if func is None or c["func"] == func]
 
 
+def _add_tests(held: dict, tests: dict) -> None:
+    """Add a record's per-test counts (test -> bytes or calls) to those `held`."""
+    for test, size in tests.items():
+        held[test] = held.get(test, 0) + size
+
+
 def _most(held, new, pick):
     """`pick` of two values, either of which may be None."""
     if held is None:
@@ -787,14 +824,7 @@ def load(paths) -> Facts:
     facts = Facts()
     worker = -1
     for path in paths:
-        try:
-            text = Path(path).read_text(encoding="utf-8")
-        except OSError:
-            continue
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            record = json.loads(line)
+        for record in read_records(path):
             if record.get("kind") == "run":
                 worker += 1
             facts.add(record, max(worker, 0))

@@ -153,11 +153,9 @@ class Counters:
         )
 
     def lines(self, tool: str) -> list[dict]:
-        head = {
-            "kind": "run", "schema": churn.SCHEMA, "tool": tool,
-            "versions": churn.versions(), "backend": BACKEND, "floor": 0, "caps": {},
-            "exactness": self.exactness(), "metrics": ["faults", "rss_peak", "arena"],
-        }  # fmt: skip
+        head = churn.run_header(
+            tool, BACKEND, 0, {}, self.exactness(), ["faults", "rss_peak", "arena"]
+        )
         return [head, *self.records]
 
 

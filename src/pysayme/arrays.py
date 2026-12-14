@@ -49,7 +49,6 @@ import numpy as np
 
 from . import __version__, arraylike, churn, trace, workers
 from .arraylike import isa
-from .allocs import top_tests
 from .peak import _Names
 
 ENV = "PYSAYME_ARRAYS"
@@ -93,17 +92,14 @@ EXACTNESS = churn.exactness(
 
 
 def header(tool: str, floor: int = MIN_BYTES) -> dict:
-    return {
-        "kind": "run", "schema": churn.SCHEMA, "tool": tool,
-        "versions": churn.versions(), "backend": BACKEND, "floor": floor,
-        "caps": {"candidates": CANDIDATES, "distinct_sample": DISTINCT_SAMPLE,
-                 "distinct_max": DISTINCT_MAX, "sizes": SIZES,
-                 "retain_floor": RETAIN_FLOOR,
-                 "retain_check": CHECK, "retain_held": HELD,
-                 "kernels": "numba dispatchers are not monitored: each call is a kernel "
-                            "record at the calling line"},
-        "exactness": EXACTNESS, "metrics": ["bytes"],
+    caps = {
+        "candidates": CANDIDATES, "distinct_sample": DISTINCT_SAMPLE,
+        "distinct_max": DISTINCT_MAX, "sizes": SIZES, "retain_floor": RETAIN_FLOOR,
+        "retain_check": CHECK, "retain_held": HELD,
+        "kernels": "numba dispatchers are not monitored: each call is a kernel record at "
+                   "the calling line",
     }  # fmt: skip
+    return churn.run_header(tool, BACKEND, floor, caps, EXACTNESS, ["bytes"])
 
 
 # -- measuring one array ---------------------------------------------------------------------
@@ -522,7 +518,7 @@ class Recorder:
             row = {
                 "kind": "array", "func": func, "index": at, "dtype": dtype,
                 **{k: v for k, v in got.items() if k not in skip},
-                "bytes": got["bytes"].to_json(), "tests": top_tests(got["tests"]),
+                "bytes": got["bytes"].to_json(), "tests": churn.top_tests(got["tests"]),
                 "device": ",".join(sorted(got["devices"])),
             }  # fmt: skip
             if got["values"]:
@@ -533,7 +529,7 @@ class Recorder:
         for (line, func, kernel), tests in sorted(self.kernels.items()):
             out.append(
                 {"kind": "kernel", "line": line, "func": func, "kernel": kernel,
-                 "calls": sum(tests.values()), "tests": top_tests(tests)}
+                 "calls": sum(tests.values()), "tests": churn.top_tests(tests)}
             )  # fmt: skip
         for (func, at, held), (count, size) in sorted(self.replicas.items()):
             out.append(
