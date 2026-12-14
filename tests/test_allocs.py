@@ -229,7 +229,7 @@ def test_qualnames_follow_classes_nesting_and_generator_frames(tmp_path):
 
 
 def test_tests_kept_per_site_are_capped_and_the_rest_summed():
-    got = allocs.top_tests({f"t{i}": i for i in range(1, 12)})
+    got = churn.top_tests({f"t{i}": i for i in range(1, 12)})
     assert len(got) == allocs.TESTS + 1 and got["..."] == 1 + 2 + 3
     assert "t11" in got
 

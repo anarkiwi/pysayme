@@ -34,14 +34,12 @@ from __future__ import annotations
 
 # pylint: disable=too-many-instance-attributes
 
-import json
 import os
 import sys
 import sysconfig
 import threading
 import tracemalloc
 import types
-from pathlib import Path
 
 import numpy as np
 
@@ -697,17 +695,19 @@ class Plugin:
         churn.append(self.path, lines)
 
 
+def _plugin(path: str, min_bytes: int) -> Plugin:
+    """The survey's plugin, or with `FOCUS` set a focus's (`GIVEN`: the input size)."""
+    given = os.environ.get(GIVEN)
+    return Plugin(path, os.environ.get(FOCUS), min_bytes, int(given) if given else None)
+
+
 def pytest_configure(config):
-    path = os.environ.get(ENV)
-    if path:
-        min_bytes = int(os.environ.get(ENV + "_MIN_BYTES", MIN_BYTES))
-        given = os.environ.get(GIVEN)
-        plugin = Plugin(
-            path, os.environ.get(FOCUS), min_bytes, int(given) if given else None
+    plugin = churn.configure(config, ENV, MIN_BYTES, _plugin, "pysayme-peak")
+    if plugin is not None and isinstance(plugin.watch, Survey):
+        # A focus measures this process alone.
+        workers.register(
+            config, churn.BACKEND, plugin.path, plugin.watch.min_bytes, plugin.watch
         )
-        config.pluginmanager.register(plugin, "pysayme-peak")
-        if isinstance(plugin.watch, Survey):  # a focus measures this process alone
-            workers.register(config, churn.BACKEND, path, min_bytes, plugin.watch)
 
 
 def _renew(watch: Survey, test: str) -> None:
@@ -727,13 +727,8 @@ def child(spec: dict, held):
 # -- judging ---------------------------------------------------------------------------------
 
 
-def read(path) -> list[dict]:
-    """The JSON records of a file, one per line; none if it cannot be read."""
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError:
-        return []
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
+#: The records of a focus's output (`churn.read_records`).
+read = churn.read_records
 
 
 def _python(function) -> bool:

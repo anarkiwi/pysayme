@@ -37,7 +37,6 @@ import numpy as np
 
 from . import __version__, churn, tensorcopies, trace, workers
 from .arraylike import isa
-from .allocs import top_tests
 from .peak import Guard, _is_tracing, _Names, _start, _stop, _traced
 
 ENV = "PYSAYME_COPIES"
@@ -72,12 +71,10 @@ EXACTNESS = churn.exactness(
 
 
 def header(tool: str) -> dict:
-    return {
-        "kind": "run", "schema": churn.SCHEMA, "tool": tool,
-        "versions": churn.versions(), "backend": BACKEND, "floor": 0,
-        "caps": {"none": NONE, "callables": sorted(CALLABLES)},
-        "exactness": EXACTNESS, "metrics": ["copies", "conversions"],
-    }  # fmt: skip
+    caps = {"none": NONE, "callables": sorted(CALLABLES)}
+    return churn.run_header(
+        tool, BACKEND, 0, caps, EXACTNESS, ["copies", "conversions"]
+    )
 
 
 def _span(code, offset: int) -> str | None:
@@ -209,7 +206,7 @@ class Recorder:
                 "kind": "copy", "line": line, "func": func, "callable": name,
                 "from": source, "to": target, "direction": went, "calls": got["calls"],
                 "copied": got["copied"], "none": got["none"],
-                "bytes": got["bytes"].to_json(), "tests": top_tests(got["tests"]),
+                "bytes": got["bytes"].to_json(), "tests": churn.top_tests(got["tests"]),
             }  # fmt: skip
             if name.startswith(("Tensor.", "torch.")):
                 row["bytes_from"] = "shape"  # tracemalloc cannot see torch's allocator

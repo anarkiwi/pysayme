@@ -80,14 +80,16 @@ EXACTNESS = churn.exactness(
 
 
 def header(tool: str, floor: int = MIN_BYTES) -> dict:
-    return {
-        "kind": "run", "schema": churn.SCHEMA, "tool": tool,
-        "versions": churn.versions(), "backend": BACKEND, "floor": floor,
-        "fills": list(FILLS), "comb": COMB,
-        "caps": {"per_test": PER_TEST, "per_func": PER_FUNC, "axes": AXES,
-                 "timeout": TIMEOUT},
-        "exactness": EXACTNESS, "metrics": ["void", "partial", "precision"],
-    }  # fmt: skip
+    caps = {
+        "per_test": PER_TEST,
+        "per_func": PER_FUNC,
+        "axes": AXES,
+        "timeout": TIMEOUT,
+    }
+    return churn.run_header(
+        tool, BACKEND, floor, caps, EXACTNESS, ["void", "partial", "precision"],
+        fills=list(FILLS), comb=COMB,
+    )  # fmt: skip
 
 
 # -- digests ---------------------------------------------------------------------------------
