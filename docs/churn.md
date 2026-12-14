@@ -198,7 +198,9 @@ module a test writes under `/tmp`, is a dependency: its frames are not watched, 
 allocations are charged to the project line that called into it. `PYSAYME_ROOTS` and
 `PYSAYME_EXCLUDE` (joined by `os.pathsep`) override the table. Every backend names files,
 functions (`path:qualname`) and lines (`path:lineno#hash`) through one `pysayme.naming`,
-so facts from two backends join on the same keys.
+so facts from two backends join on the same keys. The backends that watch a whole session
+(tracemalloc, arrays, copies) share one pytest lifecycle and one worker collector
+(`pysayme.backend`): each supplies only what it measures.
 
 ### What a backend reads of a value
 
