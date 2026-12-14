@@ -1206,12 +1206,32 @@ if os.environ.get("REDUNDANCY_NO_JIT") == "1":
     no_jit()
 
 
+#: Keeps `multiprocessing.util.register_after_fork`'s weak reference alive.
+_ANCHOR = type("_Anchor", (), {})()
+
+
+def on_exit(leave) -> None:
+    """Run `leave` as this process ends: at exit, and as a ``multiprocessing`` worker's
+    finalizers run (it leaves through ``os._exit``, which skips ``atexit``). A worker's
+    bootstrap clears the finalizers it inherited, then runs the after-fork hooks: the hook
+    adds it again, so a worker forked from this process (a ``forkserver``'s) runs it too.
+    """
+    atexit.register(leave)
+    multiprocessing.util.Finalize(None, leave, exitpriority=100)
+    multiprocessing.util.register_after_fork(
+        _ANCHOR,
+        lambda _: multiprocessing.util.Finalize(None, leave, exitpriority=100),
+    )
+
+
 def start_child() -> None:
     """Trace this interpreter, which a traced process spawned, into its own file.
 
     ``sitecustomize.py`` calls this when ``REDUNDANCY_CHILD_OUTPUT`` is set. The scope and tag
     are those the parent had when it spawned the interpreter, so a pool created once keeps
-    them for its life.
+    them for its life. A process forked from it (a ``forkserver``'s workers, the default
+    start method on Linux from 3.14) traces on into a file of its own, without the calls
+    the interpreter it forked from held.
     """
     out = os.environ["REDUNDANCY_CHILD_OUTPUT"]
     trace = Trace(output=f"{out}.child-{os.getpid()}", flush=FLUSH_CALLS)
@@ -1219,7 +1239,14 @@ def start_child() -> None:
     trace._tag = os.environ.get("REDUNDANCY_TAG", "")
     trace.__enter__()  # pylint: disable=unnecessary-dunder-call
 
-    # `multiprocessing` workers leave through `os._exit`, which skips `atexit`.
+    def forked() -> None:
+        trace.calls = []  # the forking process's to write
+        trace.output = f"{out}.child-{os.getpid()}"
+        trace._lock = threading.Lock()
+        trace._flushed = time.monotonic()
+
+    os.register_at_fork(after_in_child=forked)
+
     def leave() -> None:
         trace.dump()
         if os.environ.get("REDUNDANCY_DEBUG"):
@@ -1234,8 +1261,7 @@ def start_child() -> None:
                     file=sys.stderr,
                 )
 
-    multiprocessing.util.Finalize(None, leave, exitpriority=100)
-    atexit.register(leave)
+    on_exit(leave)
 
 
 # -- the report -------------------------------------------------------------------------------
