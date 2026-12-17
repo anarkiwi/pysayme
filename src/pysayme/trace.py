@@ -1015,20 +1015,14 @@ def _patch(spec: str, load: bool = True) -> bool:
             return True
         wrapped = _wrap(spec, original)
         _WRAPPED[spec] = original
-        for holder, held, value in _globals():
-            if value is original:
-                setattr(holder, held, wrapped)
-                _PATCHED.append((holder, held, original))
+        for holder in list(sys.modules.values()):
+            if not isinstance(holder, types.ModuleType):
+                continue
+            for held, value in list(vars(holder).items()):
+                if value is original:
+                    setattr(holder, held, wrapped)
+                    _PATCHED.append((holder, held, original))
         return True
-
-
-def _globals():
-    """``(module, name, value)`` of every global of every module imported, from a copy of
-    each namespace as it is reached, so the caller may set them."""
-    for holder in list(sys.modules.values()):
-        if isinstance(holder, types.ModuleType):
-            for name, value in list(vars(holder).items()):
-                yield holder, name, value
 
 
 def _restore() -> None:
@@ -1185,7 +1179,9 @@ def _warn_compiled() -> None:
         return
     held = sorted(
         f"{holder.__name__}.{name}"
-        for holder, name, value in _globals()
+        for holder in list(sys.modules.values())
+        if isinstance(holder, types.ModuleType)
+        for name, value in list(vars(holder).items())
         if isinstance(value, dispatcher)
     )
     if held:
