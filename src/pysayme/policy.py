@@ -200,25 +200,35 @@ def once_bytes(call: dict, policy: Policy) -> int | None:
     return None
 
 
+def _rank_key(policy: Policy) -> str:
+    """The call field `policy.by` ranks calls on."""
+    return "over" if policy.by == "bytes" else "ratio"
+
+
+def _row(func: str, calls: int) -> dict:
+    """A `fold` row of `func`, with `calls` calls, before any call is kept."""
+    return {
+        "func": func,
+        "calls": calls,
+        "once": 0,
+        "once_bytes": 0,
+        "once_test": "-",
+        "call": None,
+    }
+
+
 def fold(facts: churn.Facts, policy: Policy = Policy()) -> dict:
     """``func -> row``: the call kept for ranking (its fields and `churn.ratio`), with
     the function's calls over the floor and its one-time costs (``once``, the largest's
     bytes and test). A function every call of which was left out has no call fields."""
-    key = "over" if policy.by == "bytes" else "ratio"
-    out: dict = {}
-    for func, got in facts.funcs.items():
-        out[func] = {"func": func, "calls": got["calls"], "once": 0, "once_bytes": 0,
-                     "once_test": "-", "call": None}  # fmt: skip
+    key = _rank_key(policy)
+    out: dict = {func: _row(func, got["calls"]) for func, got in facts.funcs.items()}
     # Firsts after the rest, as the survey once offered them: a tie keeps the earlier.
     order = sorted(
         facts.calls, key=lambda c: (c["first_at_size"], c["worker"], c["seq"])
     )
     for call in order:
-        row = out.setdefault(
-            call["func"],
-            {"func": call["func"], "calls": 0, "once": 0, "once_bytes": 0,
-             "once_test": "-", "call": None},
-        )  # fmt: skip
+        row = out.setdefault(call["func"], _row(call["func"], 0))
         paid = once_bytes(call, policy)
         if paid is not None:
             row["once"] += 1
@@ -261,9 +271,9 @@ def ranked(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
         for r in folded.values()
         if r["over"] >= policy.min_bytes and not r.get("within")
     ]
-    key = "over" if policy.by == "bytes" else "ratio"
+    key = _rank_key(policy)
     rows.sort(key=lambda r: (-r[key], r["func"]))
-    return rows[: policy.top] if policy.top else rows
+    return _top(rows, policy.top)
 
 
 def once(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
@@ -302,7 +312,7 @@ def churn_lines(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
              "test": top[0], "test_volume": top[1]}
         )  # fmt: skip
     rows.sort(key=lambda r: (-r[policy.churn_by], r["line"], r["within"]))
-    return rows[: policy.churn_top] if policy.churn_top else rows
+    return _top(rows, policy.churn_top)
 
 
 def amplification(row: dict, policy: Policy = Policy()) -> float | None:
@@ -327,7 +337,7 @@ def churn_functions(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]
     by = {"self": "self_volume", "inclusive": "volume", "amplification": "amplified"}
     key = by[policy.churn_functions_by]
     rows.sort(key=lambda r: (-(r[key] or 0), -r["volume"], r["func"]))
-    return rows[: policy.churn_top] if policy.churn_top else rows
+    return _top(rows, policy.churn_top)
 
 
 def _top(rows: list, top: int) -> list:
