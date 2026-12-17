@@ -123,17 +123,7 @@ class Verifier:
 
     @cached_property
     def _declared(self):
-        project = self.cfg.project
-        reqs = [*project.get("dependencies", [])]
-        for extra in project.get("optional-dependencies", {}).values():
-            reqs += extra
-        out = []
-        for line in reqs:
-            try:
-                out.append(Requirement(line))
-            except InvalidRequirement:
-                continue
-        return out
+        return config.project_requirements(self.cfg.project)
 
     @cached_property
     def _runtime(self):
@@ -190,13 +180,9 @@ class Verifier:
         """[(file, {(top-level package, name)})] of the test files under the
         roots: the names each imports or reads as an attribute of an import."""
         cfg = self.cfg
-        out = []
-        for path, rel, _ in sources.project_files(cfg.roots, cfg.base, cfg.exclude):
-            if cfg.wide(rel):
-                tree = extract.parse(path)
-                if tree is not None:
-                    out.append((rel, referenced(tree)))
-        return out
+        files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
+        tests = (f for f in files if cfg.wide(f[1]))
+        return [(rel, referenced(tree)) for tree, _, rel, _ in extract.parsed(tests)]
 
     def _side(self, side):
         where, _, qual = side.partition(":")
@@ -221,16 +207,11 @@ class Verifier:
 def referenced(tree):
     """{(top-level package, name)} a module imports, or reads as an attribute of a
     module it imports, at any depth."""
-    out, aliases = set(), {}
+    out, aliases = set(), extract.import_map(tree)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                aliases[a.asname or a.name.split(".", 1)[0]] = a.name
-        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module:
             top = node.module.split(".", 1)[0]
-            for a in node.names:
-                out.add((top, a.name))
-                aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+            out.update((top, a.name) for a in node.names)
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             base = node

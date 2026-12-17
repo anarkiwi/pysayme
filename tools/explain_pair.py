@@ -14,9 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from pysayme import extract, sources
-
-_NONE = np.empty(0, np.uint64)
+from pysayme import extract, match, sources
 
 
 def side(base, ref, min_shingles=0):
@@ -38,27 +36,16 @@ def explain(base, key, min_shingles=0):
     a, b = side(base, left, min_shingles), side(base, right, min_shingles)
     files = sources.project_files(["."], base)
     defined = set()
-    for path, _, _ in files:
-        tree = extract.parse(path)
-        if tree is not None:
-            defined |= extract.facts(tree)[1]
+    for tree, *_ in extract.parsed(files):
+        defined |= extract.facts(tree)[1]
     out = [
         f"sizes {len(a.shingles)} {len(b.shingles)} "
         f"jaccard {jaccard(a.shingles, b.shingles):.2f}",
         f"{a.name} calls {b.name}: {b.name in a.calls}",
         f"{b.name} calls {a.name}: {a.name in b.calls}",
     ]
-    cut = sorted(
-        c
-        for c in set(a.calls) & set(b.calls) & defined
-        if min(a.calls[c][0], b.calls[c][0]) == 1
-    )
-    ra = np.setdiff1d(
-        a.shingles, np.concatenate([_NONE, *(a.calls[c][1] for c in cut)])
-    )
-    rb = np.setdiff1d(
-        b.shingles, np.concatenate([_NONE, *(b.calls[c][1] for c in cut)])
-    )
+    cut = sorted(match.cut(a, b, defined))
+    ra, rb = match.without(a, cut), match.without(b, cut)
     shared = len(np.intersect1d(a.shingles, b.shingles))
     left = len(np.intersect1d(ra, rb))
     out.append(
@@ -67,8 +54,7 @@ def explain(base, key, min_shingles=0):
         f"{left / max(1, len(rb)):.2f}"
     )
     for c in sorted(set(a.calls) & set(b.calls)):
-        ra = np.setdiff1d(a.shingles, a.calls[c][1])
-        rb = np.setdiff1d(b.shingles, b.calls[c][1])
+        ra, rb = match.without(a, [c]), match.without(b, [c])
         out.append(
             f"shared callee {c} (project: {c in defined}) sites "
             f"{a.calls[c][0]} {b.calls[c][0]}: residual {len(ra)} {len(rb)} "

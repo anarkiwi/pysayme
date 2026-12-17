@@ -78,10 +78,7 @@ def _body_names(tree, qualname):
 def project_candidates(files):
     """Candidates of the project's (path, display, module) `files`."""
     out = []
-    for path, rel, _ in files:
-        tree = extract.parse(path)
-        if tree is None:
-            continue
+    for tree, path, rel, _ in extract.parsed(files):
         target = importable(path)
         for qualname, line, kinds in probe.project_specs(tree):
             tuples = tuple(probe.kind_tuples(kinds))

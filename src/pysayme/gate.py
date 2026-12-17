@@ -50,13 +50,12 @@ def _facts(cfg, files):
     """(top-level modules the package code imports, names the project defines)."""
     imported, defined = set(), set()
     opts = {"desc": "project facts", "unit": "file", "leave": False}
-    for path, rel, _ in tqdm(files, file=sys.stderr, disable=not cfg.progress, **opts):
-        tree = extract.parse(path)
-        if tree is not None:
-            tops, defs = extract.facts(tree)
-            defined |= defs
-            if not cfg.wide(rel):
-                imported |= tops
+    progress = tqdm(files, file=sys.stderr, disable=not cfg.progress, **opts)
+    for tree, _, rel, _ in extract.parsed(progress):
+        tops, defs = extract.facts(tree)
+        defined |= defs
+        if not cfg.wide(rel):
+            imported |= tops
     return imported, defined
 
 
@@ -234,43 +233,36 @@ class Result:
         parts = []
         if self.new:
             parts += [*sorted(self.new.values()), "", self.how]
-        if self.stale:
-            parts += ["", "remove from [tool.pysayme.allow], they no longer match:"]
-            parts += [f"  {k}" for k in self.stale]
-        if self.unreasoned:
-            parts += ["", "[tool.pysayme.allow] entries need a reason:"]
-            parts += [f"  {k}" for k in self.unreasoned]
-        if self.invalid:
-            parts += ["", "[tool.pysayme.allow] entries that are malformed or false:"]
-            parts += [f"  {k}" for k in self.invalid]
+        parts += _section(
+            "remove from [tool.pysayme.allow], they no longer match:", self.stale
+        )
+        parts += _section(
+            "[tool.pysayme.allow] entries need a reason:", self.unreasoned
+        )
+        parts += _section(
+            "[tool.pysayme.allow] entries that are malformed or false:", self.invalid
+        )
         parts += self._notices()
         return "\n".join(parts).strip("\n")
 
     def _notices(self):
-        parts = []
-        if self.unexercised:
-            parts += [
-                "",
-                f"not seen in this partial run ({self.deselected} tests deselected); "
-                "a full run judges them:",
-            ]
-            parts += [f"  {k}" for k in self.unexercised]
-        if self.narrowing:
-            how = "" if self.strict_reasons else " (fails with strict-reasons = true)"
-            parts += [
-                "",
-                "[tool.pysayme] narrowings need a reason: write the key as a table "
-                f'{{"entry" = "reason"}}{how}:',
-            ]
-            parts += [f"  {k}" for k in self.narrowing]
-        if self.unchecked:
-            how = "" if self.strict_roots else " (fails with strict-roots = true)"
-            parts += [
-                "",
-                "unchecked: no root covers these and no exclude names them; add a "
-                f"root, or an exclude with a reason{how}:",
-            ]
-            parts += [f"  {k}" for k in self.unchecked]
+        parts = _section(
+            f"not seen in this partial run ({self.deselected} tests deselected); "
+            "a full run judges them:",
+            self.unexercised,
+        )
+        how = "" if self.strict_reasons else " (fails with strict-reasons = true)"
+        parts += _section(
+            "[tool.pysayme] narrowings need a reason: write the key as a table "
+            f'{{"entry" = "reason"}}{how}:',
+            self.narrowing,
+        )
+        how = "" if self.strict_roots else " (fails with strict-roots = true)"
+        parts += _section(
+            "unchecked: no root covers these and no exclude names them; add a "
+            f"root, or an exclude with a reason{how}:",
+            self.unchecked,
+        )
         if self.info:
             parts += ["", self.info]
         return parts
@@ -283,6 +275,11 @@ class Result:
         """This Result without its findings: only the allowlist's problems and
         the notices."""
         return dataclasses.replace(self, found={}, new={})
+
+
+def _section(header, items):
+    """A blank line, `header` and each of `items` indented; nothing without items."""
+    return ["", header, *(f"  {k}" for k in items)] if items else []
 
 
 def narrowings(cfg):
@@ -300,7 +297,7 @@ def narrowings(cfg):
 def unchecked(cfg):
     """``group (n files)`` of the project code no root covers (sources.unchecked)."""
     groups = sources.unchecked(cfg.roots, cfg.base, cfg.exclude)
-    return [f"{g} ({n} file{'s' if n != 1 else ''})" for g, n in groups]
+    return [f"{g} ({trace.plural(n, 'file')})" for g, n in groups]
 
 
 def _verdict(cfg, allow, found, present, verify, **more):
