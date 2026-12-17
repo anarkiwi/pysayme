@@ -232,17 +232,21 @@ def use(pyproject) -> None:
 ROOTS, EXCLUDE = "PYSAYME_ROOTS", "PYSAYME_EXCLUDE"
 
 
+def _table(pyproject: str) -> dict:
+    """``[tool.pysayme]`` of the file `pyproject`; empty where there is none."""
+    if not os.path.isfile(pyproject):
+        return {}
+    with open(pyproject, "rb") as handle:
+        return tomllib.load(handle).get("tool", {}).get("pysayme", {})
+
+
 @functools.cache
 def project_scope() -> tuple[tuple, tuple]:
     """``(roots, exclude)`` of ``[tool.pysayme]``, as ``pysayme check`` reads them: the
     project paths (``["."]`` by default) and the globs left out (a list, or a table's
     keys), relative to the pyproject's directory. `ROOTS` and `EXCLUDE` override them.
     """
-    table: dict = {}
-    pyproject = _SOURCE["pyproject"]
-    if os.path.isfile(pyproject):
-        with open(pyproject, "rb") as handle:
-            table = tomllib.load(handle).get("tool", {}).get("pysayme", {})
+    table = _table(_SOURCE["pyproject"])
     roots = os.environ.get(ROOTS)
     exclude = os.environ.get(EXCLUDE)
     found = roots.split(os.pathsep) if roots is not None else table.get("roots", ["."])
@@ -277,14 +281,11 @@ def settings() -> dict:
     ``base`` is the directory a call's function is named relative to: the pyproject's.
     ``output`` is absolute.
     """
-    table: dict = {}
     pyproject = _SOURCE["pyproject"]
     # A traced child takes its settings from the parent's environment, not from whatever
     # project its working directory happens to be in.
     child = "REDUNDANCY_CHILD_OUTPUT" in os.environ
-    if os.path.isfile(pyproject) and not child:
-        with open(pyproject, "rb") as handle:
-            table = tomllib.load(handle).get("tool", {}).get("pysayme", {})
+    table = {} if child else _table(pyproject)
     base = (os.environ.get("REDUNDANCY_BASE") if child else None) or os.path.dirname(
         os.path.abspath(pyproject)
     )
@@ -853,14 +854,10 @@ class Trace:
         insist on that did not resolve. What is imported later is wrapped when it loads.
         """
         insisted = settings()["pure"] + settings()["primitives"]
-        held = self.depth()
-        self._local.depth = held + 1  # importing a module is not a traced call
-        try:
+        with _quiet(self):  # importing a module is not a traced call
             for spec in PRIMITIVES:
                 _patch(spec, load=False)
             return [spec for spec in insisted if not _patch(spec, load=load)]
-        finally:
-            self._local.depth = held
 
     def __enter__(self) -> Trace:
         with _LOCK:
@@ -1007,14 +1004,20 @@ def _patch(spec: str, load: bool = True) -> bool:
             return True
         wrapped = _wrap(spec, original)
         _WRAPPED[spec] = original
-        for holder in list(sys.modules.values()):
-            if not isinstance(holder, types.ModuleType):
-                continue
-            for held, value in list(vars(holder).items()):
-                if value is original:
-                    setattr(holder, held, wrapped)
-                    _PATCHED.append((holder, held, original))
+        for holder, held, value in _globals():
+            if value is original:
+                setattr(holder, held, wrapped)
+                _PATCHED.append((holder, held, original))
         return True
+
+
+def _globals():
+    """``(module, name, value)`` of every global of every module imported, from a copy of
+    each namespace as it is reached, so the caller may set them."""
+    for holder in list(sys.modules.values()):
+        if isinstance(holder, types.ModuleType):
+            for name, value in list(vars(holder).items()):
+                yield holder, name, value
 
 
 def _restore() -> None:
@@ -1034,19 +1037,26 @@ def _restore() -> None:
 # -- modules imported while tracing ----------------------------------------------------------
 
 
-def _loaded(name: str) -> None:
-    """Wrap what the settings and `PRIMITIVES` name in module `name`, which just loaded."""
-    trace = _top()
+@contextlib.contextmanager
+def _quiet(trace, on: bool = True):
+    """With `on`, nothing called in the block is a traced call of `trace` (None: no
+    trace); its depth as it was found after the block either way."""
     held = trace.depth() if trace else 0
-    if trace:
-        trace._local.depth = held + 1  # looking a name up may import a submodule
+    if trace and on:
+        trace._local.depth = held + 1
     try:
-        for spec in (*PRIMITIVES, *settings()["pure"], *settings()["primitives"]):
-            if spec.split(":")[0] == name:
-                _patch(spec, load=False)
+        yield
     finally:
         if trace:
             trace._local.depth = held
+
+
+def _loaded(name: str) -> None:
+    """Wrap what the settings and `PRIMITIVES` name in module `name`, which just loaded."""
+    with _quiet(_top()):  # looking a name up may import a submodule
+        for spec in (*PRIMITIVES, *settings()["pure"], *settings()["primitives"]):
+            if spec.split(":")[0] == name:
+                _patch(spec, load=False)
 
 
 class _Import(importlib.abc.MetaPathFinder):
@@ -1108,15 +1118,10 @@ class _Loader:
         """Run the module, then put the inner loader back where the import put this one."""
         spec = getattr(module, "__spec__", None)
         quiet = not project_file(getattr(spec, "origin", None) or "")
-        trace = _top()
-        held = trace.depth() if trace else 0
-        if trace and quiet:
-            trace._local.depth = held + 1
         try:
-            self.inner.exec_module(module)
+            with _quiet(_top(), quiet):
+                self.inner.exec_module(module)
         finally:
-            if trace:
-                trace._local.depth = held
             if spec is not None and spec.loader is self:
                 spec.loader = self.inner
             if getattr(module, "__loader__", None) is self:
@@ -1169,9 +1174,7 @@ def _warn_compiled() -> None:
         return
     held = sorted(
         f"{holder.__name__}.{name}"
-        for holder in list(sys.modules.values())
-        if isinstance(holder, types.ModuleType)
-        for name, value in list(vars(holder).items())
+        for holder, name, value in _globals()
         if isinstance(value, dispatcher)
     )
     if held:
