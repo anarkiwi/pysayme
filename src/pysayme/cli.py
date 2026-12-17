@@ -33,6 +33,8 @@ from . import (
 from .config import load_config
 
 COMMANDS = ("check", "rank", "vectorize", "advise", "peak", "churn")
+#: Entries shown of each list a report ends with.
+LISTED = 6
 NO_NOISE = " (no noise estimate: churn collect --repeat 2 makes one)"
 
 
@@ -606,16 +608,16 @@ def _churn_notes(facts, rules):
     lines = policy.churn_lines(facts, rules)
     print(
         f"\npysayme: the {len(lines)} project lines that allocated the most "
-        f"({rules.churn_by}; at least {peak.mb(rules.churn_min_bytes)} on the heap):"
+        f"({rules.churn_by}; at least {churn.mb(rules.churn_min_bytes)} on the heap):"
     )
     for r in lines:
         via = f" -> {r['within']}" if r["within"] else ""
-        mapped = f", {peak.mb(r['mapped'])} mapped" if r["mapped"] else ""
+        mapped = f", {churn.mb(r['mapped'])} mapped" if r["mapped"] else ""
         print(
-            f"  {r['line']}{via} ({r['func']}): {peak.mb(r['volume'])} in "
-            f"{r['allocations']} allocations{mapped}, {peak.mb(r['mean'])} each; "
-            f"median lifetime: {peak.mb(r['lifetime'] or 0)} allocated meanwhile; "
-            f"{_share(r['freed_share'])} freed in its test, {peak.mb(r['outlived'])} "
+            f"  {r['line']}{via} ({r['func']}): {churn.mb(r['volume'])} in "
+            f"{r['allocations']} allocations{mapped}, {churn.mb(r['mean'])} each; "
+            f"median lifetime: {churn.mb(r['lifetime'] or 0)} allocated meanwhile; "
+            f"{_share(r['freed_share'])} freed in its test, {churn.mb(r['outlived'])} "
             f"outlived it; most in {r['test']}"
         )
     funcs = policy.churn_functions(facts, rules)
@@ -623,7 +625,7 @@ def _churn_notes(facts, rules):
         "self": "allocated the most themselves",
         "inclusive": "allocated the most with their callees",
         "amplification": "allocated the most for their inputs (every call, at least "
-        f"{peak.mb(rules.churn_input_floor)} each)",
+        f"{churn.mb(rules.churn_input_floor)} each)",
     }[rules.churn_functions_by]
     print(f"\npysayme: the {len(funcs)} functions that {what}:")
     for r in funcs:
@@ -635,20 +637,20 @@ def _churn_notes(facts, rules):
         if extra:
             extra += f" over {r['all_calls']} calls"
         print(
-            f"  {r['func']}: {peak.mb(r['self_volume'])} its own, {peak.mb(r['volume'])} "
+            f"  {r['func']}: {churn.mb(r['self_volume'])} its own, {churn.mb(r['volume'])} "
             f"with callees, in {r['allocations']} allocations{extra}"
         )
     untracked = [t for t in facts.tests.values() if not t.get("tracked")]
     if untracked:
         print(f"\npysayme: {len(untracked)} tests could not be tracked:")
-        for t in untracked[: peak.LINES]:
+        for t in untracked[:LISTED]:
             print(f"  {t['test']}: {t.get('why', '?')}")
 
 
 def _array_notes(facts, rules):
     """The arrays backend's facts through the policy (advice)."""
     found = policy.returned_arrays(facts, rules)
-    floor = peak.mb(rules.arrays_min_bytes)
+    floor = churn.mb(rules.arrays_min_bytes)
 
     def named(r):
         return policy.output_name(r["func"], r["index"])
@@ -663,7 +665,7 @@ def _array_notes(facts, rules):
         print(
             f"  {named(r)}: {r['dtype']} holds values that fit {r['fits']} "
             f"(from {r['min']} to {r['max']}; {most} distinct in a call at most), "
-            f"up to {peak.mb(r['bytes'].high)}, {trace.plural(r['calls'], 'call')}"
+            f"up to {churn.mb(r['bytes'].high)}, {trace.plural(r['calls'], 'call')}"
         )
     print(
         f"\npysayme: {len(found['constant'])} returned arrays (at least {floor}) "
@@ -673,7 +675,7 @@ def _array_notes(facts, rules):
         axes = ", ".join(map(str, r["constant_axes"])) or "every"
         print(
             f"  {named(r)}: {r['dtype']}, axes {axes}, up to "
-            f"{peak.mb(r['bytes'].high)}, {trace.plural(r['calls'], 'call')}"
+            f"{churn.mb(r['bytes'].high)}, {trace.plural(r['calls'], 'call')}"
         )
     print(
         f"\npysayme: {len(found['replicas'])} returned arrays (at least {floor}) equal "
@@ -682,7 +684,7 @@ def _array_notes(facts, rules):
     for r in found["replicas"]:
         print(
             f"  {named(r)} repeats {r['held']}: {trace.plural(r['count'], 'time')}, up to "
-            f"{peak.mb(r['bytes'])}"
+            f"{churn.mb(r['bytes'])}"
         )
     print(
         f"\npysayme: {len(found['retained'])} returned views alone held a buffer at "
@@ -690,8 +692,8 @@ def _array_notes(facts, rules):
     )
     for r in found["retained"]:
         print(
-            f"  {r['func']}{r['where']}: {peak.mb(r['view'])} of "
-            f"{peak.mb(r['root'])}, {peak.mb(r['drag'])} held for nothing over "
+            f"  {r['func']}{r['where']}: {churn.mb(r['view'])} of "
+            f"{churn.mb(r['root'])}, {churn.mb(r['drag'])} held for nothing over "
             f"{trace.plural(r['held'], 'check')} (last in {r['test']})"
         )
 
@@ -699,12 +701,12 @@ def _array_notes(facts, rules):
 def _probe_notes(facts, rules):
     """The probes backend's facts through the policy (advice)."""
     found = policy.probe_outcomes(facts, rules)
-    floor = peak.mb(rules.probes_min_bytes)
+    floor = churn.mb(rules.probes_min_bytes)
 
     def named(r):
         shape = "x".join(map(str, r["shape"]))
         name = policy.output_name(r["func"], r["index"])
-        return f"{name} ({r['dtype']} {shape}, up to {peak.mb(r['bytes'])})"
+        return f"{name} ({r['dtype']} {shape}, up to {churn.mb(r['bytes'])})"
 
     print(
         f"\npysayme: {len(found['void'])} returned arrays (at least {floor}) that "
@@ -732,12 +734,12 @@ def _probe_notes(facts, rules):
         print(f"  {named(r)}: in {trace.plural(r['tests'], 'test')}")
     if found["skipped"]:
         print(f"\npysayme: {len(found['skipped'])} tests not probed:")
-        for r in found["skipped"][: peak.LINES]:
+        for r in found["skipped"][:LISTED]:
             print(f"  {r['test']}: {r['why']}")
 
 
 def _size(n):
-    return n if isinstance(n, str) else peak.mb(n)
+    return n if isinstance(n, str) else churn.mb(n)
 
 
 def _process_notes(facts, rules):
@@ -754,15 +756,15 @@ def _process_notes(facts, rules):
         if isinstance(malloc, dict):
             free = malloc["free"] / malloc["arena"] if malloc["arena"] else 0
             arena = (
-                f"; malloc arena {peak.mb(malloc['arena'])} ({_share(free)} free), "
+                f"; malloc arena {churn.mb(malloc['arena'])} ({_share(free)} free), "
                 f"grown {_size(malloc['arena_grown'])}"
             )
         seen = r["memray"]
         memray = ""
         if seen and seen.get("tracked"):
             memray = (
-                f"; memray: {peak.mb(seen['volume'])} allocated, peak "
-                f"{peak.mb(seen['peak'])}"
+                f"; memray: {churn.mb(seen['volume'])} allocated, peak "
+                f"{churn.mb(seen['peak'])}"
             )
         print(
             f"  {r['test']}: resident {_size(r['rss_start'])} -> "
@@ -777,21 +779,21 @@ def _copy_notes(facts, rules):
     rows = policy.copy_lines(facts, rules)
     print(
         f"\npysayme: the {len(rows)} project lines whose copies and dtype conversions "
-        f"left the most bytes held (at least {peak.mb(rules.copies_min_bytes)}):"
+        f"left the most bytes held (at least {churn.mb(rules.copies_min_bytes)}):"
     )
     for r in rows:
         memray = ""
         if r["volume"] is not None:
-            memray = f"; memray: {peak.mb(r['volume'])} allocated at the line"
+            memray = f"; memray: {churn.mb(r['volume'])} allocated at the line"
         print(
-            f"  {r['line']} ({r['func']}): {peak.mb(r['copied'])} in "
+            f"  {r['line']} ({r['func']}): {churn.mb(r['copied'])} in "
             f"{trace.plural(r['calls'], 'call')}{memray}"
         )
         for c in r["copies"][:3]:
             none = f", {c['none']} copied nothing" if c["none"] else ""
             print(
                 f"    {c['callable']} {c['from']} -> {c['to']}: "
-                f"{peak.mb(c['copied'])} in {trace.plural(c['calls'], 'call')}{none}"
+                f"{churn.mb(c['copied'])} in {trace.plural(c['calls'], 'call')}{none}"
             )
 
 
@@ -804,9 +806,9 @@ def _peak_notes(facts, rules):
             "than a later call as large (a cache filled, a plan made, an import): "
             "one-time costs, left out of the ranking:"
         )
-        for row in once[: peak.LINES]:
+        for row in once[:LISTED]:
             print(
-                f"  {row['func']}: up to {peak.mb(row['once_bytes'])} "
+                f"  {row['func']}: up to {churn.mb(row['once_bytes'])} "
                 f"({row['once_test']})"
             )
     tests = policy.touched(facts)
@@ -815,7 +817,7 @@ def _peak_notes(facts, rules):
             f"\npysayme: {len(tests)} tests drove tracemalloc themselves; a stop or "
             "clear left their calls open at the time out:"
         )
-        for r in tests[: peak.LINES]:
+        for r in tests[:LISTED]:
             print(f"  {r['test']}: {', '.join(r['did'])}")
 
 
