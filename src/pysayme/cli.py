@@ -642,8 +642,7 @@ def _array_notes(facts, rules):
     floor = peak.mb(rules.arrays_min_bytes)
 
     def named(r):
-        at = "" if r["index"] < 0 else f"[{r['index']}]"
-        return f"{r['func']}{at}"
+        return policy.output_name(r["func"], r["index"])
 
     print(
         f"\npysayme: {len(found['narrow'])} returned arrays (at least {floor}) whose "
@@ -694,9 +693,8 @@ def _probe_notes(facts, rules):
     floor = peak.mb(rules.probes_min_bytes)
 
     def named(r):
-        at = "" if r["index"] < 0 else f"[{r['index']}]"
         shape = "x".join(map(str, r["shape"]))
-        return f"{r['func']}{at} ({r['dtype']} {shape}, up to {peak.mb(r['bytes'])})"
+        return f"{policy.output_name(r['func'], r['index'])} ({r['dtype']} {shape}, up to {peak.mb(r['bytes'])})"
 
     print(
         f"\npysayme: {len(found['void'])} returned arrays (at least {floor}) that "
