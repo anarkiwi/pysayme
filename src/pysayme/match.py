@@ -14,12 +14,13 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import sparse
 
-from .extract import Func, trivial
+from .extract import Func, short_name, trivial
 
 COPY = 0.45
 INLINED = 0.70
 MIN_INLINED = 30
 CHUNK = 1 << 18
+_NONE = np.empty(0, np.uint64)
 
 
 def allow_key(item, target):
@@ -191,6 +192,11 @@ def _rivals(pi, li, library, n, callees=True):
     return np.bincount(pairs, minlength=n)
 
 
+def _take(keep, *arrays):
+    """Each of `arrays` at the rows `keep` selects."""
+    return tuple(a[keep] for a in arrays)
+
+
 def _calls(caller, target):
     return bool(caller.calls) and target.name in caller.calls
 
@@ -233,14 +239,14 @@ def find(
         project, library, copy, inlined, min_inlined, jobs, marked
     )
     keep = _in_scope(pi, li, scope)
-    pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
+    pi, li, is_inl, score = _take(keep, pi, li, is_inl, score)
     rivals = _rivals(pi, li, library, len(project))
     keep = np.fromiter(
         (not _calls(project[i], library[j]) for i, j in zip(pi, li)), bool, len(pi)
     )
     if not private:
         keep &= np.fromiter((f.public for f in library), bool, len(library))[li]
-    pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
+    pi, li, is_inl, score = _take(keep, pi, li, is_inl, score)
     order = np.lexsort((li, -score, ~is_inl, pi))
     rows, first = np.unique(pi[order], return_index=True)
     first = order[first]
@@ -267,10 +273,20 @@ def _nested(funcs, pi, li):
     return out
 
 
-def _without(f, callees):
+def without(f, callees):
     """`f`'s shingles less those only its calls to `callees` hold."""
     held = [f.calls[c][1] for c in callees]
-    return np.setdiff1d(f.shingles, np.concatenate(held))
+    return np.setdiff1d(f.shingles, np.concatenate([_NONE, *held]))
+
+
+def cut(a, b, defined):
+    """The project functions (`defined`) both `a` and `b` call, one of them at a single
+    site: the calls `_shared_call` cuts from both."""
+    return [
+        c
+        for c in set(a.calls or ()) & set(b.calls or ()) & defined
+        if min(a.calls[c][0], b.calls[c][0]) == 1
+    ]
 
 
 def _shared_call(a, b, inl, defined, thresholds):
@@ -279,14 +295,10 @@ def _shared_call(a, b, inl, defined, thresholds):
     `min_shingles`, or under half the shared shingles and no longer qualify. `b` is
     the inlined side when `inl`; `thresholds` is (copy, inlined, min_shingles)."""
     copy, inlined, min_shingles = thresholds
-    cut = [
-        c
-        for c in set(a.calls or ()) & set(b.calls or ()) & defined
-        if min(a.calls[c][0], b.calls[c][0]) == 1
-    ]
-    if not cut:
+    shared = cut(a, b, defined)
+    if not shared:
         return False
-    ra, rb = _without(a, cut), _without(b, cut)
+    ra, rb = without(a, shared), without(b, shared)
     if min(len(ra), len(rb)) < min_shingles:
         return True
     was = len(np.intersect1d(a.shingles, b.shingles, assume_unique=True))
@@ -343,12 +355,12 @@ def find_self(
         funcs, funcs, copy, inlined, min_inlined, jobs, marked
     )
     keep = ~_nested(funcs, pi, li)
-    pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
+    pi, li, is_inl, score = _take(keep, pi, li, is_inl, score)
     rivals = _rivals(pi, li, funcs, len(funcs), callees=False)
     defined = {f.name for f in funcs} if defined is None else set(defined)
     thresholds = (copy, inlined, min_shingles)
     keep = _related(funcs, pi, li, is_inl, defined, thresholds, related)
-    pi, li, is_inl, score = pi[keep], li[keep], is_inl[keep], score[keep]
+    pi, li, is_inl, score = _take(keep, pi, li, is_inl, score)
     rank = np.empty(len(funcs), np.int64)
     rank[np.lexsort(([f.qualname for f in funcs], [f.path for f in funcs]))] = (
         np.arange(len(funcs))
@@ -395,10 +407,6 @@ def _progression(v):
     return len(set(np.diff(v).tolist())) <= 1
 
 
-def _name(c):
-    return c.qualname.rsplit(":", 1)[-1]
-
-
 def find_constants(project, library, private=False, scope=None):
     """(project Const, library Const) pairs: the same public name bound to the same
     value, or the same collection of 3+ items (not a range) under any name. Values
@@ -407,7 +415,7 @@ def find_constants(project, library, private=False, scope=None):
     wide, narrow = scope or ([True] * len(project), [True] * len(library))
     by_name, by_value = defaultdict(list), defaultdict(list)
     for c, ok in zip(library, narrow):
-        name = _name(c)
+        name = short_name(c.qualname)
         if not private and (name.startswith("_") or not c.public):
             continue
         if trivial(c.value, name):
@@ -419,10 +427,11 @@ def find_constants(project, library, private=False, scope=None):
                 by_value[v].append((c, ok))
     out = []
     for c, any_ok in zip(project, wide):
-        if trivial(c.value, _name(c)):
+        name = short_name(c.qualname)
+        if trivial(c.value, name):
             continue
         v = canonical(c.value)
-        for table, key in ((by_name, (_name(c), v)), (by_value, v)):
+        for table, key in ((by_name, (name, v)), (by_value, v)):
             hits = [lib for lib, ok in table.get(key, ()) if any_ok or ok]
             if hits:
                 out.append((c, hits[0]))

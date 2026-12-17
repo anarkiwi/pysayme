@@ -22,7 +22,8 @@ import importlib.util
 import inspect
 import textwrap
 
-from .vecexpr import ARRAY, _aliases
+from .extract import SCOPES, import_map
+from .vecexpr import ARRAY
 from .vectorize import _Scope
 
 #: Builtins a traced function may call on shapes and Python values.
@@ -68,15 +69,11 @@ def check(source: str, module_source: str, cfg) -> str:
     if isinstance(func, ast.AsyncFunctionDef):
         return "a coroutine"
     names = _jnp_names() or _fallback_names()
-    aliases = _aliases(ast.parse(module_source))
-    args = func.args.posonlyargs + func.args.args + func.args.kwonlyargs
-    sc = _Scope(aliases, {}, cfg, args, func.body)
+    sc = _Scope.of(func, import_map(ast.parse(module_source)), {}, cfg)
     # The body alone: decorators, defaults and annotations run when the function is
     # defined, not when ``jit`` traces it (`floor` runs the unwrapped function).
     for node in (n for statement in func.body for n in ast.walk(statement)):
-        if isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-        ):
+        if isinstance(node, SCOPES):
             return "defines a function or class"
         if isinstance(node, (ast.Yield, ast.YieldFrom, ast.Await)):
             return "a generator"

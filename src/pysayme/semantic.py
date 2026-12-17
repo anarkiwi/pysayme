@@ -18,7 +18,6 @@ from tqdm import tqdm
 from . import extract, sources
 
 MIN_EX = 4
-COMMUTATIVE = (ast.Add, ast.Mult, ast.BitOr, ast.BitAnd, ast.BitXor)
 CHUNK = 512
 
 
@@ -28,7 +27,7 @@ def vocabulary(trees):
     names, consts = set(), defaultdict(set)
     for tree in trees:
         for n in ast.walk(tree):
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(n, extract.DEFS):
                 names.add(n.name)
             elif isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store):
                 names.add(n.attr)
@@ -64,7 +63,7 @@ class _Features(ast.NodeVisitor):
                 s, n = self.norm(child)
                 parts.append(s)
                 size += n
-        if isinstance(node, ast.BinOp) and isinstance(node.op, COMMUTATIVE):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, extract.COMMUTATIVE):
             parts = sorted(parts[:1] + parts[2:]) + parts[1:2]
         return f"{type(node).__name__}({','.join(parts)})", size
 
@@ -123,7 +122,7 @@ def _expand(feats, depth):
     features of same-distribution functions reached through d unambiguous calls."""
     by_name = defaultdict(list)
     for k in feats:
-        by_name[k.rsplit(":", 1)[1].rsplit(".", 1)[-1]].append(k)
+        by_name[extract.short_name(k)].append(k)
     out = {}
     for k, (f, _, public) in feats.items():
         if not public:
@@ -145,32 +144,25 @@ def _expand(feats, depth):
     return out
 
 
-def _parse_all(entries):
-    for path, display, module in entries:
-        tree = extract.parse(path)
-        if tree is not None:
-            yield tree, display, module
-
-
 def corpus(dists, project_entries, depth=2, introspect=True):
     """(library {key: [Counter per depth]}, project {key: Counter}, [Counter of
     every library function], the documents idf is taken over with the project's)."""
     lib_trees = {}
     for name in dists:
         entries = [e for e in sources.dist_files(name) or [] if e[0].suffix == ".py"]
-        lib_trees[name] = list(_parse_all(tqdm(entries, desc=name, leave=False)))
-    vocab, consts = vocabulary(t for ts in lib_trees.values() for t, _, _ in ts)
+        lib_trees[name] = list(extract.parsed(tqdm(entries, desc=name, leave=False)))
+    vocab, consts = vocabulary(t for ts in lib_trees.values() for t, *_ in ts)
     best = sources.naming(sources.indexes(dists, introspect=introspect))
     lib, background = {}, []
     for trees in lib_trees.values():
         feats = {}
-        for tree, _, module in trees:
+        for tree, _, _, module in trees:
             for q, v in features(tree, vocab, consts).items():
                 feats[f"{best.get((module, q.split('.', 1)[0]), module)}:{q}"] = v
         lib.update(_expand(feats, depth))
         background += [f for f, _, _ in feats.values()]
     proj = {}
-    for tree, display, _ in _parse_all(project_entries):
+    for tree, _, display, _ in extract.parsed(project_entries):
         for q, (f, _, _) in features(tree, vocab, consts).items():
             proj[f"{display}:{q}"] = f
     return lib, proj, background

@@ -1,6 +1,7 @@
 """Advise mode: ranked refactoring advice for loops (never a gate)."""
 
 # pylint: disable=redefined-outer-name,duplicate-code
+import ast
 import cProfile
 import importlib.util
 import textwrap
@@ -178,6 +179,25 @@ def test_serial_names_the_carried_variable():
     )
     serial = [a for a in found if a.kind == "SERIAL"]
     assert serial and "carried: state" in serial[0].why
+
+
+def test_insert_at_the_head_is_list_head():
+    found = run("""
+        def prepend(items):
+            out = []
+            for x in items:
+                out.insert(0, x)
+                out.insert(1, x)
+            return out
+        """)
+    heads = [a for a in found if a.kind == "LIST_HEAD"]
+    assert [a.why.split("`")[1] for a in heads] == ["out.insert(0 ...)"]
+
+
+def test_a_name_read_before_its_augmented_assignment_is_carried():
+    loop = ast.parse("for p in paths:\n    y = acc * 2\n    acc += p\n").body[0]
+    flow = advise._flow(loop, {"p"})  # pylint: disable=protected-access
+    assert flow.carried() == ["acc"]
 
 
 def test_libs_hint_and_ranking():

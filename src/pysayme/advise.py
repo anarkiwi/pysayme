@@ -32,7 +32,18 @@ from collections import defaultdict
 from typing import NamedTuple
 
 from . import vectorize
-from .vecexpr import ARRAY, LISTED, _text
+from .extract import COMMUTATIVE, DEFS, SCOPES
+from .vecexpr import (
+    ARRAY,
+    ARRAYISH,
+    PROVED,
+    _array,
+    _assigned_name,
+    _names,
+    _own,
+    _stores,
+    _text,
+)
 
 ARRAY_TRIP, UNKNOWN_TRIP = 1000, 100
 PER_ITER, MIN_COST = 60, 5000  # heavy enough to be worth the cores
@@ -50,7 +61,11 @@ IO_ATTRS = frozenset(
     """read write readline readlines read_text write_text read_bytes write_bytes send
     recv execute fetchall fetchone commit get post put urlopen connect""".split()
 )
-ASSOC = (ast.Add, ast.Mult, ast.BitOr, ast.BitAnd, ast.BitXor)
+#: The `IO_ATTRS` methods that wait on I/O whatever object they are called on.
+IO_METHODS = frozenset(
+    """read_text write_text read_bytes write_bytes urlopen fetchall execute recv
+    send""".split()
+)
 COLLECT = frozenset(("append", "extend", "add", "update"))
 MUTATE = frozenset(("pop", "remove", "clear", "insert", "sort", "reverse", "discard"))
 CONCURRENCY = (
@@ -196,8 +211,7 @@ class _Flow(ast.NodeVisitor):
         if isinstance(target, ast.Attribute):
             self.shared.append(_text(target))
         elif isinstance(target, ast.Subscript):
-            names = {n.id for n in ast.walk(target.slice) if isinstance(n, ast.Name)}
-            if not names & self.targets:
+            if not _names(target.slice) & self.targets:
                 self.shared.append(_text(target))
             self.visit(target.value)
             self.visit(target.slice)
@@ -211,25 +225,25 @@ class _Flow(ast.NodeVisitor):
                 out.append(name)
             elif first == "aug" and (
                 name in self.loads
-                or not all(isinstance(o, ASSOC) for o in self.aug[name])
+                or not all(isinstance(o, COMMUTATIVE) for o in self.aug[name])
             ):
                 out.append(name)
         return sorted(out)
 
 
+def _children(s):
+    """The statements directly under `s`, its except handlers' bodies included."""
+    subs = [c for c in ast.iter_child_nodes(s) if isinstance(c, ast.stmt)]
+    return subs + [
+        h
+        for c in ast.iter_child_nodes(s)
+        if isinstance(c, ast.ExceptHandler)
+        for h in c.body
+    ]
+
+
 def _flow(loop, targets):
-    written = {
-        n.id
-        for s in loop.body
-        for n in ast.walk(s)
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-    } | {
-        s.target.id
-        for s in loop.body
-        for s in [s]
-        if isinstance(s, ast.AugAssign) and isinstance(s.target, ast.Name)
-    }
-    fl = _Flow(targets, written)
+    fl = _Flow(targets, _stores(loop.body))
     for s in loop.body:
         fl.visit(s)
     return fl
@@ -246,8 +260,8 @@ class _Advisor:
         self.vec = {
             f.line: f
             for f in vectorize._Finder(scope, rel, qual).run()
-            if f.tier == vectorize.PROVED
-        }  # pylint: disable=protected-access
+            if f.tier == PROVED
+        }
 
     # -- names --------------------------------------------------------------------
     def containers(self):
@@ -263,13 +277,10 @@ class _Advisor:
                 "Tuple",
             ):
                 lists.add(p.arg)
-        for n in vectorize._own(self.sc.body):  # pylint: disable=protected-access
-            if (
-                isinstance(n, ast.Assign)
-                and len(n.targets) == 1
-                and isinstance(n.targets[0], ast.Name)
-            ):
-                name, v = n.targets[0].id, n.value
+        for n in _own(self.sc.body):
+            name = _assigned_name(n)
+            if name is not None:
+                v = n.value
                 call = self.sc.res(v.func) if isinstance(v, ast.Call) else None
                 if isinstance(v, (ast.List, ast.ListComp, ast.Tuple)) or call in (
                     "list",
@@ -309,10 +320,7 @@ class _Advisor:
                     else 0
                 )
                 return max(last.value - lo, 0)
-        if self.sc.kind(vectorize._array(it)) in (
-            ARRAY,
-            LISTED,
-        ):  # pylint: disable=protected-access
+        if self.sc.kind(_array(it)) in ARRAYISH:
             return ARRAY_TRIP
         return UNKNOWN_TRIP
 
@@ -357,9 +365,7 @@ class _Advisor:
                     ) * self.iter_trip(g.iter)
                 total += inner
                 continue
-            if isinstance(
-                n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-            ):
+            if isinstance(n, SCOPES):
                 continue
             total += self.node_weight(n)
             todo.extend(ast.iter_child_nodes(n))
@@ -374,21 +380,14 @@ class _Advisor:
             return self.trip(s) * (head + self.block_cost(s.body)) + self.block_cost(
                 s.orelse
             )
-        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if isinstance(s, DEFS):
             return 0.0
-        subs = [c for c in ast.iter_child_nodes(s) if isinstance(c, ast.stmt)]
-        subs += [
-            h
-            for c in ast.iter_child_nodes(s)
-            if isinstance(c, ast.ExceptHandler)
-            for h in c.body
-        ]
         rest = [
             c
             for c in ast.iter_child_nodes(s)
             if not isinstance(c, (ast.stmt, ast.ExceptHandler))
         ]
-        return sum(self.expr_cost(c) for c in rest) + self.block_cost(subs)
+        return sum(self.expr_cost(c) for c in rest) + self.block_cost(_children(s))
 
     # -- walking ------------------------------------------------------------------
     def run(self):
@@ -398,21 +397,14 @@ class _Advisor:
 
     def walk(self, stmts, chain):
         for s in stmts:
-            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(s, DEFS):
                 continue
             self.algorithmic(s, chain)
             if isinstance(s, (ast.For, ast.While)):
                 self.loop(s, chain)
                 self.walk(s.body + s.orelse, chain + [s])
             else:
-                subs = [c for c in ast.iter_child_nodes(s) if isinstance(c, ast.stmt)]
-                subs += [
-                    h
-                    for c in ast.iter_child_nodes(s)
-                    if isinstance(c, ast.ExceptHandler)
-                    for h in c.body
-                ]
-                self.walk(subs, chain)
+                self.walk(_children(s), chain)
 
     def add(self, node, kind, cost, why, action=None, source=None):
         score = 10 * math.log10(1 + cost * MULT[kind] / 1000)
@@ -455,11 +447,7 @@ class _Advisor:
                 f"{found.after}  (numpy.{found.target})",
             )
             return
-        targets = (
-            {n.id for n in ast.walk(node.target) if isinstance(n, ast.Name)}
-            if isinstance(node, ast.For)
-            else set()
-        )
+        targets = _names(node.target) if isinstance(node, ast.For) else set()
         fl = _flow(node, targets)
         carried = fl.carried()
         per_iter = self.block_cost(node.body)
@@ -491,21 +479,10 @@ class _Advisor:
                     return True
                 if (
                     isinstance(n.func, ast.Attribute)
-                    and n.func.attr in IO_ATTRS
+                    and n.func.attr in IO_METHODS
                     and self.sc.kind(n.func.value) != ARRAY
                 ):
-                    if n.func.attr in (
-                        "read_text",
-                        "write_text",
-                        "read_bytes",
-                        "write_bytes",
-                        "urlopen",
-                        "fetchall",
-                        "execute",
-                        "recv",
-                        "send",
-                    ):
-                        return True
+                    return True
         return False
 
     def numeric(self, node):
@@ -532,9 +509,7 @@ class _Advisor:
 
     # -- algorithmic patterns -----------------------------------------------------
     def algorithmic(self, s, chain):
-        chain_trip = 1
-        for c in chain:
-            chain_trip *= self.trip(c)
+        chain_trip = math.prod(self.trip(c) for c in chain)
         if not chain or chain_trip < self.ctx["min_trip"]:
             if isinstance(s, ast.For):
                 self.pairwise(s, chain)
@@ -546,23 +521,15 @@ class _Advisor:
             ast.With: lambda x: [i.context_expr for i in x.items],
             ast.Try: lambda x: [],
         }.get(type(s), lambda x: [x])(s)
-        seen = set()
+        seen, stored = set(), _stores(chain)
         for e in exprs:
             for n in ast.walk(e):
-                self.pattern(n, s, chain, chain_trip, seen)
+                self.pattern(n, s, stored, chain_trip, seen)
         if isinstance(s, ast.For):
             self.pairwise(s, chain)
 
-    def pattern(
-        self, n, s, chain, chain_trip, seen
-    ):  # pylint: disable=too-many-arguments
-        stored = {
-            t.id
-            for c in chain
-            for x in ast.walk(c)
-            for t in [x]
-            if isinstance(t, ast.Name) and isinstance(t.ctx, ast.Store)
-        }
+    def pattern(self, n, s, stored, chain_trip, seen):
+        """Advice on node `n` of statement `s`, inside loops that store `stored`."""
         if isinstance(n, ast.Compare) and any(
             isinstance(o, (ast.In, ast.NotIn)) for o in n.ops
         ):
@@ -599,12 +566,7 @@ class _Advisor:
                     f"`{name}.{attr}(...)` is linear, on each of ~{chain_trip} iterations",
                 )
             elif (
-                attr == "pop"
-                and n.args
-                and isinstance(n.args[0], ast.Constant)
-                and n.args[0].value == 0
-            ) or (
-                attr == "insert"
+                attr in ("pop", "insert")
                 and n.args
                 and isinstance(n.args[0], ast.Constant)
                 and n.args[0].value == 0
@@ -722,8 +684,6 @@ def scan(
         tree = ast.parse(source)
     except SyntaxError:
         return []
-    aliases = vectorize._aliases(tree)  # pylint: disable=protected-access
-    helpers = vectorize._helpers(tree)  # pylint: disable=protected-access
     ctx = {
         "defs": _defs_cost(tree),
         "min_trip": cfg.vectorize_min_trip,
@@ -732,20 +692,15 @@ def scan(
         "keep_unprofiled": keep_unprofiled,
         "serial_cost": serial_cost,
     }
-    scope = vectorize._Scope(
-        aliases, helpers, cfg, (), tree.body
-    )  # pylint: disable=protected-access
-    module = profile.find(rel, "<module>", 1, 1) if profile else None
-    out = _Advisor(scope, rel, "<module>", ctx, module).run()
-    for qual, fn in vectorize._defs(tree.body):  # pylint: disable=protected-access
-        if vectorize._decorated(fn, aliases):  # pylint: disable=protected-access
-            continue
-        a = fn.args
-        sc = vectorize._Scope(
-            aliases, helpers, cfg, a.posonlyargs + a.args + a.kwonlyargs, fn.body
-        )  # pylint: disable=protected-access
-        first = min([d.lineno for d in fn.decorator_list] + [fn.lineno])
-        measured = profile.find(rel, fn.name, first, fn.lineno) if profile else None
+    out = []
+    for qual, fn, sc in vectorize.scopes(tree, cfg):
+        if not profile:
+            measured = None
+        elif fn is None:
+            measured = profile.find(rel, "<module>", 1, 1)
+        else:
+            first = min([d.lineno for d in fn.decorator_list] + [fn.lineno])
+            measured = profile.find(rel, fn.name, first, fn.lineno)
         out += _Advisor(sc, rel, qual, ctx, measured).run()
     return out
 

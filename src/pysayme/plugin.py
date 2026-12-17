@@ -301,10 +301,10 @@ class GateItem(pytest.Item):
         share(cfg, workers)
         memory = f"{cfg.child_memory >> 20} MiB" if cfg.child_memory else "default"
         where = f", one of {workers} xdist workers" if workers else ""
-        n = len(cfg.dists)
         say(
-            f"checking {', '.join(cfg.roots)} against {n} "
-            f"distribution{'s' if n != 1 else ''} (jobs={cfg.jobs or os.cpu_count()}, "
+            f"checking {', '.join(cfg.roots)} against "
+            f"{trace.plural(len(cfg.dists), 'distribution')} "
+            f"(jobs={cfg.jobs or os.cpu_count()}, "
             f"child-memory={memory}{where})"
         )
         start = time.monotonic()

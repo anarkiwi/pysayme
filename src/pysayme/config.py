@@ -12,7 +12,8 @@ from pathlib import Path
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
-from . import extract, match, vectorize
+from . import extract, match
+from .vecexpr import EXCLUDE
 from .trace import MIN_BYTES, OUTPUT
 
 SELF = "pysayme"
@@ -85,7 +86,7 @@ class Config:
     vectorize: bool = False
     vectorize_min_trip: int = 64
     vectorize_confidence: str = "proved"
-    vectorize_exclude: list = field(default_factory=lambda: list(vectorize.EXCLUDE))
+    vectorize_exclude: list = field(default_factory=lambda: list(EXCLUDE))
     array_libs: list = field(default_factory=lambda: ["numpy", "scipy"])
     trace: bool = False
     trace_pure: list = field(default_factory=list)
@@ -147,13 +148,25 @@ def requirement_names(path):
     return out
 
 
+def project_requirements(project, runtime=True, extras=True):
+    """Requirements of a PEP 621 ``[project]`` table's `runtime` dependencies and
+    `extras`; lines that do not parse are skipped."""
+    lines = list(project.get("dependencies", [])) if runtime else []
+    for extra in project.get("optional-dependencies", {}).values() if extras else ():
+        lines += extra
+    out = []
+    for line in lines:
+        try:
+            out.append(Requirement(line))
+        except InvalidRequirement:
+            continue
+    return out
+
+
 def project_dependencies(project, runtime=True, extras=True):
     """Names of a PEP 621 ``[project]`` table's `runtime` dependencies and
     `extras`."""
-    reqs = list(project.get("dependencies", [])) if runtime else []
-    for extra in project.get("optional-dependencies", {}).values() if extras else ():
-        reqs += extra
-    return [n for n in map(_requirement, reqs) if n]
+    return [r.name for r in project_requirements(project, runtime, extras)]
 
 
 def dependents(name):
