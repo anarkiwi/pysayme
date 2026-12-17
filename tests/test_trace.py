@@ -2018,3 +2018,19 @@ def test_holders_counts_the_references_that_hold_an_object():
     box = [object()]
     got = tr.holders(box[0])
     assert got == 1
+
+
+def test_swap_and_export_restore_what_they_found(monkeypatch):
+    monkeypatch.setenv("PYSAYME_T_OLD", "old")
+    monkeypatch.delenv("PYSAYME_T_NEW", raising=False)
+    monkeypatch.setenv("PYTHONPATH", "elsewhere")
+    saved = tr.swap({"PYSAYME_T_OLD": "1", "PYSAYME_T_NEW": "2"})
+    assert (os.environ["PYSAYME_T_OLD"], os.environ["PYSAYME_T_NEW"]) == ("1", "2")
+    assert os.environ["PYTHONPATH"] == "elsewhere"
+    tr.restore(saved)
+    assert os.environ["PYSAYME_T_OLD"] == "old" and "PYSAYME_T_NEW" not in os.environ
+    saved = tr.export({"PYSAYME_T_NEW": "3"})
+    child = os.environ["PYTHONPATH"].split(os.pathsep)
+    assert child[1:] == ["elsewhere"] and child[0].endswith("_child")
+    tr.restore(saved)
+    assert os.environ["PYTHONPATH"] == "elsewhere" and "PYSAYME_T_NEW" not in os.environ

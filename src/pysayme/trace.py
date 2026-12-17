@@ -1188,13 +1188,21 @@ if os.environ.get("REDUNDANCY_NO_JIT") == "1":
     no_jit()
 
 
+def swap(values: dict) -> dict:
+    """Set the environment variables `values` (name -> text); what each was, for
+    `restore`."""
+    saved = {name: os.environ.get(name) for name in values}
+    os.environ.update(values)
+    return saved
+
+
 def export(values: dict) -> dict:
     """Hand the interpreters this process starts from now on the environment variables
     `values` (name -> text), with `_CHILD` (only ``sitecustomize.py``) ahead on their
     ``PYTHONPATH``; what each variable was, for `restore`. Tracing and a churn backend
     following a test's workers (`pysayme.workers`) both start a child this way."""
-    saved = {name: os.environ.get(name) for name in (*values, "PYTHONPATH")}
-    os.environ.update(values)
+    saved = swap(values)
+    saved.setdefault("PYTHONPATH", os.environ.get("PYTHONPATH"))
     ahead = saved["PYTHONPATH"]
     if _CHILD not in (ahead or "").split(os.pathsep):
         os.environ["PYTHONPATH"] = _CHILD + (os.pathsep + ahead if ahead else "")
@@ -1202,7 +1210,7 @@ def export(values: dict) -> dict:
 
 
 def restore(saved: dict) -> None:
-    """The environment variables as `export` found them."""
+    """The environment variables as `swap` or `export` found them."""
     for name, value in saved.items():
         if value is None:
             os.environ.pop(name, None)

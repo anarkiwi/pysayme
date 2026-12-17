@@ -20,7 +20,7 @@ from typing import NamedTuple
 
 from tqdm import tqdm
 
-from . import extract, probe
+from . import extract, probe, trace
 
 IMPORT_TIMEOUT = 60.0
 WATCH_S = 0.05
@@ -249,16 +249,11 @@ class Workers:
         args = (self.fn, self._home.name, send)
         child = self._ctx.Process(target=_serve, args=args, daemon=True)
         with self._lock:
-            saved = {k: os.environ.get(k) for k in CHILD_ENV}
-            os.environ.update(CHILD_ENV)
+            saved = trace.swap(CHILD_ENV)
             try:
                 child.start()
             finally:
-                for k, v in saved.items():
-                    if v is None:
-                        os.environ.pop(k)
-                    else:
-                        os.environ[k] = v
+                trace.restore(saved)
         send.close()
         return child, recv
 
