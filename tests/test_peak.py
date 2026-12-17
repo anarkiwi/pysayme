@@ -340,7 +340,7 @@ def test_a_survey_in_process_ranks_the_call_that_held_most(here, tmp_path):
     finally:
         survey.stop()
     path = tmp_path / "s.jsonl"
-    churn.append(path, survey.lines())
+    churn.append(path, survey.records())
     rows = ranked(churn.load(path))
     assert rows[0]["func"] == "proj.py:padded" and rows[0]["test"] == "t::outer"
     assert rows[0]["callers"] == ["proj.py:outer"]
