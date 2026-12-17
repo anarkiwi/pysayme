@@ -40,20 +40,21 @@ made inside a traced call is the outer call's work. Traces nest, and threads are
 independently.
 
 Settings: the ``trace-*`` keys of ``[tool.pysayme]`` in ``pyproject.toml``, each overridden
-by an environment variable. See ``docs/trace.md``.
+by the environment variable ``PYSAYME_TRACE_<KEY>`` (``trace-pure``: ``PYSAYME_TRACE_PURE``).
+See ``docs/trace.md``.
 
-| key | variable | meaning |
-|---|---|---|
-| ``trace-pure`` | ``REDUNDANCY_PURE`` | ``module:function`` to record: pure in their arguments |
-| ``trace-primitives`` | ``REDUNDANCY_PRIMITIVES`` | more ``module:function`` to record |
-| ``trace-forwarders`` | ``REDUNDANCY_FORWARDERS`` | files that only forward to a primitive |
-| ``trace-ignore`` | ``REDUNDANCY_IGNORE`` | more argument names left out of every key |
-| ``trace-output`` | ``REDUNDANCY_TRACE`` | the trace file a pytest run writes |
-| ``trace-children`` | ``REDUNDANCY_CHILDREN`` | trace spawned interpreters too (default true) |
-| ``trace-memory`` | ``REDUNDANCY_MEMORY`` | run the arrays backend beside the trace (facts only) |
+| key | meaning |
+|---|---|
+| ``trace-pure`` | ``module:function`` to record: pure in their arguments |
+| ``trace-primitives`` | more ``module:function`` to record |
+| ``trace-forwarders`` | files that only forward to a primitive |
+| ``trace-ignore`` | more argument names left out of every key |
+| ``trace-output`` | the trace file a pytest run writes |
+| ``trace-children`` | trace spawned interpreters too (default true) |
+| ``trace-memory`` | run the arrays backend beside the trace (facts only) |
 
-``REDUNDANCY_NO_JIT=1``, or ``no_jit()`` before the project is imported, runs numba kernels
-as Python and records each as one op. Kernels then run at interpreter speed, so counts are
+``PYSAYME_TRACE_NO_JIT=1``, or ``no_jit()`` before the project is imported, runs numba
+kernels as Python and records each as one op. Kernels then run at interpreter speed, so counts are
 meaningful in that mode and times are not.
 
 Arrays are digested in full, so a trace is a measurement run and never a default. This
@@ -158,6 +159,18 @@ PRIMITIVES = (
 )
 #: The trace file a pytest run writes, relative to the pyproject's directory.
 OUTPUT = ".pysayme/trace.jsonl"
+#: The prefix of the variables that set the tracer: ``<ENV><KEY>`` overrides ``trace-<key>``.
+ENV = "PYSAYME_TRACE_"
+#: Run numba kernels as Python (`no_jit`); say why a child is not traced.
+NO_JIT, DEBUG = ENV + "NO_JIT", ENV + "DEBUG"
+#: What a traced process hands the interpreters it spawns (`export`): the file each child
+#: traces into, the settings' base directory, the test running and the trace's tag.
+CHILD_OUTPUT, CHILD_BASE, CHILD_SCOPE, CHILD_TAG = (
+    ENV + "CHILD_OUTPUT",
+    ENV + "BASE",
+    ENV + "SCOPE",
+    ENV + "TAG",
+)
 #: The fewest input bytes a repeat must have to be a gate finding.
 MIN_BYTES = 4096
 #: The prefix of a repeat's allowlist key.
@@ -284,27 +297,27 @@ def settings() -> dict:
     pyproject = _SOURCE["pyproject"]
     # A traced child takes its settings from the parent's environment, not from whatever
     # project its working directory happens to be in.
-    child = "REDUNDANCY_CHILD_OUTPUT" in os.environ
+    child = CHILD_OUTPUT in os.environ
     table = {} if child else _table(pyproject)
-    base = (os.environ.get("REDUNDANCY_BASE") if child else None) or os.path.dirname(
+    base = (os.environ.get(CHILD_BASE) if child else None) or os.path.dirname(
         os.path.abspath(pyproject)
     )
 
-    def listed(variable: str, key: str) -> tuple:
-        text = os.environ.get(variable)
+    def listed(key: str) -> tuple:
+        text = os.environ.get(ENV + key.upper())
         found = text.split(",") if text is not None else table.get(f"trace-{key}", [])
         return tuple(one for one in found if one)
 
-    children = os.environ.get("REDUNDANCY_CHILDREN")
-    memory = os.environ.get("REDUNDANCY_MEMORY")
-    output = os.environ.get("REDUNDANCY_TRACE") or os.path.join(
+    children = os.environ.get(ENV + "CHILDREN")
+    memory = os.environ.get(ENV + "MEMORY")
+    output = os.environ.get(ENV + "OUTPUT") or os.path.join(
         base, table.get("trace-output", OUTPUT)
     )
     return {
-        "pure": listed("REDUNDANCY_PURE", "pure"),
-        "primitives": listed("REDUNDANCY_PRIMITIVES", "primitives"),
-        "forwarders": listed("REDUNDANCY_FORWARDERS", "forwarders"),
-        "ignore": listed("REDUNDANCY_IGNORE", "ignore"),
+        "pure": listed("pure"),
+        "primitives": listed("primitives"),
+        "forwarders": listed("forwarders"),
+        "ignore": listed("ignore"),
         "output": os.path.abspath(output),
         "children": (
             table.get("trace-children", True) if children is None else children != "0"
@@ -796,7 +809,7 @@ class Trace:
     @scope.setter
     def scope(self, value: str) -> None:
         self._scope = value
-        self._export("REDUNDANCY_SCOPE", value)
+        self._export(CHILD_SCOPE, value)
 
     @property
     def tag(self) -> str:
@@ -805,7 +818,7 @@ class Trace:
     @tag.setter
     def tag(self, value: str) -> None:
         self._tag = value
-        self._export("REDUNDANCY_TAG", value)
+        self._export(CHILD_TAG, value)
 
     def _export(self, name: str, value: str) -> None:
         """Hand a spawned interpreter the scope or tag it starts in."""
@@ -868,13 +881,11 @@ class Trace:
             self.patch_all(load=False)
         if self.children:
             # The child reads its settings from here, not from its own working directory.
-            handed = {
-                f"REDUNDANCY_{key.upper()}": ",".join(settings()[key]) for key in _LISTS
-            }
+            handed = {ENV + key.upper(): ",".join(settings()[key]) for key in _LISTS}
             self._env = export(
-                {**handed, "REDUNDANCY_CHILD_OUTPUT": os.path.abspath(self.output),
-                 "REDUNDANCY_SCOPE": self._scope, "REDUNDANCY_TAG": self._tag,
-                 "REDUNDANCY_BASE": settings()["base"]}
+                {**handed, CHILD_OUTPUT: os.path.abspath(self.output),
+                 CHILD_SCOPE: self._scope, CHILD_TAG: self._tag,
+                 CHILD_BASE: settings()["base"]}
             )  # fmt: skip
         _warn_compiled()
         return self
@@ -934,7 +945,7 @@ def _recorded(op: str, function):
         finally:
             trace._local.depth = 0
 
-    traced.__redundancy_wrapped__ = function
+    traced.__pysayme_wrapped__ = function
     return traced
 
 
@@ -944,7 +955,7 @@ def _wrap(spec: str, original):
     if hasattr(original, "cache_parameters") and hasattr(original, "__wrapped__"):
         inner = _recorded(spec, original.__wrapped__)
         wrapped = functools.lru_cache(**original.cache_parameters())(inner)
-        wrapped.__redundancy_wrapped__ = original
+        wrapped.__pysayme_wrapped__ = original
         return wrapped
     return _recorded(spec, original)
 
@@ -1153,7 +1164,7 @@ def no_jit() -> None:
     recorded, and entering a `Trace` warns of any it finds.
     """
     os.environ["NUMBA_DISABLE_JIT"] = "1"
-    os.environ["REDUNDANCY_NO_JIT"] = "1"
+    os.environ[NO_JIT] = "1"
     try:
         import numba  # pylint: disable=import-outside-toplevel
     except ImportError:
@@ -1170,7 +1181,7 @@ def no_jit() -> None:
 def _warn_compiled() -> None:
     """Warn of numba kernels already compiled when the JIT was meant to be off."""
     dispatcher = getattr(sys.modules.get("numba.core.dispatcher"), "Dispatcher", None)
-    if os.environ.get("REDUNDANCY_NO_JIT") != "1" or dispatcher is None:
+    if os.environ.get(NO_JIT) != "1" or dispatcher is None:
         return
     held = sorted(
         f"{holder.__name__}.{name}"
@@ -1187,7 +1198,7 @@ def _warn_compiled() -> None:
         )
 
 
-if os.environ.get("REDUNDANCY_NO_JIT") == "1":
+if os.environ.get(NO_JIT) == "1":
     no_jit()
 
 
@@ -1242,16 +1253,16 @@ def on_exit(leave) -> None:
 def start_child() -> None:
     """Trace this interpreter, which a traced process spawned, into its own file.
 
-    ``sitecustomize.py`` calls this when ``REDUNDANCY_CHILD_OUTPUT`` is set. The scope and tag
+    ``sitecustomize.py`` calls this when ``PYSAYME_TRACE_CHILD_OUTPUT`` is set. The scope and tag
     are those the parent had when it spawned the interpreter, so a pool created once keeps
     them for its life. A process forked from it (a ``forkserver``'s workers, the default
     start method on Linux from 3.14) traces on into a file of its own, without the calls
     the interpreter it forked from held.
     """
-    out = os.environ["REDUNDANCY_CHILD_OUTPUT"]
+    out = os.environ[CHILD_OUTPUT]
     trace = Trace(output=f"{out}.child-{os.getpid()}", flush=FLUSH_CALLS)
-    trace._scope = os.environ.get("REDUNDANCY_SCOPE", "-")
-    trace._tag = os.environ.get("REDUNDANCY_TAG", "")
+    trace._scope = os.environ.get(CHILD_SCOPE, "-")
+    trace._tag = os.environ.get(CHILD_TAG, "")
     trace.__enter__()  # pylint: disable=unnecessary-dunder-call
 
     def forked() -> None:
@@ -1264,7 +1275,7 @@ def start_child() -> None:
 
     def leave() -> None:
         trace.dump()
-        if os.environ.get("REDUNDANCY_DEBUG"):
+        if os.environ.get(DEBUG):
             lost = [
                 spec
                 for spec in settings()["pure"] + settings()["primitives"]
@@ -1765,12 +1776,12 @@ def paused():
         held = trace is not None and trace in _STACK
         if held:
             _STACK.remove(trace)
-    child = os.environ.pop("REDUNDANCY_CHILD_OUTPUT", None)
+    child = os.environ.pop(CHILD_OUTPUT, None)
     try:
         yield
     finally:
         if child is not None:
-            os.environ["REDUNDANCY_CHILD_OUTPUT"] = child
+            os.environ[CHILD_OUTPUT] = child
         with _LOCK:
             if held:
                 _STACK.append(trace)

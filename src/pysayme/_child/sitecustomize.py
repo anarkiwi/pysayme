@@ -2,7 +2,7 @@
 
 Python imports ``sitecustomize`` at startup from anywhere on ``sys.path``. A `Trace` entered
 with ``children=True`` puts this directory, which holds nothing else, on ``PYTHONPATH`` and
-sets ``REDUNDANCY_CHILD_OUTPUT``, so a spawned worker (a ``ProcessPoolExecutor`` under the
+sets ``PYSAYME_TRACE_CHILD_OUTPUT``, so a spawned worker (a ``ProcessPoolExecutor`` under the
 ``spawn`` start method, a ``subprocess``) starts tracing before it imports the project.
 Nothing happens where that variable is unset.
 
@@ -38,13 +38,13 @@ def _tracer():
     return module
 
 
-if os.environ.get("REDUNDANCY_CHILD_OUTPUT"):
+if os.environ.get("PYSAYME_TRACE_CHILD_OUTPUT"):
     # Tracing is the parent's wish and never the reason another program fails or prints
     # to stderr: an interpreter without numpy, or any other fault, runs untraced.
     try:
         _tracer().start_child()
     except Exception as bad:  # pylint: disable=broad-exception-caught
-        if os.environ.get("REDUNDANCY_DEBUG"):
+        if os.environ.get("PYSAYME_TRACE_DEBUG"):
             print(
                 f"pysayme.trace: not tracing this interpreter: {bad!r}",
                 file=sys.stderr,
@@ -57,7 +57,7 @@ if os.environ.get("PYSAYME_CHILD"):
             sys.path.append(os.path.dirname(os.path.dirname(_HERE)))
         importlib.import_module("pysayme.workers").start_child()
     except Exception as bad:  # pylint: disable=broad-exception-caught
-        if os.environ.get("REDUNDANCY_DEBUG"):
+        if os.environ.get("PYSAYME_TRACE_DEBUG"):
             print(f"pysayme.workers: not following: {bad!r}", file=sys.stderr)
 
 # Another `sitecustomize` on the path, one this file shadows, still runs.

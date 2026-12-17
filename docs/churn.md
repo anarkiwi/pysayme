@@ -359,7 +359,7 @@ caller called (`kernel`). What happens inside a kernel is invisible.
 
 ### Arrays beside a trace (`trace-memory`)
 
-`trace-memory = true` in `[tool.pysayme]` (or `REDUNDANCY_MEMORY=1`) runs the arrays
+`trace-memory = true` in `[tool.pysayme]` (or `PYSAYME_TRACE_MEMORY=1`) runs the arrays
 backend in the same pytest run as the trace gate ([docs/trace.md](trace.md)), so one run
 gives both. Its facts go to `<trace-output>.arrays.jsonl` (`.pysayme/trace.jsonl.arrays.jsonl`
 by default), which every xdist worker appends to and the process that saw every test

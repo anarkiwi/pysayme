@@ -288,7 +288,7 @@ def fixture_here(monkeypatch, project):  # pylint: disable=redefined-outer-name
 
     tracing = tracemalloc.is_tracing()
     monkeypatch.chdir(project)
-    monkeypatch.delenv("REDUNDANCY_BASE", raising=False)
+    monkeypatch.delenv("PYSAYME_TRACE_BASE", raising=False)
     trace.use(project / "pyproject.toml")
     monkeypatch.syspath_prepend(str(project))
     sys.modules.pop("proj", None)

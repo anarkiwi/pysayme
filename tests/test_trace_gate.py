@@ -76,9 +76,9 @@ def test_broken():
 def fixture_proj(pytester, monkeypatch):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(pytester.path.parent))
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    monkeypatch.setenv("REDUNDANCY_CHILDREN", "0")
-    for name in ("PURE", "PRIMITIVES", "FORWARDERS", "IGNORE", "TRACE"):
-        monkeypatch.delenv(f"REDUNDANCY_{name}", raising=False)
+    monkeypatch.setenv("PYSAYME_TRACE_CHILDREN", "0")
+    for name in ("PURE", "PRIMITIVES", "FORWARDERS", "IGNORE", "OUTPUT"):
+        monkeypatch.delenv(f"PYSAYME_TRACE_{name}", raising=False)
     write_tree(pytester.path, PROJECT)
     yield pytester
     trace.use("pyproject.toml")

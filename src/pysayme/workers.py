@@ -151,7 +151,7 @@ class _Child:
         try:
             churn.append(self.spec["path"], self.lines())
         except Exception as bad:  # pylint: disable=broad-exception-caught
-            if os.environ.get("REDUNDANCY_DEBUG"):
+            if os.environ.get(trace.DEBUG):
                 print(f"pysayme.workers: not written: {bad!r}", file=sys.stderr)
 
 
