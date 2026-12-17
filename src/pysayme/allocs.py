@@ -278,7 +278,7 @@ class Plugin:
 
     def __init__(self, path: str, keep: str | None, native: bool):
         self.path, self.keep, self.native = path, keep, native
-        self.follow = os.environ.get("PYSAYME_CHILDREN", "1") != "0"
+        self.follow = workers.following()
         self.folder = Folder()
         self.tmp = tempfile.mkdtemp(prefix="pysayme-churn-")
         self.count = 0

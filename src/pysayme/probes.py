@@ -46,14 +46,14 @@ import numpy as np
 import pytest
 from _pytest.runner import runtestprotocol
 
-from . import __version__, arraylike, churn, naming, trace
+from . import __version__, arraylike, churn, naming, policy, trace
 from .arraylike import isa
 from .arrays import returned
 
 ENV = "PYSAYME_PROBES"
 BACKEND = "probes"
 #: Smallest array, in bytes, probed.
-MIN_BYTES = 1 << 16
+MIN_BYTES = policy.PROBES_MIN_BYTES
 #: Arrays probed in one test (the largest first), and tests each array is probed in.
 PER_TEST = 6
 PER_FUNC = 2

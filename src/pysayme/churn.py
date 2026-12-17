@@ -175,13 +175,18 @@ def read_records(path) -> list[dict]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
+def floor_env(env: str) -> str:
+    """The variable that overrides the floor of the backend whose facts file `env` names."""
+    return env + "_MIN_BYTES"
+
+
 def configure(config, env: str, floor: int, plugin, name: str):
     """Register ``plugin(path, floor)`` with pytest as `name` when the variable `env` names
     a facts file, and return it; ``<env>_MIN_BYTES`` overrides `floor`."""
     path = os.environ.get(env)
     if not path:
         return None
-    floor = int(os.environ.get(env + "_MIN_BYTES", floor))
+    floor = int(os.environ.get(floor_env(env), floor))
     made = plugin(path, floor)
     config.pluginmanager.register(made, name)
     return made

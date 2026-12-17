@@ -225,12 +225,21 @@ def test_workers_judge_a_tasks_peak_not_a_sample(monkeypatch):
         assert pool.map(["rtmods.spike"], 30, progress=False)[0] is not None
 
 
+def test_status_keeps_the_fields_read_before_a_malformed_one(monkeypatch, tmp_path):
+    (tmp_path / "7").mkdir()
+    (tmp_path / "7" / "status").write_text("Name: x\nVmRSS:\t 2 kB\nVmHWM: many kB\n")
+    monkeypatch.setattr(runtime, "PROC", str(tmp_path))
+    assert runtime.status(7) == {"VmRSS": 2048}
+    assert runtime.resident(7) == 2048 and runtime.peak(7) == 0
+
+
 def test_memory_reading(tmp_path):
     assert runtime.resident(os.getpid()) > 0
     assert runtime.resident(2**22 + 1) == 0
     assert runtime.peak(os.getpid()) >= runtime.resident(os.getpid()) > 0
     assert runtime.peak(2**22 + 1) == 0
-    runtime.reset_peak(2**22 + 1)
+    assert not runtime.reset_peak(2**22 + 1)
+    assert runtime.status()["VmHWM"] >= runtime.status()["VmRSS"] > 0
     assert (
         0
         < runtime.memory_total()

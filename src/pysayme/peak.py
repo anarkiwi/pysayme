@@ -42,7 +42,17 @@ import types
 
 import numpy as np
 
-from . import arraylike, backend, churn, guard, naming, trace, workers
+from . import (
+    __version__,
+    arraylike,
+    backend,
+    churn,
+    guard,
+    naming,
+    policy,
+    trace,
+    workers,
+)
 from .arraylike import isa
 from .churn import mb
 from .trace import SOLE as _SOLE
@@ -57,7 +67,7 @@ FOCUS = ENV + "_FOCUS"
 #: The input size, in bytes, of the call the survey ranked: a focus prefers one that size.
 GIVEN = ENV + "_GIVEN"
 #: Smallest excess, in bytes, a call is recorded with; smallest block or C peak reported.
-MIN_BYTES = 1 << 20
+MIN_BYTES = policy.MIN_BYTES
 BLOCK = 1 << 16
 #: Frames tracemalloc keeps per allocation in a focus run.
 FRAMES = 25
@@ -129,7 +139,6 @@ def _given(code, frame) -> int:
 
 
 #: How the facts name files, functions and lines (`pysayme.naming`).
-_Names = naming.Names
 _site = naming.dependency
 
 
@@ -243,10 +252,8 @@ class Survey:
              "imported": imported}
         )  # fmt: skip
 
-    def lines(self) -> list[dict]:
+    def records(self) -> list[dict]:
         """The facts records of this process: a ``run`` header, then the rest."""
-        from . import __version__  # pylint: disable=import-outside-toplevel
-
         return self.facts.lines(__version__, self.guard.lines())
 
     def start(self) -> bool:
@@ -280,9 +287,6 @@ class Survey:
         """In a worker: what the parent held is dropped (`backend.follow`)."""
         self.facts = churn.Recorder(self.min_bytes)
         self.scope = test
-
-    def records(self) -> list[dict]:
-        return self.lines()
 
     def stop(self) -> None:
         self.guard.uninstall()
@@ -582,13 +586,13 @@ def report(row: dict, focus: dict | None) -> list[str]:
     out = [
         f"{row['func']}: held {mb(row['excess'])} above its start, {mb(row['over'])} "
         f"beyond its inputs ({mb(row['given'])}) and result ({mb(row['made'])}), "
-        f"{row['ratio']:.1f}x the larger{within} ({row['calls']} "
-        f"call{'s' if row['calls'] != 1 else ''} over the floor; this one in "
+        f"{row['ratio']:.1f}x the larger{within} ({trace.plural(row['calls'], 'call')} "
+        "over the floor; this one in "
         f"{row['test']})"
     ]
     if row.get("once"):
         out.append(
-            f"    left out: {row['once']} one-time cost{'s' if row['once'] != 1 else ''} "
+            f"    left out: {trace.plural(row['once'], 'one-time cost')} "
             f"(a first call at its input size, up to {mb(row['once_bytes'])} more than "
             "a later one as large)"
         )

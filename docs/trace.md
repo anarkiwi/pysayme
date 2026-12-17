@@ -215,10 +215,6 @@ with trace.Trace() as t:
 t.dump("trace.jsonl")
 ```
 
-`tools/trace_redundancy.py` is the same module under its old name
-(`PYTHONPATH=tools pytest -p trace_redundancy`, `python tools/trace_redundancy.py report
-...`): that plugin traces every run and does not judge it.
-
 ## Settings
 
 The `trace-*` keys of `[tool.pysayme]` (see the README's configuration table). An
@@ -227,13 +223,13 @@ hands its settings to the interpreters it spawns.
 
 | Key | Variable | Meaning |
 |---|---|---|
-| `trace-pure` | `REDUNDANCY_PURE` | `module:function` to record: functions that are pure in their arguments (comma separated in the variable) |
-| `trace-primitives` | `REDUNDANCY_PRIMITIVES` | more `module:function` to record, beside the built-in list; any function works, not only project code |
-| `trace-forwarders` | `REDUNDANCY_FORWARDERS` | file names of project modules that only forward to a primitive; a call site and a key skip them and name their caller |
-| `trace-ignore` | `REDUNDANCY_IGNORE` | more argument names to leave out of every key |
-| `trace-output` | `REDUNDANCY_TRACE` | the trace file, relative to the pyproject's directory; `.pysayme/trace.jsonl` |
-| `trace-children` | `REDUNDANCY_CHILDREN` | trace the interpreters a traced process spawns; `true` (`0` turns it off) |
-| `trace-memory` | `REDUNDANCY_MEMORY` | also run the arrays backend beside the trace and write its facts to `<trace-output>.arrays.jsonl`; `false` (`1` turns it on). Facts only: nothing in them is judged |
+| `trace-pure` | `PYSAYME_TRACE_PURE` | `module:function` to record: functions that are pure in their arguments (comma separated in the variable) |
+| `trace-primitives` | `PYSAYME_TRACE_PRIMITIVES` | more `module:function` to record, beside the built-in list; any function works, not only project code |
+| `trace-forwarders` | `PYSAYME_TRACE_FORWARDERS` | file names of project modules that only forward to a primitive; a call site and a key skip them and name their caller |
+| `trace-ignore` | `PYSAYME_TRACE_IGNORE` | more argument names to leave out of every key |
+| `trace-output` | `PYSAYME_TRACE_OUTPUT` | the trace file, relative to the pyproject's directory; `.pysayme/trace.jsonl` |
+| `trace-children` | `PYSAYME_TRACE_CHILDREN` | trace the interpreters a traced process spawns; `true` (`0` turns it off) |
+| `trace-memory` | `PYSAYME_TRACE_MEMORY` | also run the arrays backend beside the trace and write its facts to `<trace-output>.arrays.jsonl`; `false` (`1` turns it on). Facts only: nothing in them is judged |
 
 A `trace-pure` or `trace-primitives` name that does not resolve stops the run with an
 error, so a mistyped entry cannot silently trace nothing. A built-in primitive that is not
@@ -259,7 +255,7 @@ else that shares the name) when it starts, so a second run does not double the f
 
 Threads are traced independently. A worker process is a fresh interpreter, so a traced
 process (with `trace-children`, the default) puts `pysayme/_child`, which holds only a
-`sitecustomize.py`, on `PYTHONPATH` and sets `REDUNDANCY_CHILD_OUTPUT`; any Python it then
+`sitecustomize.py`, on `PYTHONPATH` and sets `PYSAYME_TRACE_CHILD_OUTPUT`; any Python it then
 starts, including a `ProcessPoolExecutor` under the `spawn` or `forkserver` start method
 (the default on Linux from Python 3.14), starts a trace before it imports the project. A
 process forked from a traced interpreter, as a forkserver's workers are, traces on into a
@@ -270,7 +266,7 @@ exits, so a worker that is killed loses little. A child does not read the `pypro
 of its own working directory, and names functions relative to the parent's project.
 
 Tracing never makes another program fail. A child that cannot trace (no numpy, a fault)
-runs untraced and prints nothing, unless `REDUNDANCY_DEBUG` is set. Set
+runs untraced and prints nothing, unless `PYSAYME_TRACE_DEBUG` is set. Set
 `trace-children = false` to leave every subprocess alone. A child takes the scope and tag
 the parent had when it was started, so a pool created once keeps them for its life. A
 `sitecustomize` the tracer shadows still runs.
@@ -290,7 +286,7 @@ on the static checks, to catch entries that no longer match.
 
 ## Numba kernels
 
-`REDUNDANCY_NO_JIT=1`, or `pysayme.trace.no_jit()` before the project is imported, sets
+`PYSAYME_TRACE_NO_JIT=1`, or `pysayme.trace.no_jit()` before the project is imported, sets
 `NUMBA_DISABLE_JIT` and replaces `numba.njit` and `numba.jit` so each kernel is the plain
 function behind a recorder: a kernel run twice on the same bytes is seen, and the numpy
 calls inside it are the kernel's, not separate ops. A kernel is named by its module and

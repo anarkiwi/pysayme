@@ -1,4 +1,4 @@
-"""The redundancy tracer: repeats on identical bytes are found; what it cannot key, what it
+"""The tracer (`pysayme.trace`): repeats on identical bytes are found; what it cannot key, what it
 should not count and what must not break the traced code are not."""
 
 # One file for one module, so that its fixtures are shared.
@@ -26,7 +26,6 @@ import pytest
 from pysayme import Config
 from pysayme import trace as tr
 
-TOOLS = Path(__file__).resolve().parents[1] / "tools"
 CHILD = Path(tr.__file__).resolve().parent / "_child"
 
 pytest_plugins = ["pytester"]
@@ -36,7 +35,7 @@ SETTINGS = (
     "PRIMITIVES",
     "FORWARDERS",
     "IGNORE",
-    "TRACE",
+    "OUTPUT",
     "CHILDREN",
     "NO_JIT",
     "BASE",
@@ -49,7 +48,7 @@ def fixture_fresh(monkeypatch, tmp_path):
     """No settings in the environment, an empty working directory, and settings read afresh."""
     monkeypatch.chdir(tmp_path)
     for name in SETTINGS:
-        monkeypatch.delenv(f"REDUNDANCY_{name}", raising=False)
+        monkeypatch.delenv(f"PYSAYME_TRACE_{name}", raising=False)
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)  # this run is not a worker
     tr.use("pyproject.toml")
     yield tmp_path
@@ -73,7 +72,9 @@ def fixture_project(monkeypatch):
     monkeypatch.setitem(sys.modules, "proj", module)
 
     def named(*names):
-        monkeypatch.setenv("REDUNDANCY_PURE", ",".join(f"proj:{one}" for one in names))
+        monkeypatch.setenv(
+            "PYSAYME_TRACE_PURE", ",".join(f"proj:{one}" for one in names)
+        )
         tr.settings.cache_clear()
         return module
 
@@ -363,7 +364,7 @@ def test_a_primitive_that_is_not_installed_is_not_an_error(monkeypatch):
 
 def test_more_primitives_come_from_the_settings(project, monkeypatch):
     project.heavy = lambda values: values
-    monkeypatch.setenv("REDUNDANCY_PRIMITIVES", "proj:heavy")
+    monkeypatch.setenv("PYSAYME_TRACE_PRIMITIVES", "proj:heavy")
     tr.settings.cache_clear()
     with tr.Trace() as trace:
         project.heavy(signal(10))
@@ -391,7 +392,7 @@ def fixture_numba(monkeypatch):
     tr.no_jit()
     yield stand_in
     os.environ.pop("NUMBA_DISABLE_JIT", None)
-    os.environ.pop("REDUNDANCY_NO_JIT", None)
+    os.environ.pop("PYSAYME_TRACE_NO_JIT", None)
 
 
 def test_no_jit_turns_numba_off_and_replaces_both_decorators(numba):
@@ -475,7 +476,7 @@ def test_a_kernel_compiled_before_no_jit_is_warned_of(monkeypatch):
     holder = types.ModuleType("compiled_early")
     holder.kernel = Dispatcher()
     monkeypatch.setitem(sys.modules, "compiled_early", holder)
-    monkeypatch.setenv("REDUNDANCY_NO_JIT", "1")
+    monkeypatch.setenv("PYSAYME_TRACE_NO_JIT", "1")
     with pytest.warns(RuntimeWarning, match="compiled_early.kernel"):
         with tr.Trace():
             pass
@@ -527,9 +528,9 @@ def test_settings_come_from_pyproject_and_the_environment_overrides_them(
         "memory": False,
         "base": str(fresh / "sub"),
     }
-    monkeypatch.setenv("REDUNDANCY_PURE", "a:b,c:d")
-    monkeypatch.setenv("REDUNDANCY_TRACE", "from-env.jsonl")
-    monkeypatch.setenv("REDUNDANCY_CHILDREN", "1")
+    monkeypatch.setenv("PYSAYME_TRACE_PURE", "a:b,c:d")
+    monkeypatch.setenv("PYSAYME_TRACE_OUTPUT", "from-env.jsonl")
+    monkeypatch.setenv("PYSAYME_TRACE_CHILDREN", "1")
     tr.settings.cache_clear()
     got = tr.settings()
     assert got["pure"] == ("a:b", "c:d")
@@ -542,8 +543,8 @@ def test_a_child_takes_its_base_from_the_parent(fresh, monkeypatch):
     (fresh / "pyproject.toml").write_text(
         "[tool.pysayme]\ntrace-pure = ['x:y']\n", encoding="utf-8"
     )
-    monkeypatch.setenv("REDUNDANCY_CHILD_OUTPUT", str(fresh / "t.jsonl"))
-    monkeypatch.setenv("REDUNDANCY_BASE", "/the/parents/project")
+    monkeypatch.setenv("PYSAYME_TRACE_CHILD_OUTPUT", str(fresh / "t.jsonl"))
+    monkeypatch.setenv("PYSAYME_TRACE_BASE", "/the/parents/project")
     tr.settings.cache_clear()
     assert tr.settings()["base"] == "/the/parents/project"
     assert not tr.settings()["pure"]
@@ -560,7 +561,7 @@ def test_a_forwarder_is_skipped_when_a_call_site_is_named(fresh, monkeypatch):
     x = signal(11)
     with tr.Trace() as plain:
         forward.go(x)
-    monkeypatch.setenv("REDUNDANCY_FORWARDERS", "forward.py")
+    monkeypatch.setenv("PYSAYME_TRACE_FORWARDERS", "forward.py")
     tr.settings.cache_clear()
     with tr.Trace() as skipped:
         forward.go(x)
@@ -691,8 +692,8 @@ def test_repeats(built):
 def run_plugin(pytester, monkeypatch, worker=None, name="trace.jsonl"):
     """The plugin over `TEST_FILE` in this process: its trace file's path and the result."""
     out = pytester.path / name
-    monkeypatch.setenv("REDUNDANCY_TRACE", str(out))
-    monkeypatch.setenv("REDUNDANCY_CHILDREN", "0")
+    monkeypatch.setenv("PYSAYME_TRACE_OUTPUT", str(out))
+    monkeypatch.setenv("PYSAYME_TRACE_CHILDREN", "0")
     if worker:
         monkeypatch.setenv("PYTEST_XDIST_WORKER", worker)
     tr.settings.cache_clear()
@@ -740,7 +741,7 @@ def test_a_worker_writes_its_own_file_and_leaves_the_others(pytester, monkeypatc
 def test_a_setting_that_names_nothing_stops_the_run_before_it_starts(
     pytester, monkeypatch
 ):
-    monkeypatch.setenv("REDUNDANCY_PURE", "nowhere:nothing")
+    monkeypatch.setenv("PYSAYME_TRACE_PURE", "nowhere:nothing")
     out, done = run_plugin(pytester, monkeypatch)
     assert done.ret == 4
     done.stdout.fnmatch_lines(["*nowhere:nothing*"])
@@ -753,9 +754,9 @@ def test_a_setting_that_names_nothing_stops_the_run_before_it_starts(
 
 def test_a_child_interpreter_traces_itself_into_its_own_file(monkeypatch, tmp_path):
     out = tmp_path / "trace.jsonl"
-    monkeypatch.setenv("REDUNDANCY_CHILD_OUTPUT", str(out))
-    monkeypatch.setenv("REDUNDANCY_SCOPE", "the parent's test")
-    monkeypatch.setenv("REDUNDANCY_TAG", "a pass")
+    monkeypatch.setenv("PYSAYME_TRACE_CHILD_OUTPUT", str(out))
+    monkeypatch.setenv("PYSAYME_TRACE_SCOPE", "the parent's test")
+    monkeypatch.setenv("PYSAYME_TRACE_TAG", "a pass")
     hooks = []
     monkeypatch.setattr(
         tr.multiprocessing.util, "Finalize", lambda *a, **k: hooks.append(a)
@@ -779,12 +780,12 @@ def test_a_trace_with_children_hands_the_environment_on_and_takes_it_back(
     monkeypatch.setenv("PYTHONPATH", "/somewhere")
     with tr.Trace(output=str(tmp_path / "t.jsonl"), children=True) as trace:
         trace.scope, trace.tag = "a test", "a pass"
-        assert os.environ["REDUNDANCY_CHILD_OUTPUT"] == str(tmp_path / "t.jsonl")
-        assert os.environ["REDUNDANCY_SCOPE"] == "a test"
-        assert os.environ["REDUNDANCY_TAG"] == "a pass"
+        assert os.environ["PYSAYME_TRACE_CHILD_OUTPUT"] == str(tmp_path / "t.jsonl")
+        assert os.environ["PYSAYME_TRACE_SCOPE"] == "a test"
+        assert os.environ["PYSAYME_TRACE_TAG"] == "a pass"
         assert os.environ["PYTHONPATH"] == f"{CHILD}{os.pathsep}/somewhere"
-        assert os.environ["REDUNDANCY_BASE"] == tr.settings()["base"]
-    assert "REDUNDANCY_CHILD_OUTPUT" not in os.environ
+        assert os.environ["PYSAYME_TRACE_BASE"] == tr.settings()["base"]
+    assert "PYSAYME_TRACE_CHILD_OUTPUT" not in os.environ
     assert os.environ["PYTHONPATH"] == "/somewhere"
 
 
@@ -904,14 +905,14 @@ def test_a_primitive_is_wrapped_when_its_module_loads_and_the_import_is_not_a_ca
         lazy_prim.fn(x)
     assert duplicates_of(trace) == {("lazy_prim:fn", 2)}
     assert trace.depth() == 0
-    assert not hasattr(lazy_prim.fn, "__redundancy_wrapped__")  # put back
+    assert not hasattr(lazy_prim.fn, "__pysayme_wrapped__")  # put back
 
 
 def test_a_name_the_settings_give_is_wrapped_when_its_module_loads(
     monkeypatch, tmp_path
 ):
     library(monkeypatch, tmp_path, "lazy_pure", "")
-    monkeypatch.setenv("REDUNDANCY_PURE", "lazy_pure:fn")
+    monkeypatch.setenv("PYSAYME_TRACE_PURE", "lazy_pure:fn")
     tr.settings.cache_clear()
     with tr.Trace() as trace:
         assert "lazy_pure" not in sys.modules
@@ -926,7 +927,7 @@ def test_importing_what_the_settings_name_on_demand_is_not_a_call_either(
     monkeypatch, tmp_path
 ):
     library(monkeypatch, tmp_path, "eager_pure", "")
-    monkeypatch.setenv("REDUNDANCY_PURE", "eager_pure:fn")
+    monkeypatch.setenv("PYSAYME_TRACE_PURE", "eager_pure:fn")
     tr.settings.cache_clear()
     with tr.Trace() as trace:
         assert trace.patch_all() == []  # the plugin's post-collection pass
@@ -975,8 +976,8 @@ def test_a_child_with_a_foreign_pyproject_runs_quietly_on_the_parents_settings(
         other,
         "import numpy as np; x = np.arange(8.0); np.convolve(x, x); print('ok')",
         str(CHILD),
-        REDUNDANCY_CHILD_OUTPUT=str(tmp_path / "t.jsonl"),
-        REDUNDANCY_DEBUG="1",
+        PYSAYME_TRACE_CHILD_OUTPUT=str(tmp_path / "t.jsonl"),
+        PYSAYME_TRACE_DEBUG="1",
     )
     assert (done.stdout.strip(), done.stderr) == ("ok", "")
     assert tr.read(str(tmp_path / "t.jsonl"))[0]["op"] == "numpy:convolve"
@@ -986,14 +987,14 @@ def test_a_child_that_cannot_trace_runs_untraced_and_quietly(tmp_path):
     (tmp_path / "numpy.py").write_text(
         "raise ImportError('no numpy')\n", encoding="utf-8"
     )
-    env = {"REDUNDANCY_CHILD_OUTPUT": str(tmp_path / "t.jsonl")}
+    env = {"PYSAYME_TRACE_CHILD_OUTPUT": str(tmp_path / "t.jsonl")}
     quiet = run_python(tmp_path, "print('ok')", f"{tmp_path}{os.pathsep}{CHILD}", **env)
     assert (quiet.returncode, quiet.stdout.strip(), quiet.stderr) == (0, "ok", "")
     loud = run_python(
         tmp_path,
         "print('ok')",
         f"{tmp_path}{os.pathsep}{CHILD}",
-        REDUNDANCY_DEBUG="1",
+        PYSAYME_TRACE_DEBUG="1",
         **env,
     )
     assert loud.stdout.strip() == "ok"
@@ -1025,14 +1026,14 @@ def test_a_child_in_another_directory_writes_where_the_report_reads(
 
 
 def test_the_parents_settings_go_to_its_children_and_come_back(monkeypatch, tmp_path):
-    monkeypatch.setenv("REDUNDANCY_PURE", "a:b")
-    monkeypatch.setenv("REDUNDANCY_IGNORE", "verbose")
+    monkeypatch.setenv("PYSAYME_TRACE_PURE", "a:b")
+    monkeypatch.setenv("PYSAYME_TRACE_IGNORE", "verbose")
     tr.settings.cache_clear()
     with tr.Trace(output=str(tmp_path / "t.jsonl"), children=True):
-        assert os.environ["REDUNDANCY_PURE"] == "a:b"
-        assert os.environ["REDUNDANCY_IGNORE"] == "verbose"
-        assert os.environ["REDUNDANCY_FORWARDERS"] == ""
-    assert os.environ["REDUNDANCY_PURE"] == "a:b"  # the parent's own, as it was
+        assert os.environ["PYSAYME_TRACE_PURE"] == "a:b"
+        assert os.environ["PYSAYME_TRACE_IGNORE"] == "verbose"
+        assert os.environ["PYSAYME_TRACE_FORWARDERS"] == ""
+    assert os.environ["PYSAYME_TRACE_PURE"] == "a:b"  # the parent's own, as it was
 
 
 def test_a_child_writes_as_it_goes_so_a_killed_worker_loses_little(
@@ -1069,7 +1070,7 @@ def test_sitecustomize_starts_a_child_only_where_asked(monkeypatch):
     monkeypatch.setattr(tr, "start_child", lambda: started.append(1))
     run_sitecustomize()
     assert not started
-    monkeypatch.setenv("REDUNDANCY_CHILD_OUTPUT", "t.jsonl")
+    monkeypatch.setenv("PYSAYME_TRACE_CHILD_OUTPUT", "t.jsonl")
     run_sitecustomize()
     assert started == [1]
 
@@ -1079,10 +1080,10 @@ def test_sitecustomize_keeps_quiet_about_a_fault_unless_debugging(monkeypatch, c
         raise RuntimeError("nope")
 
     monkeypatch.setattr(tr, "start_child", broken)
-    monkeypatch.setenv("REDUNDANCY_CHILD_OUTPUT", "t.jsonl")
+    monkeypatch.setenv("PYSAYME_TRACE_CHILD_OUTPUT", "t.jsonl")
     run_sitecustomize()
     assert capsys.readouterr().err == ""
-    monkeypatch.setenv("REDUNDANCY_DEBUG", "1")
+    monkeypatch.setenv("PYSAYME_TRACE_DEBUG", "1")
     run_sitecustomize()
     assert "nope" in capsys.readouterr().err
 
@@ -1181,14 +1182,14 @@ def test_arguments_that_change_how_not_what_do_not_split_identical_work():
 
 def test_more_ignored_arguments_come_from_the_settings(project, monkeypatch):
     project.render = lambda values, verbose=False: values
-    monkeypatch.setenv("REDUNDANCY_PRIMITIVES", "proj:render")
+    monkeypatch.setenv("PYSAYME_TRACE_PRIMITIVES", "proj:render")
     tr.settings.cache_clear()
     x = signal(41)
     with tr.Trace() as trace:
         project.render(x, verbose=True)
         project.render(x, verbose=False)
         assert not duplicates_of(trace)
-    monkeypatch.setenv("REDUNDANCY_IGNORE", "verbose")
+    monkeypatch.setenv("PYSAYME_TRACE_IGNORE", "verbose")
     tr.settings.cache_clear()
     with tr.Trace() as trace:
         project.render(x, verbose=True)
@@ -1315,7 +1316,7 @@ def test_a_pure_function_of_a_project_off_the_path_at_start_is_traced_in_a_child
         pool_script(),
         str(CHILD),
         WORKER_DIR=str(tmp_path),
-        REDUNDANCY_PURE="worker:job",
+        PYSAYME_TRACE_PURE="worker:job",
     )
     assert done.returncode == 0, done.stdout + done.stderr
     calls = tr.read(str(tmp_path / "t.jsonl"))
@@ -1327,9 +1328,9 @@ def test_a_child_says_what_it_never_resolved_when_debugging(tmp_path):
         tmp_path,
         "print('ok')",
         str(CHILD),
-        REDUNDANCY_CHILD_OUTPUT=str(tmp_path / "t.jsonl"),
-        REDUNDANCY_PURE="nowhere:thing",
-        REDUNDANCY_DEBUG="1",
+        PYSAYME_TRACE_CHILD_OUTPUT=str(tmp_path / "t.jsonl"),
+        PYSAYME_TRACE_PURE="nowhere:thing",
+        PYSAYME_TRACE_DEBUG="1",
     )
     assert done.stdout.strip() == "ok"
     assert "never resolved in this child: nowhere:thing" in done.stderr
@@ -1593,7 +1594,7 @@ def test_the_report_shows_repeated_time_as_a_share_of_traced_time(tmp_path):
 
 
 def test_paused_records_nothing_and_hands_children_nothing(pytester, monkeypatch):
-    monkeypatch.setenv("REDUNDANCY_CHILDREN", "1")
+    monkeypatch.setenv("PYSAYME_TRACE_CHILDREN", "1")
     tr.settings.cache_clear()
     config = pytester.parseconfig()
     trace = tr.start_run(config, str(pytester.path / "t.jsonl"))
@@ -1601,8 +1602,8 @@ def test_paused_records_nothing_and_hands_children_nothing(pytester, monkeypatch
         x = signal(71)
         with tr.paused():
             np.convolve(x, x[:4])
-            assert "REDUNDANCY_CHILD_OUTPUT" not in os.environ
-        assert os.environ["REDUNDANCY_CHILD_OUTPUT"]
+            assert "PYSAYME_TRACE_CHILD_OUTPUT" not in os.environ
+        assert os.environ["PYSAYME_TRACE_CHILD_OUTPUT"]
         np.convolve(x, x[:4])
         assert [one.op for one in trace.calls] == ["numpy:convolve"]
         assert tr.current() is trace
@@ -1620,44 +1621,6 @@ def test_a_dump_makes_the_directory_it_writes_into(tmp_path):
         np.convolve(x, x[:4])
     trace.dump()
     assert len(tr.read(str(out))) == 1
-
-
-# -- the old name ------------------------------------------------------------------------------
-
-
-def test_the_old_module_name_is_the_package_module(monkeypatch):
-    monkeypatch.syspath_prepend(str(TOOLS))
-    monkeypatch.delitem(sys.modules, "trace_redundancy", raising=False)
-    import trace_redundancy  # pylint: disable=import-outside-toplevel,import-error
-
-    assert trace_redundancy is tr
-
-
-def test_the_old_script_prints_the_report(tmp_path):
-    calls = rows(("op", "", ("a",), "t", "", 0.1), ("op", "", ("a",), "t", "", 0.1))
-    path = written(tmp_path / "t.jsonl", calls)
-    done = subprocess.run(
-        [sys.executable, str(TOOLS / "trace_redundancy.py"), "report", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert done.returncode == 0, done.stderr
-    assert "== duplicates" in done.stdout and "op()" in done.stdout
-
-
-def test_the_old_plugin_name_traces_a_run(pytester, monkeypatch):
-    monkeypatch.setenv("PYTHONPATH", str(TOOLS))
-    monkeypatch.setenv("REDUNDANCY_CHILDREN", "0")
-    pytester.makepyfile(test_work=TEST_FILE)
-    done = pytester.runpytest_subprocess(
-        "-p", "trace_redundancy", "-p", "no:cacheprovider", "--no-pysayme"
-    )
-    done.assert_outcomes(passed=1)
-    calls = tr.read(str(pytester.path / ".pysayme" / "trace.jsonl"))
-    assert ("numpy:convolve", 2) in {
-        (one["op"], one["calls"]) for one in tr.analyse(calls)[0]
-    }
 
 
 # -- attribution at the shared frame ----------------------------------------------------------
@@ -2018,3 +1981,19 @@ def test_holders_counts_the_references_that_hold_an_object():
     box = [object()]
     got = tr.holders(box[0])
     assert got == 1
+
+
+def test_swap_and_export_restore_what_they_found(monkeypatch):
+    monkeypatch.setenv("PYSAYME_T_OLD", "old")
+    monkeypatch.delenv("PYSAYME_T_NEW", raising=False)
+    monkeypatch.setenv("PYTHONPATH", "elsewhere")
+    saved = tr.swap({"PYSAYME_T_OLD": "1", "PYSAYME_T_NEW": "2"})
+    assert (os.environ["PYSAYME_T_OLD"], os.environ["PYSAYME_T_NEW"]) == ("1", "2")
+    assert os.environ["PYTHONPATH"] == "elsewhere"
+    tr.restore(saved)
+    assert os.environ["PYSAYME_T_OLD"] == "old" and "PYSAYME_T_NEW" not in os.environ
+    saved = tr.export({"PYSAYME_T_NEW": "3"})
+    child = os.environ["PYTHONPATH"].split(os.pathsep)
+    assert child[1:] == ["elsewhere"] and child[0].endswith("_child")
+    tr.restore(saved)
+    assert os.environ["PYTHONPATH"] == "elsewhere" and "PYSAYME_T_NEW" not in os.environ

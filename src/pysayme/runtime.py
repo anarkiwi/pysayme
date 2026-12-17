@@ -20,10 +20,12 @@ from typing import NamedTuple
 
 from tqdm import tqdm
 
-from . import extract, probe
+from . import extract, probe, trace
 
 IMPORT_TIMEOUT = 60.0
 WATCH_S = 0.05
+#: Where `status` reads and `reset_peak` writes each process's memory.
+PROC = "/proc"
 CHILD_ENV = {
     "OMP_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
@@ -167,35 +169,40 @@ def memory_total():
     return total
 
 
-def _status(pid, field):
+def status(pid="self") -> dict:
+    """``VmRSS`` and ``VmHWM`` of process `pid`, in bytes; none that cannot be read."""
+    out = {}
     try:
-        with open(f"/proc/{pid}/status", encoding="ascii") as f:
-            for line in f:
-                if line.startswith(field):
-                    return int(line.split()[1]) * 1024
-    except OSError:
+        with open(f"{PROC}/{pid}/status", encoding="ascii") as lines:
+            for line in lines:
+                name, _, value = line.partition(":")
+                if name in ("VmRSS", "VmHWM"):
+                    out[name] = int(value.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
         pass
-    return 0
+    return out
 
 
-def resident(pid):
+def resident(pid="self"):
     """Resident bytes of process `pid`, 0 once it has gone."""
-    return _status(pid, "VmRSS:")
+    return status(pid).get("VmRSS", 0)
 
 
-def peak(pid):
+def peak(pid="self"):
     """Most resident bytes process `pid` has held since its start or its last
     `reset_peak`, 0 once it has gone."""
-    return _status(pid, "VmHWM:")
+    return status(pid).get("VmHWM", 0)
 
 
-def reset_peak(pid):
-    """Start process `pid`'s `peak` again from its present resident memory."""
+def reset_peak(pid="self") -> bool:
+    """Start process `pid`'s `peak` again from its present resident memory; whether it
+    could be."""
     try:
-        with open(f"/proc/{pid}/clear_refs", "w", encoding="ascii") as f:
-            f.write("5")
+        with open(f"{PROC}/{pid}/clear_refs", "w", encoding="ascii") as out:
+            out.write("5")
     except OSError:
-        pass
+        return False
+    return True
 
 
 def _serve(fn, home, conn):
@@ -242,16 +249,11 @@ class Workers:
         args = (self.fn, self._home.name, send)
         child = self._ctx.Process(target=_serve, args=args, daemon=True)
         with self._lock:
-            saved = {k: os.environ.get(k) for k in CHILD_ENV}
-            os.environ.update(CHILD_ENV)
+            saved = trace.swap(CHILD_ENV)
             try:
                 child.start()
             finally:
-                for k, v in saved.items():
-                    if v is None:
-                        os.environ.pop(k)
-                    else:
-                        os.environ[k] = v
+                trace.restore(saved)
         send.close()
         return child, recv
 

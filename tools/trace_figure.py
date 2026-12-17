@@ -10,7 +10,6 @@ result, so a child that breaks after one task shows as a run of Nones.
 
 from __future__ import annotations
 
-import json
 import sys
 
 import matplotlib
@@ -19,14 +18,10 @@ matplotlib.use("Agg")
 # pylint: disable=wrong-import-position
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
+from trace_workers import load
 
 OK, BAD, RULE = "#257de0", "#f47230", "#666666"
 MIB = 1 << 20
-
-
-def load(path):
-    with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f]
 
 
 def memory_panel(ax, rows, phase, budget):

@@ -3,7 +3,7 @@
 import pytest
 
 from conftest import collect
-from pysayme import churn, policy, process
+from pysayme import churn, policy, process, runtime
 from pysayme.cli import main
 
 PROJECT = """
@@ -66,8 +66,7 @@ def test_the_report_joins_memray_s_view_of_the_same_tests(project, capsys):
 
 
 def test_counters_degrade_to_absent(monkeypatch, tmp_path):
-    monkeypatch.setattr(process, "_CLEAR", str(tmp_path))  # a directory: cannot write
-    monkeypatch.setattr(process, "_STATUS", str(tmp_path / "none"))
+    monkeypatch.setattr(runtime, "PROC", str(tmp_path / "none"))
     monkeypatch.setattr(process, "_mallinfo2", lambda: None)
     counters = process.Counters()
     counters.before()

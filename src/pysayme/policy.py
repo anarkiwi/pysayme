@@ -49,7 +49,7 @@ The rules:
   least `copies-min-bytes` over the run, with memray's volume at the same line where it
   was loaded too. Advice only.
 - **Regressions** (`regressions`, over `churn.diff`'s ``delta`` rows): a measure that grew,
-  outside the run-to-run noise where the facts measured it, by at least `gate-ratio` times
+  outside the run-to-run noise (where the facts record one) by at least `gate-ratio` times
   (a measure new in the later run, or 0 before, counts as grown by any ratio) and by at
   least `gate-min-bytes` (`gate-min-count` for a metric that counts, `churn.COUNT_METRICS`).
   ``gate-metrics`` sets a ``ratio`` and ``floor`` per metric; the metrics in
@@ -76,7 +76,7 @@ CHURN = ("volume", "allocations", "outlived", "mapped")
 FUNCTIONS_BY = ("self", "inclusive", "amplification")
 PROCESS_BY = ("rss_growth", "minor_faults", "major_faults", "arena_grown")
 #: The least input bytes a call counts as handed, for amplification (as `churn.ratio`).
-INPUT_FLOOR = 1 << 16
+INPUT_FLOOR = churn.RATIO_FLOOR
 MIN_BYTES = 1 << 20
 #: Heap bytes a line must allocate over the run to be ranked by churn.
 CHURN_MIN_BYTES = 16 << 20
@@ -456,7 +456,8 @@ class Verdict(NamedTuple):
     notes: str
 
 
-def _where(func: str, index: int) -> str:
+def output_name(func: str, index: int) -> str:
+    """`func`'s result, or its output `index` where it returns several."""
     return f"{func}[{index}]" if index >= 0 else func
 
 
@@ -532,7 +533,7 @@ def _narrowing(row: dict, policy: Policy, sample: int, out: Verdict, unproved):
     if not row["narrower"] or row["inherited"] >= row["calls"]:
         return
     stored, fits = np.dtype(row["dtype"]), np.dtype(row["fits"])
-    where, size = _where(row["func"], row["index"]), row["bytes"].high or 0
+    where, size = output_name(row["func"], row["index"]), row["bytes"].high or 0
     key = f"{NARROW}{where} -> {stored.name}:{fits.name}"
     out.occurred.add(key)
     if size < policy.memory_min_bytes:
@@ -561,7 +562,7 @@ def _broadcast(row: dict, policy: Policy, out: Verdict) -> None:
     )  # fmt: skip
     if not held or len(held) == len(axes):
         return
-    where, size = _where(row["func"], row["index"]), row["bytes"].high or 0
+    where, size = output_name(row["func"], row["index"]), row["bytes"].high or 0
     names = ",".join(map(str, held))
     key = f"{BROADCAST}{where} -> axis {names}"
     out.occurred.add(key)
@@ -659,7 +660,7 @@ def memory_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
         )
         constant.sort(key=lambda r: (-r["bytes"].high, r["func"], r["index"]))
         lines += [
-            f"  {_where(r['func'], r['index'])}: {plural(r['calls'], 'call')} in "
+            f"  {output_name(r['func'], r['index'])}: {plural(r['calls'], 'call')} in "
             f"{plural(len(r['tests']), 'test')}, up to {mb(r['bytes'].high)}"
             for r in constant[:top]
         ]
@@ -698,7 +699,7 @@ def sensitivity_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdic
     out = Verdict({}, set(), "")
     void, partial, precision = _probe_rows(facts, 0)
     for row in void:
-        where = _where(row["func"], row["index"])
+        where = output_name(row["func"], row["index"])
         key = f"{VOID}{where}"
         out.occurred.add(key)
         if row["bytes"] >= policy.probes_min_bytes:
@@ -710,7 +711,7 @@ def sensitivity_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdic
                 f"or compute it on demand [{key}]"
             )
     for row in partial:
-        where = _where(row["func"], row["index"])
+        where = output_name(row["func"], row["index"])
         axis, half = row["half"].split(":")
         which = "first" if half == "lo" else "second"
         key = f"{PARTIAL}{where} -> axis {axis} {which} half"
@@ -737,7 +738,7 @@ def sensitivity_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdic
         )
         precision.sort(key=lambda r: (r["tests"] < 2, -r["bytes"], r["func"]))
         for row in precision[: policy.notes_top or None]:
-            where = _where(row["func"], row["index"])
+            where = output_name(row["func"], row["index"])
             stored = np.dtype(row["dtype"])
             narrow = "float32" if stored.kind == "f" else "complex64"
             lines.append(

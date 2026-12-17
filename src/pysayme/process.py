@@ -34,12 +34,11 @@ import resource
 import pytest
 
 from . import __version__, churn, workers
+from .runtime import reset_peak, status
 
 ENV = "PYSAYME_PROCESS"
 BACKEND = "process"
 ABSENT = "absent"
-_CLEAR = "/proc/self/clear_refs"
-_STATUS = "/proc/self/status"
 #: The fields of glibc's ``struct mallinfo2``, in order, and the names they are written as.
 _FIELDS = (
     "arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks", "fsmblks",
@@ -64,31 +63,6 @@ def _mallinfo2():
     function.restype = _Mallinfo2
     function.argtypes = []
     return function
-
-
-def status() -> dict:
-    """``VmRSS`` and ``VmHWM`` of this process, in bytes; none that cannot be read."""
-    out = {}
-    try:
-        with open(_STATUS, encoding="ascii") as lines:
-            for line in lines:
-                name, _, value = line.partition(":")
-                if name in ("VmRSS", "VmHWM"):
-                    out[name] = int(value.split()[0]) * 1024
-    except (OSError, ValueError, IndexError):
-        pass
-    return out
-
-
-def reset_peak() -> bool:
-    """Reset this process's resident high-water mark to its resident set now; whether it
-    could be."""
-    try:
-        with open(_CLEAR, "w", encoding="ascii") as out:
-            out.write("5")
-    except OSError:
-        return False
-    return True
 
 
 class Counters:
