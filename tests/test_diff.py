@@ -138,8 +138,11 @@ def test_the_command_writes_deltas_to_a_file_or_refuses_without_facts(tmp_path, 
     rows = [json.loads(line) for line in out.read_text().splitlines()]
     assert rows and all(r["kind"] == "delta" for r in rows)
     assert "no noise estimate: churn collect --repeat 2" in capsys.readouterr().err
-    assert main(["churn", "diff", str(before), str(tmp_path / "none.jsonl")]) == 2
-    assert "no facts in" in capsys.readouterr().err
+    none = tmp_path / "none.jsonl"
+    assert main(["churn", "diff", str(before), str(none)]) == 2
+    assert capsys.readouterr().err == f"pysayme: no facts in {none}\n"
+    assert main(["churn", "diff", str(none), str(tmp_path / "gone.jsonl")]) == 2
+    assert capsys.readouterr().err == f"pysayme: no facts in {none}\n"
 
 
 def test_noise_counts_a_measure_missing_from_a_run_as_zero(tmp_path):
@@ -230,8 +233,9 @@ def test_the_gate_command_fails_on_a_regression_and_diff_does_not(tmp_path, caps
     assert out == capsys.readouterr().out
     assert main(["churn", "gate", str(before)]) == 2
     assert "two facts files or --deltas" in capsys.readouterr().err
-    assert main(["churn", "gate", str(before), str(tmp_path / "none.jsonl")]) == 2
-    assert "no facts in" in capsys.readouterr().err
+    none = tmp_path / "none.jsonl"
+    assert main(["churn", "gate", str(none), str(before)]) == 2
+    assert capsys.readouterr().err == f"pysayme: no facts in {none}\n"
 
 
 def test_a_noise_estimate_quiets_the_gate(tmp_path, capsys):

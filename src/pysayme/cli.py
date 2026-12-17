@@ -33,6 +33,11 @@ from . import (
 from .config import load_config
 
 COMMANDS = ("check", "rank", "vectorize", "advise", "peak", "churn")
+NO_NOISE = " (no noise estimate: churn collect --repeat 2 makes one)"
+
+
+def _none_held(rules) -> str:
+    return f"pysayme: no call held {rules.min_bytes} bytes beyond its inputs and result"
 
 
 def _common(p):
@@ -333,12 +338,7 @@ def _peak(a):
         survey = a.facts or os.path.join(tmp, "survey.jsonl")
         if a.facts and os.path.exists(a.facts):
             os.remove(a.facts)  # the facts of this run only
-        env = {
-            **os.environ,
-            peak.ENV: survey,
-            peak.ENV + "_MIN_BYTES": str(rules.min_bytes),
-        }
-        env.pop(peak.FOCUS, None)
+        env = _env(peak, survey, rules.min_bytes)
         _pytest(peak.__name__, a.pytest_args, env)
         facts = churn.load(survey)
         rows = policy.ranked(facts, rules)
@@ -373,9 +373,7 @@ def _peak(a):
             f"pysayme: {good} of {len(lowers)} ranked functions would lower through XLA"
         )
     if not rows:
-        print(
-            f"pysayme: no call held {rules.min_bytes} bytes beyond its inputs and result"
-        )
+        print(_none_held(rules))
     return 0
 
 
@@ -414,17 +412,26 @@ def _pytest(plugin: str, args, env: dict, **kwargs):
     )
 
 
+def _env(module, path: str, floor) -> dict:
+    """This process's environment with backend `module` writing its facts to `path`, its
+    floor at `floor` (None: its own), and a tracemalloc run the survey, never a focus.
+    """
+    env = {**os.environ, module.ENV: path}
+    if floor is not None:
+        env[churn.floor_env(module.ENV)] = str(floor)
+    if module is peak:
+        env.pop(peak.FOCUS, None)
+    return env
+
+
 def _backend(a, path):
     """The environment and plugin that run backend `a.backend` into the facts at `path`."""
     module, floor = BACKENDS[a.backend]
-    env = {**os.environ, module.ENV: os.path.abspath(path)}
+    if floor is not None and a.min_bytes is not None:
+        floor = a.min_bytes
+    env = _env(module, os.path.abspath(path), floor)
     if a.no_children:
         env[workers.FOLLOW] = "0"
-    if floor is not None:
-        low = floor if a.min_bytes is None else a.min_bytes
-        env[module.ENV + "_MIN_BYTES"] = str(low)
-    if module is peak:  # the survey, never a focus
-        env.pop(peak.FOCUS, None)
     if module is allocs:
         if a.native:
             env[allocs.NATIVE] = "1"
@@ -466,14 +473,22 @@ def _churn_collect(a):
     return 0 if facts.headers else 2
 
 
+def _pair(paths):
+    """The facts of the two files `paths`, or None, said on stderr, where one has none."""
+    pair = tuple(churn.load(one) for one in paths)
+    for path, facts in zip(paths, pair):
+        if not facts.headers:
+            print(f"pysayme: no facts in {path}", file=sys.stderr)
+            return None
+    return pair
+
+
 def _churn_diff(a):
     """``pysayme churn diff A B``: per-measure deltas, as facts; never fails a build."""
-    before, after = churn.load(a.before), churn.load(a.after)
-    if not before.headers or not after.headers:
-        missing = a.before if not before.headers else a.after
-        print(f"pysayme: no facts in {missing}", file=sys.stderr)
+    pair = _pair((a.before, a.after))
+    if pair is None:
         return 2
-    rows = churn.diff(before, after, everything=a.all)
+    rows = churn.diff(*pair, everything=a.all)
     text = "".join(json.dumps(row) + "\n" for row in rows)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as out:
@@ -485,8 +500,7 @@ def _churn_diff(a):
     known = any(r["noise"] is not None for r in rows)
     print(
         f"pysayme: {len(changed)} measures changed"
-        + (f", {quiet} of them within run-to-run noise" if known else
-           " (no noise estimate: churn collect --repeat 2 makes one)"),
+        + (f", {quiet} of them within run-to-run noise" if known else NO_NOISE),
         file=sys.stderr,
     )  # fmt: skip
     return 0
@@ -502,12 +516,10 @@ def _churn_gate(a):
         with open(a.deltas, encoding="utf-8") as f:
             rows = [json.loads(line) for line in f if line.strip()]
     elif len(a.facts) == 2 and not a.deltas:
-        before, after = (churn.load(one) for one in a.facts)
-        if not before.headers or not after.headers:
-            missing = a.facts[0] if not before.headers else a.facts[1]
-            print(f"pysayme: no facts in {missing}", file=sys.stderr)
+        pair = _pair(a.facts)
+        if pair is None:
             return 2
-        rows = churn.diff(before, after)
+        rows = churn.diff(*pair)
     else:
         print("pysayme: churn gate takes two facts files or --deltas", file=sys.stderr)
         return 2
@@ -532,7 +544,7 @@ def _churn_gate(a):
     known = any(r["noise"] is not None for r in rows)
     print(
         f"pysayme: {len(found)} regressions among {len(rows)} deltas"
-        + ("" if known else " (no noise estimate: churn collect --repeat 2 makes one)"),
+        + ("" if known else NO_NOISE),
         file=sys.stderr,
     )
     return 1 if found else 0
@@ -552,10 +564,7 @@ def _churn_report(a):
             print("\n".join(peak.report(row, None)))
         _peak_notes(facts, rules)
         if not rows:
-            print(
-                f"pysayme: no call held {rules.min_bytes} bytes beyond its inputs and "
-                "result"
-            )
+            print(_none_held(rules))
     if "memray" in backends:
         _churn_notes(facts, rules)
     if "arrays" in backends:
@@ -694,7 +703,8 @@ def _probe_notes(facts, rules):
 
     def named(r):
         shape = "x".join(map(str, r["shape"]))
-        return f"{policy.output_name(r['func'], r['index'])} ({r['dtype']} {shape}, up to {peak.mb(r['bytes'])})"
+        name = policy.output_name(r["func"], r["index"])
+        return f"{name} ({r['dtype']} {shape}, up to {peak.mb(r['bytes'])})"
 
     print(
         f"\npysayme: {len(found['void'])} returned arrays (at least {floor}) that "
