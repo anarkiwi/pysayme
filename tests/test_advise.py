@@ -196,9 +196,8 @@ def test_insert_at_the_head_is_list_head():
 
 def test_a_name_read_before_its_augmented_assignment_is_carried():
     loop = ast.parse("for p in paths:\n    y = acc * 2\n    acc += p\n").body[0]
-    assert advise._flow(loop, {"p"}).carried() == [
-        "acc"
-    ]  # pylint: disable=protected-access
+    flow = advise._flow(loop, {"p"})  # pylint: disable=protected-access
+    assert flow.carried() == ["acc"]
 
 
 def test_libs_hint_and_ranking():
