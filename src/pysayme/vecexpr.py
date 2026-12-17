@@ -8,6 +8,8 @@ from __future__ import annotations
 import ast
 from typing import NamedTuple
 
+from .extract import SCOPES
+
 ARRAY, ELEM, LISTED = "array", "elem", "listed"
 ARRAYISH = (ARRAY, LISTED)
 PROVED, LIKELY = "proved", "likely"
@@ -55,6 +57,12 @@ REDUCE_OPS = {
     ast.Add: "sum", ast.Mult: "prod", ast.BitOr: "bitwise_or",
     ast.BitXor: "bitwise_xor", ast.BitAnd: "bitwise_and",
 }  # fmt: skip
+#: Builtins that cast one value.
+CASTS = ("int", "float", "complex", "bool")
+#: Consumers of a comprehension that keep each element, in order.
+COLLECTORS = ("numpy.array", "numpy.asarray", "list", "tuple", "sorted")
+#: The prefix scan of each running accumulation, and its operator's text.
+SCANS = {ast.Add: ("cumsum", "+"), ast.Mult: ("cumprod", "*")}
 EXCLUDE = ("tests/*", "*/tests/*", "test_*.py", "*/test_*.py", "conftest.py")
 
 
@@ -107,25 +115,6 @@ def _dotted(node):
     return None
 
 
-def _aliases(tree):
-    out = {}
-    for n in ast.walk(tree):
-        if isinstance(n, ast.Import):
-            for a in n.names:
-                out[a.asname or a.name.split(".")[0]] = (
-                    a.name if a.asname else a.name.split(".")[0]
-                )
-        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
-            for a in n.names:
-                out[a.asname or a.name] = f"{n.module}.{a.name}"
-    return out
-
-
-CONTAINERS = frozenset(
-    "list List tuple Tuple dict Dict set Sequence Iterable Mapping Iterator".split()
-)
-
-
 def _is_array_annotation(ann):
     """`np.ndarray`, `NDArray[...]`, `ArrayLike` (optionally ``| None``), but not a
     list or tuple *of* arrays."""
@@ -170,10 +159,37 @@ def _own(body):
     while todo:
         n = todo.pop(0)
         yield n
-        if not isinstance(
-            n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
-        ):
+        if not isinstance(n, SCOPES):
             todo.extend(ast.iter_child_nodes(n))
+
+
+def _names(node):
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _assigned_name(stmt):
+    """The name `stmt` assigns when it is ``name = value``, else None."""
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+    ):
+        return stmt.targets[0].id
+    return None
+
+
+def _appended(stmt):
+    """``(list, value)`` when `stmt` is ``list.append(value)``, else None."""
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        c = stmt.value
+        if (
+            isinstance(c.func, ast.Attribute)
+            and c.func.attr == "append"
+            and isinstance(c.func.value, ast.Name)
+            and len(c.args) == 1
+        ):
+            return c.func.value.id, c.args[0]
+    return None
 
 
 def _stores(body):
@@ -232,7 +248,7 @@ class _Vec:
         self.offsets = set()
         self.dep = False  # depends on an element or the index
 
-    def go(self, e, depth=0):  # pylint: disable=too-many-return-statements
+    def go(self, e, depth=0):
         sc, src = self.scope, self.src
         if isinstance(e, ast.Constant):
             return e
@@ -326,13 +342,14 @@ class _Vec:
         )
 
     def mentions(self, node):
-        names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
-        return bool(names & (self.written | set(self.src.elems) | {self.src.idx}))
+        return bool(
+            _names(node) & (self.written | set(self.src.elems) | {self.src.idx})
+        )
 
     def index_offset(self, sl):
         return _offset(self.src.idx, sl)
 
-    def call(self, e, depth):  # pylint: disable=too-many-return-statements
+    def call(self, e, depth):
         if e.keywords or any(isinstance(a, ast.Starred) for a in e.args):
             raise _Opaque("keywords")
         sc = self.scope
@@ -361,7 +378,7 @@ class _Vec:
             )
         if full == "pow" and len(args) == 2:
             return _call("power", *[self.go(a, depth) for a in args])
-        if full in ("float", "int", "complex", "bool") and len(args) == 1:
+        if full in CASTS and len(args) == 1:
             inner = self.go(args[0], depth)
             before = self.dep
             if before and not isinstance(inner, ast.Constant):
@@ -373,7 +390,7 @@ class _Vec:
             return ast.Call(e.func, [inner], [])
         scalar = any(
             isinstance(a, ast.Call)
-            and sc.res(a.func) in ("int", "float", "complex", "bool")
+            and sc.res(a.func) in CASTS
             and any(
                 isinstance(n, ast.Name) and n.id in self.src.elems for n in ast.walk(a)
             )

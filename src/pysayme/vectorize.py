@@ -22,13 +22,15 @@ from collections import defaultdict
 from fnmatch import fnmatch
 
 from . import vecnest
-from .vecexpr import (  # pylint: disable=unused-import
+from .extract import import_map
+from .vecexpr import (
     ARRAY,
     ELEM,
     LISTED,
     ARRAYISH,
+    CASTS,
+    COLLECTORS,
     DEMOTED,
-    EXCLUDE,
     Finding,
     GROWERS,
     LIKELY,
@@ -37,11 +39,13 @@ from .vecexpr import (  # pylint: disable=unused-import
     REDUCERS,
     REDUCE_OPS,
     SCALARS,
+    SCANS,
     Src,
     _Opaque,
     _Vec,
-    _aliases,
+    _appended,
     _array,
+    _assigned_name,
     _call,
     _dotted,
     _is_array_annotation,
@@ -66,6 +70,14 @@ class _Scope:
         for _ in range(3):
             self._pass()
 
+    @classmethod
+    def of(cls, fn, aliases, helpers, cfg):
+        """The scope of def `fn`'s body, its parameters typed by their annotations."""
+        a = fn.args
+        return cls(
+            aliases, helpers, cfg, a.posonlyargs + a.args + a.kwonlyargs, fn.body
+        )
+
     # -- names --------------------------------------------------------------------
     def res(self, node):
         d = _dotted(node)
@@ -75,7 +87,7 @@ class _Scope:
         full = self.al.get(head, head)
         return f"{full}.{rest}" if rest else full
 
-    def kind(self, e):  # pylint: disable=too-many-return-statements,too-many-branches
+    def kind(self, e):
         if isinstance(e, ast.Name):
             return self.env.get(e.id)
         if isinstance(e, ast.Call):
@@ -128,12 +140,8 @@ class _Scope:
                 sets[p.arg].add(ARRAY)
         lens, small = {}, set()
         for n in _own(self.body):
-            if (
-                isinstance(n, ast.Assign)
-                and len(n.targets) == 1
-                and isinstance(n.targets[0], ast.Name)
-            ):
-                name = n.targets[0].id
+            name = _assigned_name(n)
+            if name is not None:
                 sets[name].add(self.kind(n.value))
                 arr = self.length_of(n.value)
                 if arr is not None:
@@ -208,9 +216,7 @@ class _Scope:
         return None, 0
 
     # -- loops --------------------------------------------------------------------
-    def source(
-        self, it, target, check_small=True
-    ):  # pylint: disable=too-many-return-statements
+    def source(self, it, target, check_small=True):
         src = self._source(it, target)
         if src is None or not check_small:
             return src
@@ -222,7 +228,7 @@ class _Scope:
             return None
         return src
 
-    def _source(self, it, target):  # pylint: disable=too-many-return-statements
+    def _source(self, it, target):
         if isinstance(it, ast.Call):
             full = self.res(it.func)
             args = it.args
@@ -327,16 +333,10 @@ class _Finder:
             )
             self.add(n, "DEMOTE", t, meth)
         elif isinstance(a, (ast.ListComp, ast.GeneratorExp)):
-            if full in ("sum", "min", "max", "any", "all", "len") or full in (
-                "numpy.array",
-                "numpy.asarray",
-                "list",
-                "tuple",
-                "sorted",
-            ):
+            if full in ("sum", "min", "max", "any", "all", "len") or full in COLLECTORS:
                 self.comp(a, full, n, done)
 
-    def comp(self, c, consumer, whole, done):  # pylint: disable=too-many-locals
+    def comp(self, c, consumer, whole, done):
         sc = self.sc
         if len(c.generators) != 1 or c.generators[0].is_async:
             return
@@ -365,14 +365,7 @@ class _Finder:
                 pick = _call("flatnonzero", mask)
                 if src.lo:
                     pick = ast.BinOp(pick, ast.Add(), ast.Constant(src.lo))
-                if consumer in (
-                    None,
-                    "numpy.array",
-                    "numpy.asarray",
-                    "list",
-                    "tuple",
-                    "sorted",
-                ):
+                if consumer is None or consumer in COLLECTORS:
                     self.add(whole, "SELECT", "flatnonzero", ast.unparse(pick))
                 return
             e = v.go(c.elt)
@@ -392,14 +385,7 @@ class _Finder:
             return
         pick = e if mask is None else ast.Subscript(e, mask, ast.Load())
         plain = consumer in (None, "list", "tuple", "sorted")
-        if consumer in (
-            None,
-            "numpy.array",
-            "numpy.asarray",
-            "list",
-            "tuple",
-            "sorted",
-        ):
+        if consumer is None or consumer in COLLECTORS:
             idiom = "MAP" if mask is None else "SELECT"
             target = _target(e) if mask is None else "compress"
             after = ast.unparse(pick) + (
@@ -408,7 +394,7 @@ class _Finder:
             elt = c.elt
             cast = (
                 isinstance(elt, ast.Call)
-                and sc.res(elt.func) in ("int", "float", "complex", "bool")
+                and sc.res(elt.func) in CASTS
                 and len(elt.args) == 1
                 and isinstance(elt.args[0], ast.Name)
                 and elt.args[0].id in src.elems
@@ -445,7 +431,7 @@ class _Finder:
         self.add(node, "REDUCE", op, ast.unparse(_call(op, pick)))
 
     # -- statement loops --------------------------------------------------------------
-    def loop(self, node, done):  # pylint: disable=too-many-return-statements
+    def loop(self, node, done):
         sc = self.sc
         if node.orelse:
             return None
@@ -485,19 +471,6 @@ class _Finder:
         )
 
     @staticmethod
-    def appended(s):
-        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
-            c = s.value
-            if (
-                isinstance(c.func, ast.Attribute)
-                and c.func.attr == "append"
-                and isinstance(c.func.value, ast.Name)
-                and len(c.args) == 1
-            ):
-                return c.func.value.id, c.args[0]
-        return None
-
-    @staticmethod
     def stored(s, idx):
         if (
             isinstance(s, ast.Assign)
@@ -513,15 +486,13 @@ class _Finder:
                 return t.value.id, s.value
         return None
 
-    def match(
-        self, body, src, v
-    ):  # pylint: disable=too-many-return-statements,too-many-branches
+    def match(self, body, src, v):
         if len(body) == 2:
             return self.scan_pair(body, src, v)
         if len(body) != 1:
             return None
         s = body[0]
-        ap = self.appended(s) or (self.stored(s, src.idx) if src.idx else None)
+        ap = _appended(s) or (self.stored(s, src.idx) if src.idx else None)
         if ap:
             out, expr = ap
             if src.idx and self.stored(s, src.idx):
@@ -571,10 +542,10 @@ class _Finder:
         if not (
             isinstance(a, ast.AugAssign)
             and isinstance(a.target, ast.Name)
-            and isinstance(a.op, (ast.Add, ast.Mult))
+            and type(a.op) in SCANS
         ):
             return None
-        out = self.appended(b) or (self.stored(b, src.idx) if src.idx else None)
+        out = _appended(b) or (self.stored(b, src.idx) if src.idx else None)
         if not out or not (isinstance(out[1], ast.Name) and out[1].id == a.target.id):
             return None
         v.written.discard(a.target.id)
@@ -582,8 +553,7 @@ class _Finder:
         e = v.go(a.value)
         if not v.dep:
             return None
-        fn = "cumsum" if isinstance(a.op, ast.Add) else "cumprod"
-        join = "+" if fn == "cumsum" else "*"
+        fn, join = SCANS[type(a.op)]
         return (
             "SCAN",
             fn,
@@ -591,9 +561,7 @@ class _Finder:
         )
 
     def scan_recurrence(self, out, expr, src, v):
-        if not (
-            isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mult))
-        ):
+        if not (isinstance(expr, ast.BinOp) and type(expr.op) in SCANS):
             return None
         for prev, rest in ((expr.left, expr.right), (expr.right, expr.left)):
             if (
@@ -604,8 +572,7 @@ class _Finder:
                 if _offset(src.idx, prev.slice) == -1:
                     v.written.discard(out)
                     e = v.go(rest)
-                    fn = "cumsum" if isinstance(expr.op, ast.Add) else "cumprod"
-                    join = "+" if fn == "cumsum" else "*"
+                    fn, join = SCANS[type(expr.op)]
                     seed = f"{out}[{src.lo - 1}]"
                     return (
                         "SCAN",
@@ -614,11 +581,11 @@ class _Finder:
                     )
         return None
 
-    def guarded(self, s, src, v):  # pylint: disable=too-many-return-statements
+    def guarded(self, s, src, v):
         inner = s.body
         if len(inner) == 1:
             t = inner[0]
-            ap = self.appended(t)
+            ap = _appended(t)
             if ap:
                 m = v.go(s.test)
                 out, expr = ap
@@ -681,13 +648,10 @@ class _Finder:
             return None
         assigns = {}
         for a in s.body:
-            if not (
-                isinstance(a, ast.Assign)
-                and len(a.targets) == 1
-                and isinstance(a.targets[0], ast.Name)
-            ):
+            name = _assigned_name(a)
+            if name is None:
                 return None
-            assigns[a.targets[0].id] = a.value
+            assigns[name] = a.value
         if best not in assigns or ast.unparse(assigns[best]) != ast.unparse(x):
             return None
         pos = [
@@ -713,14 +677,10 @@ class _Finder:
                 ):
                     return
         for s in _own(loop.body):
-            if (
-                isinstance(s, ast.Assign)
-                and len(s.targets) == 1
-                and isinstance(s.targets[0], ast.Name)
-            ):
+            name = _assigned_name(s)
+            if name is not None:
                 v = s.value
                 if isinstance(v, ast.Call) and self.sc.res(v.func) in GROWERS:
-                    name = s.targets[0].id
                     if any(
                         isinstance(n, ast.Name) and n.id == name
                         for a in v.args
@@ -798,24 +758,29 @@ def _defs(body, prefix=""):
             yield from _defs(n.body, f"{prefix}{n.name}.")
 
 
+def scopes(tree, cfg, aliases=None):
+    """``("<module>", None, scope)`` of `tree`'s body, then ``(qualname, def, scope)``
+    of each def not compiled by a decorator (`_decorated`). `aliases` defaults to
+    `tree`'s `import_map`."""
+    aliases = import_map(tree) if aliases is None else aliases
+    helpers = _helpers(tree)
+    yield "<module>", None, _Scope(aliases, helpers, cfg, (), tree.body)
+    for qual, fn in _defs(tree.body):
+        if not _decorated(fn, aliases):
+            yield qual, fn, _Scope.of(fn, aliases, helpers, cfg)
+
+
 def scan(source, rel, cfg):
     """Findings in one file's `source`."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return []
-    aliases = _aliases(tree)
+    aliases = import_map(tree)
     if not any(v.split(".")[0] in cfg.array_libs for v in aliases.values()):
         return []
-    helpers = _helpers(tree)
-    out = _Finder(_Scope(aliases, helpers, cfg, (), tree.body), rel, "<module>").run()
-    for qual, fn in _defs(tree.body):
-        if _decorated(fn, aliases):
-            continue
-        a = fn.args
-        sc = _Scope(
-            aliases, helpers, cfg, a.posonlyargs + a.args + a.kwonlyargs, fn.body
-        )
+    out = []
+    for qual, _, sc in scopes(tree, cfg, aliases):
         out += _Finder(sc, rel, qual).run()
     return out
 

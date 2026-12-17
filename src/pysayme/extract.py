@@ -18,8 +18,12 @@ K = 4
 BUILTINS = frozenset(dir(builtins))
 _MIX = np.uint64(0x100000001B3)
 _TOKEN_IDS: dict[str, int] = {}
-_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
+#: Nodes whose bodies are a scope of their own: not the enclosing code's to run.
+SCOPES = DEFS + (ast.Lambda,)
+#: Binary operators whose operands commute (and associate).
+COMMUTATIVE = (ast.Add, ast.Mult, ast.BitOr, ast.BitAnd, ast.BitXor)
 REGISTRATIONS = frozenset(
     (
         "box",
@@ -51,8 +55,18 @@ def short_name(qualname):
     return qualname.rsplit(":", 1)[-1].rsplit(".", 1)[-1]
 
 
+class _Located:  # pylint: disable=too-few-public-methods
+    """Something defined at its `path` and `line`."""
+
+    path: str
+    line: int
+
+    def where(self):
+        return f"{self.path}:{self.line}"
+
+
 @dataclass
-class Func:
+class Func(_Located):
     """One function, method or nested function, with its sorted unique shingles."""
 
     qualname: str
@@ -63,16 +77,13 @@ class Func:
     free: int = 0
     calls: dict | None = field(default=None, repr=False, compare=False)
 
-    def where(self):
-        return f"{self.path}:{self.line}"
-
     @property
     def name(self):
         return short_name(self.qualname)
 
 
 @dataclass
-class Const:
+class Const(_Located):
     """A module-level ``NAME = literal`` (int, str, or a tuple/set/dict of them)."""
 
     qualname: str
@@ -80,9 +91,6 @@ class Const:
     line: int
     value: object
     public: bool = True
-
-    def where(self):
-        return f"{self.path}:{self.line}"
 
 
 class _Tokens(ast.NodeVisitor):
@@ -276,7 +284,7 @@ def walk_defs(tree):
 
     def walk(node, prefix, public):
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, _DEFS):
+            if isinstance(child, DEFS):
                 name = f"{prefix}.{child.name}" if prefix else child.name
                 pub = public and not child.name.startswith("_")
                 pub = pub and not isinstance(node, _FUNCS) and not registered(child)
@@ -293,6 +301,15 @@ def parse(path):
         return None
 
 
+def parsed(entries):
+    """(tree, path, display, module) of each (path, display, module) of `entries` that
+    parses; the rest are skipped."""
+    for path, display, module in entries:
+        tree = parse(path)
+        if tree is not None:
+            yield tree, path, display, module
+
+
 def free_names(fn):
     """Hash of the names `fn`'s body loads but never binds: its globals and callees."""
     loads, bound = set(), {a.arg for a in ast.walk(fn.args) if isinstance(a, ast.arg)}
@@ -302,9 +319,25 @@ def free_names(fn):
                 (loads if isinstance(n.ctx, ast.Load) else bound).add(n.id)
             elif isinstance(n, ast.arg):
                 bound.add(n.arg)
-            elif isinstance(n, _DEFS):
+            elif isinstance(n, DEFS):
                 bound.add(n.name)
     return zlib.crc32("\0".join(sorted(loads - bound)).encode())
+
+
+def import_map(tree):
+    """{local name: dotted target} of every absolute import in `tree`, at any depth:
+    ``import a.b`` binds ``a``, ``import a.b as c`` binds ``c`` to ``a.b``, and
+    ``from m import x as y`` binds ``y`` to ``m.x``."""
+    out = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                top = a.name.split(".")[0]
+                out[a.asname or top] = a.name if a.asname else top
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            for a in n.names:
+                out[a.asname or a.name] = f"{n.module}.{a.name}"
+    return out
 
 
 def import_aliases(tree):
@@ -345,7 +378,7 @@ def facts(tree):
             tops.update(a.name.split(".", 1)[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             tops.add(node.module.split(".", 1)[0])
-        elif isinstance(node, _DEFS):
+        elif isinstance(node, DEFS):
             defs.add(node.name)
     return tops, defs
 
@@ -556,7 +589,7 @@ def _imported(node, parts):
 
 
 def _assigned(node):
-    if isinstance(node, _DEFS):
+    if isinstance(node, DEFS):
         return [node.name]
     if not isinstance(node, (ast.Assign, ast.AnnAssign)):
         return []

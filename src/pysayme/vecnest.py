@@ -17,14 +17,18 @@ element per loop-nest iteration, so a nest whose product is large wants chunking
 from __future__ import annotations
 
 import ast
+import math
 from typing import NamedTuple
 
 from .vecexpr import (
     ARRAY,
     Src,
+    _appended,
     _array,
+    _assigned_name,
     _call,
     _np,
+    _names,
     _offset,
     _Opaque,
     _stores,
@@ -41,10 +45,6 @@ class Axis(NamedTuple):
     lo: ast.AST
     stop: ast.AST
     array: ast.AST | None  # set for ``for v in A``; None for ``range``
-
-
-def _names(node):
-    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
 
 
 def _axis(scope, loop):
@@ -64,6 +64,16 @@ def _axis(scope, loop):
             var, ast.Constant(0), ast.Call(ast.Name("len", ast.Load()), [it], []), it
         )
     return None
+
+
+def _indices(node):
+    """``(base, indices)`` of a subscript chain: ``a[i][j, k]`` is ``a, [i, j, k]``."""
+    idx = []
+    while isinstance(node, ast.Subscript):
+        sl = node.slice
+        idx = (list(sl.elts) if isinstance(sl, ast.Tuple) else [sl]) + idx
+        node = node.value
+    return node, idx
 
 
 def _slice(ax, off=0):
@@ -112,11 +122,7 @@ class _VecN(_Vec):
         return super().go(e, depth)
 
     def subscript(self, e):
-        idx, node = [], e
-        while isinstance(node, ast.Subscript):
-            sl = node.slice
-            idx = (list(sl.elts) if isinstance(sl, ast.Tuple) else [sl]) + idx
-            node = node.value
+        node, idx = _indices(e)
         if not isinstance(node, ast.Name) or node.id in self.written:
             raise _Opaque("subscript base")
         if self.scope.kind(node) != ARRAY:
@@ -166,11 +172,7 @@ def _store(stmt, names):
     with exactly the loop variables `names`, in order; ``out.append`` gives slices None.
     """
     if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-        node, idx = stmt.targets[0], []
-        while isinstance(node, ast.Subscript):
-            sl = node.slice
-            idx = (list(sl.elts) if isinstance(sl, ast.Tuple) else [sl]) + idx
-            node = node.value
+        node, idx = _indices(stmt.targets[0])
         if (
             isinstance(node, ast.Name)
             and [getattr(i, "id", None) for i in idx] == names
@@ -188,6 +190,13 @@ def _shape(axes):
             else f"{_text(ax.stop)} - {_text(ax.lo)}"
         )
     return "(" + ", ".join(parts) + ("," if len(parts) == 1 else "") + ")"
+
+
+def _sliced(out, axes):
+    """``out[...]`` over the slices of `axes`, as text."""
+    slices = [_slice(a) for a in axes]
+    index = slices[0] if len(slices) == 1 else ast.Tuple(slices, ast.Load())
+    return ast.unparse(ast.Subscript(ast.Name(out, ast.Load()), index, ast.Load()))
 
 
 def rewrite(scope, node, done):
@@ -214,12 +223,8 @@ def rewrite(scope, node, done):
         for a in axes
         if isinstance(a.stop, ast.Constant) and isinstance(a.stop.value, int)
     ]
-    if len(lits) == len(axes):
-        total = 1
-        for n in lits:
-            total *= n
-        if total < scope.cfg.vectorize_min_trip:
-            return None
+    if len(lits) == len(axes) and math.prod(lits) < scope.cfg.vectorize_min_trip:
+        return None
     if reduce is not None:
         axes, loops, outer_vars, op, init, out, expr = reduce
     else:
@@ -242,15 +247,7 @@ def rewrite(scope, node, done):
     done.update(id(loop) for loop in loops)
     note = f"  # builds an array of shape {_shape(axes)}"
     if op is None:
-        k = len(axes)
-        target = ast.Subscript(
-            ast.Name(out, ast.Load()),
-            ast.Tuple([_slice(a) for a in axes], ast.Load()),
-            ast.Load(),
-        )
-        if k == 1:
-            target.slice = _slice(axes[0])
-        return "OUTER", _target(e), f"{ast.unparse(target)} = {ast.unparse(e)}{note}"
+        return "OUTER", _target(e), f"{_sliced(out, axes)} = {ast.unparse(e)}{note}"
     name = "sum" if isinstance(op, ast.Add) else "prod"
     full = ast.unparse(
         ast.Call(_np(name), [e], [ast.keyword("axis", ast.Constant(-1))])
@@ -258,32 +255,17 @@ def rewrite(scope, node, done):
     neutral = 0 if name == "sum" else 1
     if not (isinstance(init, ast.Constant) and init.value == neutral):
         full = f"{ast.unparse(init)} {'+' if name == 'sum' else '*'} {full}"
-    outer_axes = axes[:-1]
     if outer_vars is None:
         return "OUTER", name, f"{out} = {full}{note}"
-    tgt = ast.Subscript(
-        ast.Name(out, ast.Load()),
-        ast.Tuple([_slice(a) for a in outer_axes], ast.Load()),
-        ast.Load(),
-    )
-    if len(outer_axes) == 1:
-        tgt.slice = _slice(outer_axes[0])
-    return "OUTER", name, f"{ast.unparse(tgt)} = {full}{note}"
+    return "OUTER", name, f"{_sliced(out, axes[:-1])} = {full}{note}"
 
 
 def _appends(stmt, acc):
-    """Whether `stmt` is ``<list>.append(acc)``."""
-    if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
-        return False
-    call = stmt.value
-    return (
-        isinstance(call.func, ast.Attribute)
-        and call.func.attr == "append"
-        and isinstance(call.func.value, ast.Name)
-        and len(call.args) == 1
-        and isinstance(call.args[0], ast.Name)
-        and call.args[0].id == acc
-    )
+    """The list `stmt` appends `acc` to (``<list>.append(acc)``), else None."""
+    got = _appended(stmt)
+    if got and isinstance(got[1], ast.Name) and got[1].id == acc:
+        return got[0]
+    return None
 
 
 def _reduction(scope, body, axes, loops):
@@ -291,15 +273,11 @@ def _reduction(scope, body, axes, loops):
     if len(body) != 3:
         return None
     init, inner, tail = body
-    if not (
-        isinstance(init, ast.Assign)
-        and len(init.targets) == 1
-        and isinstance(init.targets[0], ast.Name)
-    ):
+    acc = _assigned_name(init)
+    if acc is None:
         return None
     if not isinstance(init.value, ast.Constant) or not isinstance(inner, ast.For):
         return None
-    acc = init.targets[0].id
     red = _axis(scope, inner)
     ibody = [s for s in inner.body if not isinstance(s, ast.Pass)]
     if red is None or len(ibody) != 1 or not isinstance(ibody[0], ast.AugAssign):
@@ -312,31 +290,26 @@ def _reduction(scope, body, axes, loops):
     ):
         return None
     outer_names = [a.var for a in axes]
-    out = None
-    if len(axes) == 1 and _appends(tail, acc):
+    listed = _appends(tail, acc) if len(axes) == 1 else None
+    if listed:
         return (
             axes + [red],
             loops + [inner],
             None,
             aug.op,
             init.value,
-            tail.value.func.value.id,
+            listed,
             aug.value,
         )
-    got = (
-        _store(ast.Assign(targets=tail.targets, value=tail.value), outer_names)
-        if isinstance(tail, ast.Assign)
-        else None
-    )
+    got = _store(tail, outer_names)
     if got is None or not (isinstance(got[1], ast.Name) and got[1].id == acc):
         return None
-    out = got[0]  # pylint: disable=unused-variable
     return (
         axes + [red],
         loops + [inner],
         outer_names,
         aug.op,
         init.value,
-        out,
+        got[0],
         aug.value,
     )
