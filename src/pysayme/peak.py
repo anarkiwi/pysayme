@@ -42,7 +42,7 @@ import types
 
 import numpy as np
 
-from . import arraylike, backend, churn, guard, naming, trace, workers
+from . import arraylike, backend, churn, guard, naming, policy, trace, workers
 from .arraylike import isa
 from .churn import mb
 from .trace import SOLE as _SOLE
@@ -57,7 +57,7 @@ FOCUS = ENV + "_FOCUS"
 #: The input size, in bytes, of the call the survey ranked: a focus prefers one that size.
 GIVEN = ENV + "_GIVEN"
 #: Smallest excess, in bytes, a call is recorded with; smallest block or C peak reported.
-MIN_BYTES = 1 << 20
+MIN_BYTES = policy.MIN_BYTES
 BLOCK = 1 << 16
 #: Frames tracemalloc keeps per allocation in a focus run.
 FRAMES = 25
