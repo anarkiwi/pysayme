@@ -44,6 +44,12 @@ def result_digest(result):
     return hashlib.blake2b(repr(result).encode(), digest_size=8).hexdigest()
 
 
+def load(path):
+    """The rows of the trace at `path`."""
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
+
+
 def _write(row):
     with LOCK:
         STATE["out"].write(json.dumps(row) + "\n")

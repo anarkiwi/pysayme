@@ -12,20 +12,20 @@ fails after certain others shows what state those others left behind.
 from __future__ import annotations
 
 import base64
-import json
 import os
 import pickle
 import sys
 import tempfile
 import traceback
 
+from trace_workers import load
+
 from pysayme import probe
 
 
 def child_tasks(path, pid):
     """[(name, task)] of the tasks child `pid` ran, in order."""
-    with open(path, encoding="utf-8") as f:
-        rows = [json.loads(line) for line in f]
+    rows = load(path)
     tasks = {r["task"]: r["pickle"] for r in rows if "pickle" in r}
     names = [r["task"] for r in rows if r.get("pid") == pid and "attempt" in r]
     return [(n, pickle.loads(base64.b64decode(tasks[n]))) for n in names if n in tasks]

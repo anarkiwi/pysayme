@@ -9,14 +9,14 @@ result digest is not the same in every run, then a count per phase.
 from __future__ import annotations
 
 import collections
-import json
 import sys
+
+from trace_workers import load
 
 
 def results(path):
     """{(phase, task): result digest} of a trace."""
-    with open(path, encoding="utf-8") as f:
-        rows = [json.loads(line) for line in f]
+    rows = load(path)
     return {(r["result"], r["task"]): r["res"] for r in rows if "result" in r}
 
 
