@@ -187,11 +187,6 @@ def is_tensor(value) -> bool:
     return kind(type(value)) == TENSOR
 
 
-def is_array_api(value) -> bool:
-    """Whether `value`'s type declares the array API (``__array_namespace__``)."""
-    return declares(type(value), "__array_namespace__")
-
-
 def is_array(value) -> bool:
     """Whether `value` is an array: numpy's, a torch tensor, or one whose type declares
     the array API or DLPack."""
