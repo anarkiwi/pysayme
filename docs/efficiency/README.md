@@ -64,8 +64,9 @@ belong in CI and which to run by hand.
 
 - **`churn collect --backend gil --python 3.14t` / `churn report A B`**: dynamic; advice.
   Runs the tests on a free-threaded build, in an environment uv makes under the project,
-  and compares each test's wall time with a GIL run's: ranks tests by time saved. Costs
-  an environment (made once, then reused) and a second run of the tests.
+  with `PYTHON_GIL=0` so no import turns the GIL back on, and compares each test's wall
+  time with a GIL run's: ranks tests by time saved. Costs an environment (made once, then
+  reused) and a second run of the tests.
 - `advise` finds, statically, threaded work the GIL serializes (`GIL_THREADS`, `NOGIL_MISSING`).
 - Detail: [memory.md, What the GIL costs](memory.md#what-the-gil-costs).
 

@@ -198,7 +198,7 @@ def _churn(sub):
         "--python",
         help="gil: run the tests under this interpreter: a path, used as it is, or a "
         "version uv provides (3.14t), in .pysayme/venv-<version> under the project with "
-        "the project and its extras installed",
+        "the project and its extras installed; a free-threaded build runs with PYTHON_GIL=0",
     )
     g.add_argument("--native", action="store_true", help="memray: native stacks too")
     g.add_argument("--keep-captures", help="memray: keep each test's capture here")
@@ -502,6 +502,13 @@ def _churn_collect(a):
     python = _interpreter(a)
     if python is None:
         return 2
+    free = bool(a.python) and interpreter.free_threaded(a.python, python)
+    if free:
+        print(
+            f"pysayme: {python} is a free-threaded build: running it with "
+            f"{interpreter.GIL_ENV}=0, so no import turns the GIL back on",
+            file=sys.stderr,
+        )
     if os.path.exists(a.facts) and not a.append:
         os.remove(a.facts)
     repeat = max(a.repeat, 1)
@@ -512,7 +519,7 @@ def _churn_collect(a):
         for path in paths:
             env, plugin = _backend(a, path)
             if a.python:
-                env = interpreter.environment(env, a.python)
+                env = interpreter.environment(env, a.python, free)
             done = _pytest(plugin, a.pytest_args, env, python)
         if repeat > 1:
             runs = [churn.load(path) for path in paths]

@@ -574,18 +574,22 @@ The comparison is the same Python version, with and without a GIL, when both sid
 given `--python` (`3.14` and `3.14t`). Each file's header names its Python (`python`:
 `version` and `executable`) and whether it is a free-threaded build (`free_threaded`).
 
-The GIL is not forced off: a free-threaded build runs without it until an extension module
-that does not declare free-threaded support is imported, which turns it back on. Each
-`gil` record reads `gil_enabled` at its test's start and end, so a test that ran with the
-GIL turned back on says so. To force it off whatever is imported, at your own risk, set
-`PYTHON_GIL=0` in the environment of `churn collect`; the run inherits it.
+The GIL is forced off. When `--python` names a free-threaded build (a version ending in
+`t`; any other version or path is asked for `sysconfig`'s `Py_GIL_DISABLED`), `churn
+collect` runs it with `PYTHON_GIL=0`, over any value in its own environment, and says so
+on stderr. An extension module that does not declare free-threaded support then cannot
+turn the GIL back on when imported: it runs without the GIL and may misbehave, and a test
+that fails for it is listed apart as failed. A GIL build is given no `PYTHON_GIL`; it
+inherits the caller's. Each `gil` record still reads `gil_enabled` at its test's start and
+end. With `PYTHON_GIL=0` the GIL should stay off; a test that ran with it on (one that
+sets the variable itself, or a build that ignores it) says so and is listed apart.
 
 The loader keeps a free-threaded build's `gil` records apart (`Facts.gil_free`), so the
 two runs' records of one test are not merged; `policy.gil_cost(facts, rules)` joins them
 by test id. The report's section ("what the GIL costs") ranks the `gil-top` tests by wall
 time saved without the GIL: each with its time in both, their ratio, and, from the GIL
 run, the thread time spent waiting for it and the serialized share. Tests that ran in one
-run only, failed in either, or ran with the GIL turned back on are listed apart with why.
+run only, failed in either, or ran with the GIL on are listed apart with why.
 The stall and wait sections read the GIL run's records alone. It is advice: no gate reads
 it.
 
