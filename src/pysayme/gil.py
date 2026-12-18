@@ -14,7 +14,7 @@ import sysconfig
 import threading
 import time
 
-from . import __version__, backend, churn, naming
+from . import backend, churn, naming
 
 ENV = "PYSAYME_GIL"
 BACKEND = "gil"
@@ -427,7 +427,7 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
     def records(self) -> list[dict]:
         state = "sampled" if self.enabled else ABSENT
         head = churn.run_header(
-            __version__, BACKEND, 0, {}, churn.exactness(dict.fromkeys(METRICS, state)),
+            BACKEND, 0, {}, churn.exactness(dict.fromkeys(METRICS, state)),
             METRICS, sampler=SAMPLER, threshold=self.stall, tick=self.tick, sample=self.sample,
             switch_interval=sys.getswitchinterval(), gil_enabled=self.enabled,
             free_threaded=free_threaded(),

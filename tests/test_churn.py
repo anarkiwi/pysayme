@@ -54,10 +54,10 @@ def test_the_reader_merges_workers_and_files(tmp_path):
     path = tmp_path / "a.jsonl"
     with open(path, "w", encoding="utf-8") as out:  # two workers append to one file
         for rec in (one, two):
-            out.writelines(json.dumps(r) + "\n" for r in rec.lines("x"))
+            out.writelines(json.dumps(r) + "\n" for r in rec.records())
     other = tmp_path / "b.jsonl"
     other.write_text(
-        "\n".join(json.dumps(r) for r in churn.Recorder(10).lines("x")) + "\n"
+        "\n".join(json.dumps(r) for r in churn.Recorder(10).records()) + "\n"
     )
     facts = churn.load([path, other])
     assert len(facts.headers) == 3
@@ -86,7 +86,7 @@ def test_scaling_is_the_slope_across_input_sizes():
     for n in (1 << 10, 1 << 12, 1 << 14):
         _record(rec, "m.py:square", n, n * n)
     facts = churn.Facts()
-    for record in rec.lines("x"):
+    for record in rec.records():
         facts.add(record, 0)
     assert facts.scaling("m.py:square") == pytest.approx(2.0, abs=0.05)
 

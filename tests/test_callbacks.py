@@ -474,3 +474,34 @@ def test_a_test_that_traces_under_a_watch_sees_its_own_numbers(here, x):
             ],
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "make, frames",
+    [
+        (lambda: peak.Survey(1 << 20), 1),
+        (lambda: peak.Focus("proj.py:padded"), peak.FRAMES),
+        (copies.Watch, 1),
+    ],
+    ids=["survey", "focus", "copies"],
+)
+def test_a_watch_gives_back_the_tracing_it_took(make, frames):
+    assert not tracemalloc.is_tracing()
+    watch = make()
+    assert watch.start()
+    try:
+        assert tracemalloc.get_traceback_limit() == frames
+        tracemalloc.stop()  # a test's own stop, behind the guard: the watch goes on
+        watch.resume()
+        assert tracemalloc.get_traceback_limit() == frames
+    finally:
+        watch.stop()
+    assert not tracemalloc.is_tracing()  # it started the tracing: it stops it
+    tracemalloc.start(2)
+    try:
+        watch = make()
+        assert watch.start()
+        watch.stop()
+        assert tracemalloc.is_tracing()  # tracing that ran before it is left running
+    finally:
+        tracemalloc.stop()

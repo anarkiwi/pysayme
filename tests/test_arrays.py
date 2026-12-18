@@ -253,7 +253,7 @@ def test_the_recorder_profiles_merges_and_confirms_retention():
     facts.check()  # `base` still held here: unconfirmed
     del base
     facts.check()
-    lines = facts.lines("test")
+    lines = facts.records()
     kinds = [line["kind"] for line in lines]
     assert kinds[0] == "run" and {"array", "replica", "retain"} <= set(kinds)
     by = {(r["func"], r.get("index")): r for r in lines[1:]}
@@ -281,7 +281,7 @@ def test_two_processes_facts_merge(tmp_path):
         facts.add("p.py:g", held % 3)
         del first
         facts.add("p.py:h", np.tile(held[:8], (8, 1)).astype(np.int32))
-        churn.append(out, facts.lines("test"))
+        churn.append(out, facts.records())
     loaded = churn.load(out)
     by = {r["func"]: r for r in loaded.returned()}
     assert by["p.py:f"]["calls"] == 2 and by["p.py:f"]["bytes"].count == 2

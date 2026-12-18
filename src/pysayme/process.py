@@ -31,7 +31,7 @@ from __future__ import annotations
 import ctypes
 import resource
 
-from . import __version__, backend, churn, workers
+from . import backend, churn, workers
 from .runtime import reset_peak, status
 
 ENV = "PYSAYME_PROCESS"
@@ -132,7 +132,6 @@ class Counters:
 
     def records(self) -> list[dict]:
         head = churn.run_header(
-            __version__,
             BACKEND,
             0,
             {},

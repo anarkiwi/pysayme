@@ -84,7 +84,7 @@ def test_returned_arrays_of_other_libraries_are_facts_with_a_device(tmp_path):
     kept = Fake(values)
     facts.add("m.py:h", (kept, OnDevice(values)))
     path = tmp_path / "f.jsonl"
-    churn.append(path, facts.lines("t"))
+    churn.append(path, facts.records())
     got = {(r["func"], r["index"]): r for r in churn.load(path).returned()}
     assert (
         got[("m.py:f", -1)]["fits"] == "<f4" and got[("m.py:f", -1)]["device"] == "cpu"
@@ -187,7 +187,7 @@ def test_torch_views_that_alone_keep_their_storage_are_retained(tmp_path):
     facts.add("m.py:shared", held)
     facts.check()
     path = tmp_path / "f.jsonl"
-    churn.append(path, facts.lines("t"))
+    churn.append(path, facts.records())
     got = churn.load(path).retained
     assert got[("m.py:head", "")]["held"] >= 1
     assert got[("m.py:head", "")]["root"] == 8 << 14

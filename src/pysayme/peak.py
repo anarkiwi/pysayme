@@ -43,7 +43,6 @@ import types
 import numpy as np
 
 from . import (
-    __version__,
     arraylike,
     backend,
     churn,
@@ -142,15 +141,13 @@ _site = naming.dependency
 
 
 #: ``tracemalloc``'s own functions (`pysayme.guard`), bound before a test can replace them.
-_start, _stop = guard.start_tracing, guard.stop_tracing
 _is_tracing, _traced = guard.is_tracing, guard.traced
-Guard = guard.Guard
 
 
 # -- the survey ------------------------------------------------------------------------------
 
 
-class Survey:
+class Survey(guard.Traced):
     """Each project call's excess over the memory held at its start (main thread only),
     written as facts (`pysayme.churn`): per function and input size, histograms of every
     call over the floor, and the call records `churn.CAPS` keeps, each with what a policy
@@ -159,6 +156,7 @@ class Survey:
     policy's (`pysayme.policy`)."""
 
     def __init__(self, min_bytes=MIN_BYTES):
+        super().__init__()
         self.names = naming.Names()
         self.min_bytes = min_bytes
         # [func, frame id, entry, inner, in, within, valid, modules at entry]
@@ -166,7 +164,6 @@ class Survey:
         self.facts = churn.Recorder(min_bytes)
         self.scope = "-"
         self.tool = None
-        self.guard = Guard(self)
         self.tracing = True
 
     def lost(self) -> None:
@@ -255,7 +252,7 @@ class Survey:
 
     def records(self) -> list[dict]:
         """The facts records of this process: a ``run`` header, then the rest."""
-        return self.facts.lines(__version__, self.guard.lines())
+        return self.facts.records(self.guard.lines())
 
     def start(self) -> bool:
         events = sys.monitoring.events
@@ -266,9 +263,7 @@ class Survey:
         )  # fmt: skip
         if self.tool is None:
             return False
-        if not _is_tracing():
-            _start(1)
-        self.guard.install()
+        self.trace()
         return True
 
     def unwound(self, code, offset, _exc):
@@ -276,8 +271,7 @@ class Survey:
         self.returned(code, offset, None, _frame(1))
 
     def resume(self) -> None:
-        """Between tests: tracing a test stopped starts again."""
-        self.guard.resume(1)
+        super().resume()
         self.tracing = True
 
     def begin(self, test: str) -> None:
@@ -290,7 +284,7 @@ class Survey:
         self.scope = test
 
     def stop(self) -> None:
-        self.guard.uninstall()
+        self.untrace()
         trace.release_tool(self.tool)
         self.tool = None
 
@@ -298,11 +292,12 @@ class Survey:
 # -- the focus -------------------------------------------------------------------------------
 
 
-class Focus:
+class Focus(guard.Traced):
     """Every call made while `func` runs: the live blocks at its high-water mark and the
     peaks inside C calls, by line."""
 
     def __init__(self, func: str, min_bytes=BLOCK, given: int | None = None):
+        super().__init__()
         self.func = func
         self.names = naming.Names()
         self.min_bytes = min_bytes
@@ -314,7 +309,6 @@ class Focus:
         self.pools: dict = {}
         self.outer = self.inner = None
         self.scope = "-"
-        self.guard = Guard(self)
         self._reset()
 
     @property
@@ -511,14 +505,8 @@ class Focus:
             trace.release_tool(self.outer)
             self.outer = None
             return False
-        if _is_tracing():
-            _stop()
-        _start(FRAMES)
-        self.guard.install()
+        self.trace(FRAMES, afresh=True)
         return True
-
-    def resume(self) -> None:
-        self.guard.resume(FRAMES)
 
     def begin(self, test: str) -> None:
         self.resume()
@@ -530,7 +518,7 @@ class Focus:
         return [best] if best else []
 
     def stop(self) -> None:
-        self.guard.uninstall()
+        self.untrace()
         for tool in (self.outer, self.inner):
             trace.release_tool(tool)
         self.outer = self.inner = None

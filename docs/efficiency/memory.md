@@ -241,9 +241,12 @@ module a test writes under `/tmp`, is a dependency: its frames are not watched, 
 allocations are charged to the project line that called into it. `PYSAYME_ROOTS` and
 `PYSAYME_EXCLUDE` (joined by `os.pathsep`) override the table. Every backend names files,
 functions (`path:qualname`) and lines (`path:lineno#hash`) through one `pysayme.naming`,
-so facts from two backends join on the same keys. The backends that watch a whole session
-(tracemalloc, arrays, copies) share one pytest lifecycle and one worker collector
-(`pysayme.backend`): each supplies only what it measures.
+so facts from two backends join on the same keys. The tracemalloc, memray, arrays,
+copies, process and gil backends share one pytest lifecycle and one way of following
+worker processes (`pysayme.backend`): each supplies a watch that holds only what it
+measures. A test's facts begin before its setup and end after its teardown. A watch that
+traces with `tracemalloc` stops the tracing it started when the session ends, and leaves
+running a tracing that was on before it.
 
 ### What a backend reads of a value
 

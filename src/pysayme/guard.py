@@ -2,8 +2,9 @@
 
 The peak survey and focus (`pysayme.peak`) and the copies backend (`pysayme.copies`) keep
 ``tracemalloc`` running while tests run, and some tests drive it themselves. `Guard` stands
-in for the module's functions while a watch traces, so each side sees its own numbers. The
-module's own functions are bound here at import, before a test can replace or wrap them.
+in for the module's functions while a watch traces, so each side sees its own numbers, and
+`Traced` is what such a watch does to start, keep and give back the tracing. The module's
+own functions are bound here at import, before a test can replace or wrap them.
 """
 
 from __future__ import annotations
@@ -116,3 +117,39 @@ class Guard:
             {"kind": "tracemalloc", "test": test, "did": sorted(did)}
             for test, did in sorted(self.touched.items())
         ]
+
+
+class Traced:
+    """A watch that keeps ``tracemalloc`` running over a session, behind a `Guard`. It
+    gives back what it took: tracing it started stops with it, and tracing that was
+    running before it is left running. A watch defines `lost` and `fold` (what the guard
+    tells it) and `scope` (the test under way)."""
+
+    def __init__(self):
+        self.guard = Guard(self)
+        self.frames = 1
+        self.began = False  # whether `trace` started tracemalloc
+
+    def trace(self, frames: int = 1, afresh: bool = False) -> None:
+        """Trace from now on, keeping `frames` frames per allocation, the tests guarded;
+        `afresh` restarts a tracing already running, which keeps the frames it began
+        with."""
+        self.frames = frames
+        self.began = not is_tracing()
+        if afresh and not self.began:
+            stop_tracing()
+        if not is_tracing():
+            start_tracing(frames)
+        self.guard.install()
+
+    def untrace(self) -> None:
+        """The tests' ``tracemalloc`` back as it was, and the tracing `trace` started
+        stopped."""
+        self.guard.uninstall()
+        if self.began and is_tracing():
+            stop_tracing()
+        self.began = False
+
+    def resume(self) -> None:
+        """Between tests: tracing a test stopped starts again."""
+        self.guard.resume(self.frames)

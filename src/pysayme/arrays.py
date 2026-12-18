@@ -47,7 +47,7 @@ import weakref
 
 import numpy as np
 
-from . import __version__, arraylike, backend, churn, naming, trace
+from . import arraylike, backend, churn, naming, trace
 from .arraylike import isa
 
 ENV = "PYSAYME_ARRAYS"
@@ -88,7 +88,7 @@ EXACTNESS = churn.exactness(
 )
 
 
-def header(tool: str, floor: int = MIN_BYTES) -> dict:
+def header(floor: int = MIN_BYTES) -> dict:
     caps = {
         "candidates": CANDIDATES, "distinct_sample": DISTINCT_SAMPLE,
         "distinct_max": DISTINCT_MAX, "sizes": SIZES, "retain_floor": RETAIN_FLOOR,
@@ -96,7 +96,7 @@ def header(tool: str, floor: int = MIN_BYTES) -> dict:
         "kernels": "numba dispatchers are not monitored: each call is a kernel record at "
                    "the calling line",
     }  # fmt: skip
-    return churn.run_header(tool, BACKEND, floor, caps, EXACTNESS, ["bytes"])
+    return churn.run_header(BACKEND, floor, caps, EXACTNESS, ["bytes"])
 
 
 # -- measuring one array ---------------------------------------------------------------------
@@ -505,9 +505,10 @@ class Recorder:
                 got["test"] = self.scope
         del groups
 
-    def lines(self, tool: str) -> list[dict]:
+    def records(self) -> list[dict]:
+        """The facts records, the retention candidates still alive checked first."""
         self.check()
-        out = [header(tool, self.floor)]
+        out = [header(self.floor)]
         for (func, at, dtype), got in sorted(self.arrays.items()):
             skip = ("bytes", "tests", "devices", "values", "kernels")
             row = {
@@ -628,7 +629,7 @@ class Watch(trace.Tool):
         """The facts, the retention candidates still alive checked first; a running
         trace records none of the work."""
         with trace.paused():
-            return self.facts.lines(__version__)
+            return self.facts.records()
 
 
 def pytest_configure(config):

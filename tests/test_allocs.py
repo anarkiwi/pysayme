@@ -9,6 +9,7 @@ import pytest
 
 from conftest import collect, launch
 from pysayme import allocs, churn, policy
+from pysayme.backend import Plugin
 from pysayme.cli import main
 
 pytest.importorskip("memray")
@@ -250,7 +251,7 @@ def test_a_capture_folds_in_process(here, tmp_path):
         folder.fold(path, test)
     folder.untracked("t::other", "a tracker was active")
     out = tmp_path / "facts.jsonl"
-    churn.append(out, folder.lines("test"))
+    churn.append(out, folder.records())
     facts = churn.load(out)
     ones = _site(facts, 9, "numpy/_core/numeric.py")
     assert ones["volume"] >= 8 * (1 << 21) and set(ones["tests"]) == {"t::churny"}
@@ -262,7 +263,10 @@ def test_a_capture_folds_in_process(here, tmp_path):
 
 def test_the_plugin_tracks_each_test_and_writes_once(here, tmp_path):
     out = tmp_path / "facts.jsonl"
-    plugin = allocs.Plugin(str(out), None, False)
+    watch = allocs.Tracking(str(out), None, False)
+    plugin = Plugin(str(out), watch)
+    plugin.pytest_sessionstart(None)
+    held = watch.tmp
 
     class Item:  # pylint: disable=too-few-public-methods
         """What the hook reads of a test item."""
@@ -277,6 +281,4 @@ def test_the_plugin_tracks_each_test_and_writes_once(here, tmp_path):
     plugin.pytest_sessionfinish(None)
     facts = churn.load(out)
     assert facts.tests["t::churny"]["volume"] >= 8 * (1 << 21)
-    idle = allocs.Plugin(str(tmp_path / "none.jsonl"), None, False)
-    idle.pytest_sessionfinish(None)  # an xdist controller ran no test: writes nothing
-    assert not (tmp_path / "none.jsonl").exists()
+    assert not os.path.exists(held) and watch.spec() == {"native": False}
