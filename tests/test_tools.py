@@ -18,6 +18,7 @@ import compare_traces
 import explain_behaviour
 import explain_pair
 import replay_child
+import stress_tests
 import trace_figure
 import trace_workers
 
@@ -187,3 +188,22 @@ def test_repository_docs_links():
     root = Path(__file__).resolve().parents[1]
     files = check_links.markdown([root / "README.md", root / "docs"])
     assert {str(f): check_links.broken(f) for f in files if check_links.broken(f)} == {}
+
+
+def test_stress_counts_the_failed_runs_beside_busy_processes(tmp_path, capsys):
+    write_tree(
+        tmp_path,
+        {"test_one.py": "def test_one():\n    assert True\n"},
+    )
+    args = ["-q", "-p", "no:cacheprovider", "-o", "addopts=", str(tmp_path)]
+    assert stress_tests.main(["--runs", "2", "--load", "1", "--", *args]) == 0
+    assert "runs failed: 0/2" in capsys.readouterr().out
+    bad = [*args[:-1], str(tmp_path / "missing.py")]
+    assert stress_tests.main(["--runs", "1", "--", *bad]) == 1
+    assert "runs failed: 1/1" in capsys.readouterr().out
+    write_tree(
+        tmp_path,
+        {"slow/test_slow.py": "import time\n\ndef test_slow():\n    time.sleep(60)\n"},
+    )
+    ok, tail = stress_tests.run_once([*args[:-1], str(tmp_path / "slow")], 0.5)
+    assert not ok and tail.startswith("timed out")

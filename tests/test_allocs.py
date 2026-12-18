@@ -22,7 +22,7 @@ _CACHE = {}
 def churny(n):
     total = 0.0
     for _ in range(8):
-        tmp = np.ones(n) * 2.0
+        tmp = np.ones(n)  # one array a pass, whether numpy elides temporaries or not
         total += float(tmp.sum())
     return total
 
@@ -94,7 +94,7 @@ def test_each_allocation_is_charged_to_its_line_its_dependency_line_and_its_test
         head["exactness"]["volume"] == "exact" and head["exactness"]["kept"] == "absent"
     )
     ones = _site(facts, 9, "numpy/_core/numeric.py")
-    # eight 2 MB arrays, and numpy's own small bookkeeping at times
+    # churny's arrays, and numpy's own small bookkeeping at times
     assert 8 * (1 << 21) <= ones["volume"] < 8 * (1 << 21) + 4096
     assert ones["allocations"] >= 8
     assert ones["func"] == "proj.py:churny"
@@ -134,7 +134,7 @@ def test_both_backends_join_on_the_function(project):
     assert 3 < churny["recycling"] < 5  # 8 arrays, two alive at once
     pad = rows["proj.py:padded"]
     assert pad["amplification"] == pytest.approx(pad["volume"] / (1 << 19))
-    # the policy counts each call as handed at least 64 kB: churny's int, then
+    # the policy counts each call as handed at least INPUT_FLOOR bytes: churny's int, then
     assert policy.amplification(churny) == pytest.approx(
         churny["volume"] / (churny["all_calls"] * policy.INPUT_FLOOR)
     )
@@ -153,7 +153,8 @@ def test_the_default_policy_ranks_lines_and_functions_by_churn(project, capsys):
     rules = policy.Policy(churn_min_bytes=1 << 20)
     lines = policy.churn_lines(facts, rules)
     assert lines[0]["line"].startswith("proj.py:9#")
-    assert lines[0]["freed_share"] == pytest.approx(1, abs=1e-3)
+    assert lines[0]["freed"] >= 8 * (1 << 21) and lines[0]["outlived"] < 1 << 21
+    assert lines[0]["freed_share"] > 7 / 8  # every array but numpy's bookkeeping freed
     assert all(r["line"] not in policy.NOT_PROJECT for r in lines)
     by_outlived = policy.churn_lines(facts, rules.but(churn_by="outlived"))
     assert by_outlived[0]["line"].startswith("proj.py:15#")

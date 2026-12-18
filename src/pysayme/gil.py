@@ -94,17 +94,26 @@ def read_held(path: str) -> str:
     return buffer.raw[: max(got, 0)].decode("ascii", "replace")
 
 
+def schedstat(native_id: int) -> tuple:
+    """``(cpu, queued)`` seconds of a thread of this process: run, and waited runnable
+    for a CPU; ``(None, None)`` where unread."""
+    try:
+        got = read_held(f"/proc/self/task/{native_id}/schedstat").split()[:2]
+        cpu, queued = (int(n) / 1e9 for n in got)
+    except ValueError:
+        return None, None
+    return cpu, queued
+
+
 def task_state(native_id: int) -> tuple:
     """``(cpu, queued, syscall)`` of a thread of this process: the seconds it has run and
     waited runnable for a CPU (``schedstat``), and the syscall it is blocked in (None
     while it runs or where unread); None for all three where the thread cannot be read.
     """
-    task = f"/proc/self/task/{native_id}/"
-    try:
-        cpu, queued = (int(n) / 1e9 for n in read_held(task + "schedstat").split()[:2])
-    except ValueError:
+    cpu, queued = schedstat(native_id)
+    if cpu is None:
         return None, None, None
-    call = read_held(task + "syscall").split()
+    call = read_held(f"/proc/self/task/{native_id}/syscall").split()
     return cpu, queued, int(call[0]) if call and call[0].isdigit() else None
 
 
@@ -153,20 +162,24 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
     def _run(self) -> None:
         """Tick until stopped, the last tick measured too. A tick's lateness runs from the
         last wake, so a hold that began while this thread read clocks or ``/proc`` (which
-        releases the GIL) counts."""
+        releases the GIL) counts; the time this thread waited for a CPU is the host's, and
+        is taken off it."""
         tick, stall, me = self.tick, self.stall, threading.get_ident()
+        native = threading.get_native_id()
         held = self.held
         woke = sampled_at = time.perf_counter()
+        queued = schedstat(native)[1] or 0.0
         cpu = thread_cpu(me)
         for ident, used in cpu.items():
             self.first.setdefault(ident, used)
         stopped = False
         while not stopped:
-            began = woke
+            began, was_queued = woke, queued
             time.sleep(tick)
             stopped = self.stop_flag.is_set()
             woke = time.perf_counter()
-            late = woke - began - tick
+            queued = schedstat(native)[1] or was_queued
+            late = woke - began - tick - (queued - was_queued)
             held["ticks"] += 1
             now = thread_cpu(me)
             self.last.update(now)

@@ -762,6 +762,8 @@ def test_a_child_interpreter_traces_itself_into_its_own_file(monkeypatch, tmp_pa
         tr.multiprocessing.util, "Finalize", lambda *a, **k: hooks.append(a)
     )
     monkeypatch.setattr(tr.atexit, "register", hooks.append)
+    monkeypatch.setattr(tr.os, "register_at_fork", lambda **k: hooks.append(k))
+    monkeypatch.setattr(tr, "FLUSH_S", float("inf"))  # only the count flushes here
     tr.start_child()
     trace = tr._STACK[-1]  # pylint: disable=protected-access
     try:
@@ -769,7 +771,7 @@ def test_a_child_interpreter_traces_itself_into_its_own_file(monkeypatch, tmp_pa
         np.convolve(x, x[:4])
     finally:
         trace.__exit__()
-    assert len(hooks) == 2  # the multiprocessing exit and atexit
+    assert len(hooks) == 3  # the multiprocessing exit, atexit and the fork
     assert (trace.calls[0].scope, trace.calls[0].tag) == ("the parent's test", "a pass")
     assert trace.output == f"{out}.child-{os.getpid()}"
 
@@ -1041,6 +1043,7 @@ def test_a_child_writes_as_it_goes_so_a_killed_worker_loses_little(
 ):
     out = tmp_path / "t.jsonl"
     x = signal(21)
+    monkeypatch.setattr(tr, "FLUSH_S", float("inf"))  # the count flushes, then the time
     with tr.Trace(output=str(out), flush=3) as trace:
         np.convolve(x, x[:4])
         np.convolve(x, x[:5])

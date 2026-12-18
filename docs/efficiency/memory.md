@@ -473,7 +473,8 @@ GIL, so a wake later than the threshold (`--stall-ms`, `PYSAYME_GIL_STALL_MS`, 2
 header's `threshold`, beside its `tick`) means no thread let go of it for that long: a
 long C call that never releases it, such as an object-dtype numpy operation, a regex, a
 pickle, or an extension that keeps it. Each such wake is a stall of its lateness less the
-tick.
+tick and less the time the heartbeat itself waited runnable for a CPU (its own
+`schedstat`), which is the host's limit, not the GIL's.
 - **Hold or contention.** At each tick the heartbeat reads every other thread's CPU time
   (Linux's per-thread CPU clock). A stall through which two or more threads used a fifth
   of a switch interval of CPU, or ended, is contention: busy Python threads handing the
@@ -527,8 +528,8 @@ Limits:
   rest as contention. A hold followed by another thread running before the heartbeat
   wakes is classed as contention too, and a blocking hold followed by one is charged to
   that other thread.
-- An overloaded host that does not schedule the heartbeat looks like a hold by a blocking
-  call.
+- An overloaded host that does not schedule the thread holding the GIL looks like a hold
+  by that thread.
 - Each tick wakes a thread that takes the GIL: a CPU-bound test hands it to the heartbeat
   once a switch interval, and every test has a thread wake per tick.
 

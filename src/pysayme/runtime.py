@@ -26,6 +26,12 @@ IMPORT_TIMEOUT = 60.0
 WATCH_S = 0.05
 #: Where `status` reads and `reset_peak` writes each process's memory.
 PROC = "/proc"
+#: Where `cpu_total` reads the cgroup's CPU quota: v2's ``cpu.max``, v1's quota and period.
+CPU_QUOTA = (
+    "/sys/fs/cgroup/cpu.max",
+    "/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+    "/sys/fs/cgroup/cpu/cpu.cfs_period_us",
+)
 CHILD_ENV = {
     "OMP_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
@@ -169,6 +175,35 @@ def memory_total():
     return total
 
 
+def _quota_cpus():
+    """CPUs the cgroup's quota allows, rounded up, or None where it sets none."""
+    v2, v1_quota, v1_period = CPU_QUOTA
+    try:
+        quota, period = Path(v2).read_text(encoding="ascii").split()
+    except (OSError, ValueError):
+        try:
+            quota = Path(v1_quota).read_text(encoding="ascii").strip()
+            period = Path(v1_period).read_text(encoding="ascii").strip()
+        except OSError:
+            return None
+    try:
+        quota, period = int(quota), int(period)
+    except ValueError:
+        return None
+    return -(-quota // period) if quota > 0 and period > 0 else None
+
+
+def cpu_total():
+    """CPUs this process may run on: those its affinity allows, or its cgroup's
+    CPU quota where that is lower; never fewer than one."""
+    if hasattr(os, "process_cpu_count"):
+        total = os.process_cpu_count() or 1
+    else:
+        total = len(os.sched_getaffinity(0)) or 1
+    quota = _quota_cpus()
+    return max(1, min(total, quota) if quota else total)
+
+
 def status(pid="self") -> dict:
     """``VmRSS`` and ``VmHWM`` of process `pid`, in bytes; none that cannot be read."""
     out = {}
@@ -235,7 +270,7 @@ class Workers:
     and the caller."""
 
     def __init__(self, fn, jobs=1, memory=None):
-        self.fn, self.jobs = fn, max(1, jobs or os.cpu_count() or 1)
+        self.fn, self.jobs = fn, max(1, jobs or cpu_total())
         self.memory = memory or memory_total() // (self.jobs + 1)
         self._ctx = multiprocessing.get_context("spawn")
         self._home = tempfile.TemporaryDirectory(  # pylint: disable=consider-using-with

@@ -18,7 +18,7 @@ override them for one run. [workflow.md](workflow.md) says which checks to turn 
 | `strict-reasons` | `false` | fail on `exclude` and `ignore-dists` entries without a reason |
 | `strict-roots` | `false` | fail on tracked `.py` files no root covers and no `exclude` names |
 | `allow` | `{}` | `"path:qualname -> module:qualname"` (or `-> path:qualname`) keys mapped to a reason, or to `{reason, claim, until}` |
-| `jobs` | all CPUs (under xdist, CPUs / workers) | worker processes and join threads |
+| `jobs` | the CPUs this process may use: affinity, capped by a cgroup quota (under xdist, CPUs / workers) | worker processes and join threads |
 | `child-memory` | an even share of memory (under xdist, of one worker's share) | peak resident bytes a behaviour task may reach, on a fresh child, before it is ended and its call skipped |
 | `cache` | `true` | cache dependency indexes (`$PYSAYME_CACHE`, else `~/.cache/pysayme`) |
 | `introspect` | `true` | import dependencies' public modules in a child process to find their public names (`--no-introspect`) |

@@ -319,6 +319,10 @@ item writes a line to stderr when it starts (roots, distributions, `jobs`,
 `child-memory`, worker count) and when it ends, with tqdm progress between, so
 `-s` shows it live and `-rA` after the run.
 
+"The CPUs" are those the process may run on: its CPU affinity (`taskset`,
+`docker --cpuset-cpus`), or its cgroup's CPU quota (`docker --cpus`, a Kubernetes CPU
+limit) rounded up where that is lower, not every CPU the machine has.
+
 `jobs` (default: all CPUs) bounds every parallel stage:
 - **Parsing:** one process pool parses the uncached files of all distributions, and
   the project's files, so small distributions do not run serially.

@@ -126,7 +126,7 @@ def index_each(
     entries, desc, jobs=None, min_shingles=12, k=extract.K, progress=True, detail=False
 ):
     """index_file() of each of `entries`, in one process pool when many."""
-    jobs = jobs or os.cpu_count() or 1
+    jobs = jobs or runtime.cpu_total()
     work = [(e, min_shingles, k, detail) for e in entries]
     opts = {"desc": desc, "unit": "file", "total": len(work), "leave": False}
     opts.update(file=sys.stderr, disable=not progress)
@@ -207,7 +207,7 @@ def build(
     """Index of each (name, entries) of `found`, cached by the size and mtime of
     each file. Uncached distributions are parsed in one process pool and their
     public modules imported by `jobs` workers; `introspect` adds what they export."""
-    jobs = jobs or os.cpu_count() or 1
+    jobs = jobs or runtime.cpu_total()
     params = (min_shingles, k, introspect, sys.version)
     keys = [_cache_key(n, e, params) if cache else None for n, e in found]
     paths = [
