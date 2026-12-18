@@ -2,7 +2,7 @@
 
 import pytest
 
-from conftest import collect
+from conftest import collect, plugin_once
 from pysayme import churn, policy, process, runtime
 from pysayme.cli import main
 
@@ -136,21 +136,8 @@ def test_the_report_names_arena_and_absent_counters(tmp_path, capsys):
 
 def test_the_plugin_writes_once_per_worker(tmp_path):
     out = tmp_path / "f.jsonl"
-    plugin = process.Plugin(str(out))
-    plugin.pytest_sessionfinish(None)  # an xdist controller ran no test
-    assert not out.exists()
-
-    class Item:  # pylint: disable=too-few-public-methods
-        """A test, as the plugin's hooks see it."""
-
-        nodeid = "t::x"
-
-    hook = plugin.pytest_runtest_protocol(Item(), None)
-    next(hook)
-    with pytest.raises(StopIteration):
-        next(hook)
-    plugin.pytest_sessionfinish(None)
-    assert set(churn.load(out).processes) == {"t::x"}
+    facts = plugin_once(process.Plugin(str(out)), out)
+    assert set(facts.processes) == {"t::x"}
 
 
 def test_a_policy_file_names_the_process_settings(tmp_path):

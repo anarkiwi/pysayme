@@ -48,10 +48,13 @@ The rules:
   whose calls to numpy's copying and converting callables left the most bytes held, at
   least `copies-min-bytes` over the run, with memray's volume at the same line where it
   was loaded too. Advice only.
+- **GIL stalls** (the gil backend's facts): the `gil-top` tests and lines with the most
+  time stalled on a held GIL, at least `gil-min-ms` of it. Advice only.
 - **Regressions** (`regressions`, over `churn.diff`'s ``delta`` rows): a measure that grew,
   outside the run-to-run noise (where the facts record one) by at least `gate-ratio` times
   (a measure new in the later run, or 0 before, counts as grown by any ratio) and by at
-  least `gate-min-bytes` (`gate-min-count` for a metric that counts, `churn.COUNT_METRICS`).
+  least `gate-min-bytes` (`gate-min-count` for a metric that counts, `churn.COUNT_METRICS`;
+  `gate-min-seconds` for one in seconds, `churn.TIME_METRICS`).
   ``gate-metrics`` sets a ``ratio`` and ``floor`` per metric; the metrics in
   ``gate-ignore`` are never failed on. ``pysayme churn gate`` exits 1 on any.
 """
@@ -86,6 +89,10 @@ RETAIN_RATIO = 4
 PROBES_MIN_BYTES = 1 << 16
 #: A regression: the least growth, as a ratio and in bytes or counts.
 GATE_RATIO, GATE_MIN_BYTES, GATE_MIN_COUNT = 1.1, 1 << 20, 1000
+#: A regression of a measure in seconds: the least growth.
+GATE_MIN_SECONDS = 0.1
+#: Milliseconds stalled a test or line must reach to be named.
+GIL_MIN_MS = 20.0
 #: Metrics a regression is never named for: what the tests asked of the code, not what
 #: it cost.
 GATE_IGNORE = ("calls", "all_calls", "input")
@@ -133,9 +140,12 @@ class Policy:
     process_top: int = 10
     copies_min_bytes: int = CHURN_MIN_BYTES
     copies_top: int = 10
+    gil_min_ms: float = GIL_MIN_MS
+    gil_top: int = 10
     gate_ratio: float = GATE_RATIO
     gate_min_bytes: int = GATE_MIN_BYTES
     gate_min_count: int = GATE_MIN_COUNT
+    gate_min_seconds: float = GATE_MIN_SECONDS
     gate_metrics: dict = field(default_factory=dict)
     gate_ignore: tuple = GATE_IGNORE
     memory_min_bytes: int = MEMORY_MIN_BYTES
@@ -441,6 +451,27 @@ def copy_lines(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
     rows = [r for r in facts.copy_lines() if r["copied"] >= policy.copies_min_bytes]
     rows.sort(key=lambda r: (-r["copied"], r["line"]))
     return _top(rows, policy.copies_top)
+
+
+def gil_tests(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
+    """The tests that stalled longest on a held GIL, at least `policy.gil_min_ms`, the
+    longest first; tests run without a GIL (stalls ``absent``) are left out."""
+    rows = [r for r in facts.gils.values() if not isinstance(r["stalled"], str)]
+    return _longest(rows, "test", policy)
+
+
+def gil_sites(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
+    """The lines stalls were charged to most, at least `policy.gil_min_ms` over every
+    test, the longest first, as `churn.Facts.gil_lines` gives them."""
+    return _longest(facts.gil_lines(), "line", policy)
+
+
+def _longest(rows: list, name: str, policy: Policy) -> list:
+    """The `rows` stalled at least `policy.gil_min_ms`, the longest first (then by
+    `name`), `policy.gil_top` of them."""
+    rows = [r for r in rows if r["stalled"] >= policy.gil_min_ms / 1e3]
+    rows.sort(key=lambda r: (-r["stalled"], r[name]))
+    return _top(rows, policy.gil_top)
 
 
 # -- verdicts: findings a gate fails on -------------------------------------------------------
@@ -778,11 +809,11 @@ def judged_keys(facts: churn.Facts) -> tuple:
 
 def gate_limits(metric: str, policy: Policy = Policy()) -> tuple:
     """``(ratio, floor)``: how much `metric` must grow to be a regression."""
-    floor = (
-        policy.gate_min_count
-        if metric in churn.COUNT_METRICS
-        else policy.gate_min_bytes
-    )
+    floor = policy.gate_min_bytes
+    if metric in churn.COUNT_METRICS:
+        floor = policy.gate_min_count
+    elif metric in churn.TIME_METRICS:
+        floor = policy.gate_min_seconds
     given = policy.gate_metrics.get(metric, {})
     return given.get("ratio", policy.gate_ratio), given.get("floor", floor)
 
@@ -802,6 +833,10 @@ def regressions(rows, policy: Policy = Policy()) -> list[dict]:
             continue
         out.append({**row, "limit_ratio": ratio, "limit_floor": floor})
     out.sort(
-        key=lambda r: (-r["delta"] / max(r["limit_floor"], 1), r["key"], r["metric"])
+        key=lambda r: (
+            -r["delta"] / (r["limit_floor"] if r["limit_floor"] > 0 else 1),
+            r["key"],
+            r["metric"],
+        )
     )
     return out
