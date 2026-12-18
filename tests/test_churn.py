@@ -256,9 +256,10 @@ def test_churn_collect_sets_each_backend_s_variables(tmp_path, monkeypatch):
     for name, (module, _) in cli.BACKENDS.items():
         a = argparse.Namespace(
             backend=name, no_children=name == "copies", min_bytes=None, native=True,
-            keep_captures=None,
+            keep_captures=None, stall_ms=5.0,
         )  # fmt: skip
         env, plugin = cli._backend(a, path)  # pylint: disable=protected-access
+        assert (env.get("PYSAYME_GIL_STALL_MS") == "5.0") == (name == "gil")
         assert plugin == module.__name__ and env[module.ENV] == path
         floors[name] = env.get(module.ENV + "_MIN_BYTES")
         assert (peak.FOCUS in env) == (name != "tracemalloc")
@@ -266,5 +267,5 @@ def test_churn_collect_sets_each_backend_s_variables(tmp_path, monkeypatch):
         assert (env.get("PYSAYME_CHILDREN") == "0") == (name == "copies")
     assert floors == {
         "tracemalloc": str(1 << 20), "memray": None, "arrays": "4096",
-        "probes": str(1 << 16), "process": None, "copies": None,
+        "probes": str(1 << 16), "process": None, "copies": None, "gil": None,
     }  # fmt: skip

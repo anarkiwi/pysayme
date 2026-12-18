@@ -36,6 +36,17 @@ belong in CI and which to run by hand.
   gate, writing facts beside the trace.
 - Detail: [memory.md](memory.md).
 
+## Do threads wait on a held GIL?
+
+- **`pysayme churn collect --backend gil` / `churn report`**: dynamic; advice. A heartbeat
+  thread wakes every millisecond through each test; a wake later than the threshold
+  (20 ms) is a call that held the GIL, charged to the line it was made from. Ranks tests
+  and lines by time stalled. Costs a thread wake per tick.
+- **`pysayme churn gate A B`**: a gate on the same facts, when a test's or a line's
+  stalled time grew between two runs.
+- `advise` finds the same risk statically (`GIL_THREADS`, `NOGIL_MISSING`).
+- Detail: [memory.md, How the gil backend counts](memory.md#how-the-gil-backend-counts).
+
 ## Did memory regress between two runs?
 
 - **`pysayme churn diff A B`**: compares two facts files; prints per-measure deltas and

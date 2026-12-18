@@ -174,7 +174,7 @@ def test_process_counters_are_absent_not_zero(tmp_path):
     "value, number", [(1, 1), (1.5, 1.5), (True, None), ("x", None)]
 )
 def test_only_numbers_are_measures(value, number):
-    assert churn._number(value) == number  # pylint: disable=protected-access
+    assert churn.number(value) == number
 
 
 def _delta(metric, a, b, noise=None, key="site p.py:3#ab"):

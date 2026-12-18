@@ -1,6 +1,6 @@
 """Worker processes a test starts, followed by their churn backend (docs/efficiency/memory.md).
 
-While a test runs under the tracemalloc, memray, arrays, copies or process backend, the
+While a test runs under the tracemalloc, memray, arrays, copies, process or gil backend, the
 processes it starts are measured too: a ``DataLoader``'s workers, a ``multiprocessing``
 pool, a ``ProcessPoolExecutor``, a ``subprocess`` running Python.
 
@@ -41,7 +41,7 @@ FOLLOW = "PYSAYME_CHILDREN"
 #: The backends that follow their workers, and the modules that run them.
 BACKENDS = {
     "tracemalloc": "peak", "memray": "allocs", "arrays": "arrays", "copies": "copies",
-    "process": "process",
+    "process": "process", "gil": "gil",
 }  # fmt: skip
 #: backend -> ``collect(spec, held)``: what the backend's module collects in a child, given
 #: the watch a fork inherited (else None): a callable that stops and gives the records.

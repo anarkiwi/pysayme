@@ -23,7 +23,9 @@ they hold, and whether they repeat memory already held. A fourth, `probes`, chan
 returned array and records what changed downstream. A fifth, `process`, records what each
 test cost the process: page faults, its resident high-water mark and the malloc arena. A
 sixth, `copies`, records the bytes numpy's copying and converting calls left held, and the
-dtypes they converted between, by the project line that made them.
+dtypes they converted between, by the project line that made them. A seventh, `gil`,
+measures time rather than memory: how long each test's threads waited on a call that held
+the GIL, by the line that made it.
 
 | Metric | `tracemalloc` backend (`peak`) | memray backend (`pysayme[churn]`) |
 |---|---|---|
@@ -53,6 +55,7 @@ fails a build: the policy (`churn report`, `churn gate`) and the trace gate judg
 | probes | `churn collect --backend probes` | `probe`, `probe_skip` | each test forked once observed and once per change; 120 s alarm a child | [How the probes backend changes arrays](#how-the-probes-backend-changes-arrays) |
 | process counters | `churn collect --backend process` | `process` (with `children_*`) | about 2x | [How the process backend counts](#how-the-process-backend-counts) |
 | copies | `churn collect --backend copies` | `copy`, `tracemalloc` | 2x to 3x | [How the copies backend sees a copy](#how-the-copies-backend-sees-a-copy) |
+| GIL stalls | `churn collect --backend gil` | `gil`, `gil_site` | a thread wake per tick (1 ms) | [How the gil backend counts](#how-the-gil-backend-counts) |
 | worker processes | every backend above but probes; `--no-children` turns it off | each worker's records and a `process` record with its `parent` | pysayme's imports per spawned interpreter, then its backend's | [Worker processes](#worker-processes) |
 | run-to-run noise | `churn collect --repeat N` | `noise`, `noise_run` | N runs | [Comparing runs](#comparing-runs) |
 | deltas | `churn diff A B` | one JSON line per changed measure | none: reads two files | [Comparing runs](#comparing-runs) |
@@ -107,6 +110,9 @@ pysayme churn collect --backend process --append --facts f.jsonl -- -n 4 tests
 pysayme churn collect --backend copies --append --facts f.jsonl -- -n 4 tests
 ```
 ```bash
+pysayme churn collect --backend gil --stall-ms 20 --append --facts f.jsonl -- -n 4 tests
+```
+```bash
 pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no test
 ```
 ```bash
@@ -133,8 +139,9 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   sections if `tracemalloc` facts are present, the churn sections if memray facts are,
   the returned-array sections if `arrays` facts are, the probe sections if `probes`
   facts are, the tests' process counters if `process` facts are (joined by test id with
-  memray's `test` records where both were loaded), and the copy sections if `copies`
-  facts are (joined by line key with memray's `site` records).
+  memray's `test` records where both were loaded), the copy sections if `copies`
+  facts are (joined by line key with memray's `site` records), and the GIL stall
+  sections if `gil` facts are.
 
 - **`churn collect --repeat N`** runs the tests N times. It keeps the first run's facts and
   adds the spread of every measure over all N: a noise estimate for `churn diff`.
@@ -169,8 +176,10 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
 | `probe_skip` | `probes` | a test not probed, and why: `failed` or `skipped` when observed, `died`, `unstable` (two observed runs returned in a different order), or `threads` (forking was unsafe; `threads` holds the count of `native` threads and the names of the `python` ones started since the first test) |
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
-| `process` (worker) | `tracemalloc`, memray, `arrays`, `copies`, `process` | one worker process a test started: the test's id (`test`), its `pid`, its `parent` pid, how it started (`start`: `spawn` or `fork`), the `backend`, and the counters above over its life |
+| `process` (worker) | `tracemalloc`, memray, `arrays`, `copies`, `process`, `gil` | one worker process a test started: the test's id (`test`), its `pid`, its `parent` pid, how it started (`start`: `spawn` or `fork`), the `backend`, and the counters above over its life |
 | `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), the eight tests with the most bytes, `direction` (`same`, `h2d`, `d2h` or `d2d`) and, for torch's calls, `bytes_from: "shape"` |
+| `gil` | `gil` | one test: its `wall` time, the heartbeat's `ticks`, the most other `threads` alive at once, the holds (`stalls`), their total (`stalled`) and longest (`max_stall`), the stalls two or more threads ran through (`contended`, `contended_stalled`), times in seconds, `switch_interval`, `gil_enabled` and `free_threaded`; with the GIL disabled every count is `absent`. A worker process's adds its `pid` and `parent` |
+| `gil_site` | `gil` | one line key (as `site` names it) and test a hold was charged to: its `source` line, whether it is `project` code, the holds (`count`), their total (`stalled`) and longest (`max_stall`) |
 | `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
 
 The fields, in short:
@@ -446,6 +455,47 @@ still running at the end of its test is counted in the test that waits for it.
 `Facts.process_tests()` joins each test's counters with the memray backend's `test`
 record of the same test id, when both were loaded.
 
+### How the gil backend counts
+
+A heartbeat thread runs around each test (setup, call and teardown). It sleeps a tick
+(`PYSAYME_GIL_TICK_MS`, 1 ms) at a time and measures how late it wakes. Waking takes the
+GIL, so a wake later than the threshold (`--stall-ms`, `PYSAYME_GIL_STALL_MS`, 20 ms; the
+header's `threshold`, beside its `tick`) means no thread let go of it for that long: a
+long C call that never releases it, such as an object-dtype numpy operation, a regex, a
+pickle, or an extension that keeps it. Each such wake is a stall of its lateness less the
+tick.
+- **Hold or contention.** At each tick the heartbeat reads every other thread's CPU time
+  (Linux's per-thread CPU clock). A stall through which two or more threads used a fifth
+  of a switch interval of CPU, or ended, is contention: busy Python threads handing the
+  GIL between them while the heartbeat lost the race. It is counted in `contended` and
+  `contended_stalled`, and charged to no line. Any other stall is a hold.
+- **Attribution.** At a hold the heartbeat reads every thread's frames
+  (`sys._current_frames()`). The thread that used that CPU through it is charged. If
+  none did (a call that blocked holding the GIL), every thread not parked in the
+  standard library's waits (`threading`, `queue`, `selectors`, an idle pool worker) is,
+  those in project or test code alone if any are. Each is charged at its innermost
+  project frame, else its innermost test frame, else its innermost frame (`project:
+  false`). The thread that held the GIL is still on the line that made the call, or
+  just past it.
+- **Forks.** The heartbeat stops before a fork and starts again after it in the parent, so
+  no process forks with it alive.
+- **Without a GIL** (`sys._is_gil_enabled()` false on a free-threaded build) no heartbeat
+  runs: the record says so and every count is `absent`, as is the header's exactness.
+
+Limits:
+- It names the line, not the C function that held the GIL.
+- Stall times are `sampled`: a hold is seen only when the heartbeat is due to wake, and
+  one shorter than the threshold is invisible.
+- With several busy Python threads, a wake late by up to the switch interval times the
+  threads is normal contention; the threshold keeps it out, and the CPU test classes the
+  rest as contention. A hold followed by another thread running before the heartbeat
+  wakes is classed as contention too, and a blocking hold followed by one is charged to
+  that other thread.
+- An overloaded host that does not schedule the heartbeat looks like a hold by a blocking
+  call.
+- Each tick wakes a thread that takes the GIL: a CPU-bound test hands it to the heartbeat
+  once a switch interval, and every test has a thread wake per tick.
+
 ### How the copies backend sees a copy
 
 `sys.monitoring` watches the calls project lines make (not tests', main thread only) to
@@ -482,8 +532,8 @@ volume memray charged to it, when both were loaded.
 
 ### Worker processes
 
-The `tracemalloc`, memray, `arrays`, `copies` and `process` backends follow the processes a
-test starts: a torch `DataLoader`'s workers, a `multiprocessing` pool, a
+The `tracemalloc`, memray, `arrays`, `copies`, `process` and `gil` backends follow the
+processes a test starts: a torch `DataLoader`'s workers, a `multiprocessing` pool, a
 `ProcessPoolExecutor`, a `subprocess` running Python (`pysayme.workers`). The probes
 backend does not: it forks its own children.
 - **Spawned** (the `spawn` and `forkserver` start methods, `subprocess`): while a test runs,
@@ -512,7 +562,7 @@ Limits:
   their import time to each. A worker whose interpreter cannot import pysayme runs
   unmeasured.
 - The arrays, copies and survey watches see the worker's main thread only, as in the test
-  process.
+  process. A worker's GIL heartbeat runs for the worker's life, not per test.
 - memray prints `Invalid record type` for a forked child's capture cut off by the end of
   the test; what was read is kept.
 
@@ -550,6 +600,8 @@ hash, so a measure survives an edit that only moves its line.
 | `retain <func><where>` | `drag` |
 | `process <id>` | `minor_faults`, `major_faults`, `rss_growth` |
 | `copy <line> <callable> <from>-><to>` | `calls`, `copied` |
+| `gil <id>` | `stalls`, `stalled`, `max_stall`, `contended_stalled` |
+| `gil_site <line>` | `count`, `stalled`, `max_stall`, over every test |
 
 Probe verdicts are no measure: they are yes or no per test, not sizes.
 
@@ -591,19 +643,22 @@ A delta row is a regression (`policy.regressions`) when all of these hold:
   judge it;
 - it grew by at least `gate-ratio` times. A measure absent from the earlier run, or 0 in
   it, counts as grown by any ratio;
-- it grew by at least `gate-min-bytes`, or `gate-min-count` for a metric that counts
-  (`calls`, `all_calls`, `allocations`, `count`, `minor_faults`, `major_faults`).
+- it grew by at least `gate-min-bytes`, `gate-min-count` for a metric that counts
+  (`calls`, `all_calls`, `allocations`, `count`, `minor_faults`, `major_faults`,
+  `stalls`), or `gate-min-seconds` for one in seconds (`stalled`, `max_stall`,
+  `contended_stalled`).
 
 `gate-metrics` sets a `ratio` and `floor` per metric. The metrics in `gate-ignore` never
 fail; by default these are `calls`, `all_calls` and `input`, which are what the tests asked
-of the code, not what it cost. `--ratio`, `--min-bytes` and `--min-count` override the
-policy file. Each regression is printed with both values, its growth, the noise and the
-limits it passed.
+of the code, not what it cost. `--ratio`, `--min-bytes`, `--min-count` and
+`--min-seconds` override the policy file. Each regression is printed with both values,
+its growth, the noise and the limits it passed.
 
 ```toml
 gate-ratio = 1.1               # least growth ratio
 gate-min-bytes = 1048576       # least growth in bytes
 gate-min-count = 1000          # least growth of a count
+gate-min-seconds = 0.1         # least growth of a time
 gate-ignore = ["calls", "all_calls", "input"]
 
 [gate-metrics]
@@ -638,9 +693,12 @@ process-by = "rss_growth"      # tests: rss_growth, minor_faults, major_faults o
 process-top = 10               # tests: rows; 0 for all
 copies-min-bytes = 16777216    # copies: least bytes a line's copies left held
 copies-top = 10                # copies: lines; 0 for all
+gil-min-ms = 20                # GIL stalls: least time a test or line is named for
+gil-top = 10                   # GIL stalls: tests and lines; 0 for all
 gate-ratio = 1.1               # churn gate: see "A regression gate"
 gate-min-bytes = 1048576
 gate-min-count = 1000
+gate-min-seconds = 0.1
 memory-min-bytes = 4096        # verdicts: least bytes a narrowing, replica or broadcast holds
 broadcast-calls = 2            # verdicts: returns a broadcast must hold at
 alphabet-distinct = 256        # verdicts: most distinct values a float alphabet holds
@@ -696,6 +754,11 @@ Each is printed with memray's volume and peak for the same test, where loaded.
 The copies rule names the `copies-top` project lines whose copies and conversions left
 the most bytes held over the run, at least `copies-min-bytes`, each with its three largest
 callable and dtype pairs and memray's volume at the line where loaded.
+
+The GIL rules name the `gil-top` tests and the `gil-top` lines with the most time held,
+at least `gil-min-ms`, longest first. A line is ranked over every test, with the test that
+stalled most there and its source; one outside the project is marked. The tests run
+without a GIL are counted.
 
 These are advice: `churn report` exits 0 whatever they find.
 

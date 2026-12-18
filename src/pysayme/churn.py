@@ -39,6 +39,15 @@ from pathlib import Path
 
 import numpy as np
 
+from .compare import (  # pylint: disable=unused-import
+    TEST_COUNTS,
+    delta_row,
+    diff,
+    measures,
+    noise,
+    number,
+)
+
 SCHEMA = 1
 BACKEND = "tracemalloc"
 #: Metrics a ``function`` record keeps a histogram of, per input-size bucket.
@@ -48,7 +57,8 @@ ALL_METRICS = (
     "peak", "over", "kept", "input", "result", "volume", "mapped", "allocations",
     "lifetime", "outlived", "byte_seconds", "dtype", "fits", "range", "ranges",
     "distinct", "constant_axes", "view_ratio", "replicas", "retained", "void", "partial",
-    "precision", "faults", "rss_peak", "arena", "copies", "conversions",
+    "precision", "faults", "rss_peak", "arena", "copies", "conversions", "stalls",
+    "stalled", "max_stall", "contended",
 )  # fmt: skip
 
 
@@ -92,18 +102,25 @@ SITE_SUMS = (
     "outlived_allocations",
 )
 VOLUME = ("self", "self_allocations", "inclusive", "inclusive_allocations")
-TEST_COUNTS = ("volume", "mapped", "allocations", "peak", "outlived")
 #: Counts an ``array`` record sums, and those it keeps the largest of.
 ARRAY_SUMS = ("calls", "nonfinite", "inherited", "constant", "views")
 ARRAY_MAX = ("distinct", "view_ratio")
 #: Counts a ``process`` record holds, of which a test run twice keeps the larger.
 PROCESS_COUNTS = ("minor_faults", "major_faults", "rss_start", "rss_end", "rss_peak")
+#: What a ``gil`` record holds, of which a test run twice keeps the larger.
+GIL_COUNTS = (
+    "wall", "ticks", "threads", "stalls", "stalled", "max_stall", "contended",
+    "contended_stalled",
+)  # fmt: skip
 #: Counts a ``retain`` record sums, and those it keeps the largest of.
 RETAIN_SUMS = ("calls", "held", "drag")
 #: The `measures` metrics that count events; every other one is in bytes.
 COUNT_METRICS = frozenset(
-    ("calls", "all_calls", "allocations", "count", "minor_faults", "major_faults")
-)
+    ("calls", "all_calls", "allocations", "count", "minor_faults", "major_faults",
+     "stalls")
+)  # fmt: skip
+#: The `measures` metrics in seconds.
+TIME_METRICS = frozenset(("stalled", "max_stall", "contended_stalled"))
 #: The floor of the size a call's memory is compared with (`ratio`).
 RATIO_FLOOR = 1 << 16
 
@@ -422,7 +439,9 @@ class Facts:
     ``probe`` record, with its ``worker``) and `skipped` (the tests not probed, and why),
     and the process backend's `processes` (node id -> its counters), and `workers` (the
     ``process`` records of the worker processes tests started, any backend), and the copies
-    backend's `copies` ((line, function, callable, from, to) -> calls and bytes), and
+    backend's `copies` ((line, function, callable, from, to) -> calls and bytes), the gil
+    backend's `gils` (node id -> its ``gil`` record), `gil_sites` ((line, node id) -> its
+    ``gil_site`` record) and `gil_workers` (the worker processes' ``gil`` records), and
     what ``churn collect --repeat`` measured of run-to-run noise: `noise` ((key, metric)
     -> its spread) and `noise_runs` (the most runs it was measured over; 0: never).
     """
@@ -445,6 +464,9 @@ class Facts:
         self.workers: list = []
         self.copies: dict = {}
         self.kernels: dict = {}
+        self.gils: dict = {}
+        self.gil_sites: dict = {}
+        self.gil_workers: list = []
         self.noise: dict = {}
         self.noise_runs = 0
 
@@ -461,7 +483,7 @@ class Facts:
             "probe": lambda r: self.probes.append({**r, "worker": worker}),
             "probe_skip": self.skipped.append, "process": self._process,
             "copy": self._copy, "noise": self._noise, "noise_run": self._noise_run,
-            "kernel": self._kernel,
+            "kernel": self._kernel, "gil": self._gil, "gil_site": self._gil_site,
         }.get(record.get("kind"))  # fmt: skip
         if handle is not None:  # a kind a later schema adds is skipped
             handle(record)
@@ -607,18 +629,39 @@ class Facts:
         """The same test in two runs keeps the larger of each count it has in both. A
         worker process's own record (it names its `parent`) is kept apart, in `workers`.
         """
-        if "parent" in record:
-            self.workers.append(record)
-            return
-        got = self.processes.get(record["test"])
+        _per_test(record, self.processes, self.workers, PROCESS_COUNTS)
+
+    def _gil(self, record: dict) -> None:
+        """The same test in two runs keeps the larger of each count; a worker process's
+        record (it names its `parent`) is kept apart, in `gil_workers`."""
+        _per_test(record, self.gils, self.gil_workers, GIL_COUNTS)
+
+    def _gil_site(self, record: dict) -> None:
+        """The same line and test twice (two runs, or a worker and its test) keeps the
+        larger of each count."""
+        key = (record["line"], record["test"])
+        got = self.gil_sites.get(key)
         if got is None:
-            self.processes[record["test"]] = dict(record)
+            self.gil_sites[key] = dict(record)
             return
-        for k in PROCESS_COUNTS:
-            if isinstance(got[k], int) and isinstance(record[k], int):
-                got[k] = max(got[k], record[k])
-            elif isinstance(record[k], int):
-                got[k] = record[k]
+        _keep_larger(got, record, ("count", "stalled", "max_stall"))
+
+    def gil_lines(self) -> list[dict]:
+        """Per line a stall was charged to, over every test: its ``source``, whether it is
+        ``project`` code, the stalls (``count``), their total (``stalled``) and longest
+        (``max_stall``) in seconds, and ``tests`` (node id -> seconds stalled there)."""
+        lines: dict = {}
+        for (line, test), got in sorted(self.gil_sites.items()):
+            row = lines.setdefault(
+                line,
+                {"line": line, "source": got["source"], "project": got["project"],
+                 "count": 0, "stalled": 0.0, "max_stall": 0.0, "tests": {}},
+            )  # fmt: skip
+            row["count"] += got["count"]
+            row["stalled"] += got["stalled"]
+            row["max_stall"] = max(row["max_stall"], got["max_stall"])
+            row["tests"][test] = row["tests"].get(test, 0) + got["stalled"]
+        return [lines[line] for line in sorted(lines)]
 
     def _noise(self, record: dict) -> None:
         key = (record["key"], record["metric"])
@@ -780,6 +823,29 @@ class Facts:
         return [c for c in self.calls if func is None or c["func"] == func]
 
 
+def _per_test(record: dict, tests: dict, apart: list, keys) -> None:
+    """A per-test record into `tests` (node id -> record), the larger of each of `keys`
+    kept for a test seen twice; a worker process's (it names its ``parent``) into `apart`.
+    """
+    if "parent" in record:
+        apart.append(record)
+    elif record["test"] in tests:
+        _keep_larger(tests[record["test"]], record, keys)
+    else:
+        tests[record["test"]] = dict(record)
+
+
+def _keep_larger(held: dict, record: dict, keys) -> None:
+    """Each of `keys` in `held` as the larger of its value and `record`'s; a number
+    replaces an ``absent`` one."""
+    for k in keys:
+        new = number(record.get(k))
+        if new is None:
+            continue
+        old = number(held.get(k))
+        held[k] = new if old is None else max(old, new)
+
+
 def _add_tests(held: dict, tests: dict) -> None:
     """Add a record's per-test counts (test -> bytes or calls) to those `held`."""
     for test, size in tests.items():
@@ -834,137 +900,3 @@ def load(paths) -> Facts:
                 worker += 1
             facts.add(record, max(worker, 0))
     return facts
-
-
-# -- comparing runs --------------------------------------------------------------------------
-
-
-def _number(value):
-    return (
-        value
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-        else None
-    )
-
-
-def measures(facts: Facts) -> dict:
-    """``(key, metric) -> number``: what `diff` and `noise` compare, one entry per fact
-    that has a size or a count. Keys name what they measure by kind (``function``,
-    ``site``, ``test``, ``array``, ``replica``, ``retain``, ``process``, ``copy``) and by the
-    names the facts use (line keys keep their source hash, so they survive moved lines).
-    """
-    out: dict = {}
-    for one in (_call_measures, _site_measures, _array_measures, _other_measures):
-        for key, metric, value in one(facts):
-            value = _number(value)
-            if value is not None:
-                out[(key, metric)] = value
-    return out
-
-
-def _call_measures(facts: Facts):
-    for func, got in facts.funcs.items():
-        yield f"function {func}", "calls", got["calls"]
-        for metric in ("excess", "over"):
-            high = facts.histogram(func, metric).high
-            yield f"function {func}", f"{metric}_max", high
-    for func, (calls, given, excess) in facts.totals.items():
-        yield f"function {func}", "all_calls", calls
-        yield f"function {func}", "input", given
-        yield f"function {func}", "excess_total", excess
-    for func, got in facts.volumes.items():
-        yield f"function {func}", "self_volume", got["self"]
-        yield f"function {func}", "inclusive_volume", got["inclusive"]
-
-
-def _site_measures(facts: Facts):
-    for site in facts.sites.values():
-        within = f" -> {site['within']}" if site["within"] else ""
-        for metric in ("volume", "allocations", "mapped", "outlived"):
-            yield f"site {site['line']}{within}", metric, site[metric]
-    for test, got in facts.tests.items():
-        if got.get("tracked"):
-            for metric in TEST_COUNTS:
-                yield f"test {test}", metric, got[metric]
-
-
-def _array_measures(facts: Facts):
-    for got in facts.arrays.values():
-        key = f"array {got['func']}[{got['index']}] {got['dtype']}"
-        yield key, "calls", got["calls"]
-        yield key, "bytes_max", got["bytes"].high
-    for (func, at, held), got in facts.replicas.items():
-        yield f"replica {func}[{at}] <- {held}", "count", got["count"]
-    for got in facts.retained.values():
-        yield f"retain {got['func']}{got['where']}", "drag", got["drag"]
-
-
-def _other_measures(facts: Facts):
-    for row in facts.process_tests():
-        for metric in ("minor_faults", "major_faults", "rss_growth"):
-            yield f"process {row['test']}", metric, row[metric]
-    for got in facts.copies.values():
-        key = f"copy {got['line']} {got['callable']} {got['from']}->{got['to']}"
-        yield key, "calls", got["calls"]
-        yield key, "copied", got["copied"]
-
-
-def noise(runs: list) -> list[dict]:
-    """The spread of each measure over `runs` (`Facts` of the same tests run again): a
-    ``noise_run`` record (how many runs, how many measures), then a ``noise`` record per
-    measure that differed (its least and greatest value, a run without it counting 0).
-    A measure with no ``noise`` record was the same in every run."""
-    seen = [measures(one) for one in runs]
-    keys = sorted(set().union(*seen)) if seen else []
-    out = [{"kind": "noise_run", "runs": len(runs), "measures": len(keys)}]
-    for key, metric in keys:
-        values = [one.get((key, metric), 0) for one in seen]
-        low, high = min(values), max(values)
-        if high != low:
-            out.append(
-                {"kind": "noise", "key": key, "metric": metric, "runs": len(runs),
-                 "min": low, "max": high, "spread": high - low}
-            )  # fmt: skip
-    return out
-
-
-def _spread(facts: Facts, key) -> float | None:
-    """The run-to-run spread `facts` recorded for a measure: 0 when it was measured and
-    held still, None when no noise was measured."""
-    got = facts.noise.get(key)
-    if got is not None:
-        return got["spread"]
-    return 0 if facts.noise_runs else None
-
-
-def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
-    """``delta`` records, one per measure that differs between `a` and `b` (every measure
-    with `everything`): its value in each (None where absent), ``delta`` (``b - a``, an
-    absent value counting 0), ``ratio`` (``b / a``, None without both or with ``a`` 0), and
-    ``noise``, the larger run-to-run spread either side measured (None if neither did),
-    with ``within_noise`` (``|delta| <= noise``; None without a noise estimate)."""
-    left, right = measures(a), measures(b)
-    out = []
-    for key, metric in sorted(set(left) | set(right)):
-        one, two = left.get((key, metric)), right.get((key, metric))
-        delta = (two or 0) - (one or 0)
-        if not delta and not everything:
-            continue
-        spreads = [
-            s for s in (_spread(a, (key, metric)), _spread(b, (key, metric)))
-            if s is not None
-        ]  # fmt: skip
-        out.append(delta_row(key, metric, one, two, max(spreads) if spreads else None))
-    return out
-
-
-def delta_row(key: str, metric: str, one, two, spread=None) -> dict:
-    """The ``delta`` record of one measure, `one` before and `two` after (None where
-    absent), with run-to-run `spread` (None: not measured); see `diff`."""
-    delta = (two or 0) - (one or 0)
-    return {
-        "kind": "delta", "key": key, "metric": metric, "a": one, "b": two,
-        "delta": delta, "ratio": two / one if one and two is not None else None,
-        "noise": spread,
-        "within_noise": None if spread is None else abs(delta) <= spread,
-    }  # fmt: skip
