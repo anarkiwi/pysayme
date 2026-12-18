@@ -209,7 +209,8 @@ def test_libs_hint_and_ranking():
 
 
 def _profile(total, own):
-    """A Profile of the one function `f` (m.py, `def` on line 5) with the given times, built without a file."""
+    """A Profile, built without a file, of the one function `f` (m.py, `def` on
+    line 5) with the given times."""
     prof = advise.Profile.__new__(advise.Profile)
     prof.rows = [("m.py", 5, "f", total, own, 4)]
     return prof

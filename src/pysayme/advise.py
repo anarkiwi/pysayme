@@ -14,9 +14,9 @@ LIST_HEAD   ``pop(0)`` / ``insert(0, ...)`` in a loop: use a deque
 STRCAT      ``s += ...`` on a string in a loop: use ``"".join``
 REPEATED    a scan or sort of a loop-invariant collection on every iteration
 
-The cost model is a static proxy, not a measurement: an iterable of unknown size counts
-as `UNKNOWN_TRIP` items, an array as `ARRAY_TRIP`, and each node, call and nested loop
-adds weight. Independence of iterations assumes the callees are pure; the advice says so.
+The cost model is static: an iterable of unknown size counts as `UNKNOWN_TRIP` items,
+an array as `ARRAY_TRIP`, and each node, call and nested loop adds weight.
+Independence of iterations assumes the callees are pure; the advice says so.
 """
 
 # pylint: disable=too-many-branches,too-many-return-statements,too-many-locals
@@ -80,7 +80,8 @@ MULT = {  # how much of a loop's cost a refactor of this kind could remove
     "VECTORIZE": 3.0, "PARALLEL": 1.0, "CONCURRENT": 1.0, "JIT": 2.0, "SERIAL": 0.3,
     "MEMBERSHIP": 4.0, "PAIRWISE": 4.0, "LIST_HEAD": 2.0, "STRCAT": 1.0, "REPEATED": 2.0,
 }  # fmt: skip
-CUMULATIVE_KINDS = frozenset({"PARALLEL", "CONCURRENT", "SERIAL"})  # the callees' time is the prize
+#: Kinds whose refactor also saves the callees' time, so they score on cumulative time.
+CUMULATIVE_KINDS = frozenset({"PARALLEL", "CONCURRENT", "SERIAL"})
 ADVICE = {
     "PARALLEL": "independent iterations, heavy body: run them across cores "
     "(process pool); assumes the callees are pure",
@@ -107,7 +108,8 @@ class Profile:  # pylint: disable=too-few-public-methods
     loops by their static cost. Which time depends on what the advice removes: kinds that
     run the body across cores (`CUMULATIVE_KINDS`) gain from the callees' time too, while
     a rewrite that only removes interpreter overhead (vectorize, JIT, a better algorithm)
-    leaves the callees as slow as they were, so it is scored on the function's own time."""
+    leaves the callees as slow as they were, so it is scored on the function's own time.
+    """
 
     def __init__(self, path):
         stats = pstats.Stats(str(path)).stats  # pylint: disable=no-member
@@ -427,7 +429,11 @@ class _Advisor:
                 seconds = total if kind in CUMULATIVE_KINDS else own
                 share = min(1.0, cost / self.fn_cost)
                 score = 10 * math.log10(1 + seconds * share * 1e6 * MULT[kind] / 1000)
-                basis = "cumulative" if kind in CUMULATIVE_KINDS else "own (callees excluded)"
+                basis = (
+                    "cumulative"
+                    if kind in CUMULATIVE_KINDS
+                    else "own (callees excluded)"
+                )
                 why += f"; measured {seconds:.3g}s {basis} over {calls} calls in this function"
         self.out.append(
             Advice(
