@@ -15,7 +15,7 @@ refactoring advice that never fails. It covers two families:
 ## Install
 
 ```
-pip install pysayme            # memray backend: pip install 'pysayme[churn]'
+pip install pysayme            # memray backend: 'pysayme[churn]'; py-spy sampler: 'pysayme[gil]'
 ```
 
 ## Quick start

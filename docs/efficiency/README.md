@@ -56,6 +56,9 @@ belong in CI and which to run by hand.
   waiting for the GIL, with each test's `parallelism` (process CPU over wall time) and
   serialized share, and the lines threads waited on. Costs two `/proc` reads per thread
   per sample.
+- **`churn collect --backend gil --sampler py-spy`**: the same waits read from outside
+  the process (py-spy and `/proc`), so not a lower bound; no stalls. Needs
+  `pysayme[gil]`, ptrace and one process (no xdist).
 - **`pysayme churn gate A B`**: a gate when a test's or a line's waiting time grew.
 - `advise` finds pure-Python CPU work handed to threads statically (`GIL_THREADS`).
 - Detail: [memory.md, How the gil backend counts](memory.md#how-the-gil-backend-counts).

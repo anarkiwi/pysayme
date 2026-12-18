@@ -263,7 +263,30 @@ def _gil_notes(facts, rules):
             f"\npysayme: {len(without)} of {len(heads)} processes ran without a GIL: "
             "no stalls to measure there"
         )
-    threshold = max(h["threshold"] for h in heads)
+    print(f"\npysayme: the gil facts' samplers: {_samplers(heads)}")
+    beats = [h for h in heads if "threshold" in h]
+    if beats:
+        _gil_stall_notes(facts, rules, max(h["threshold"] for h in beats))
+    _gil_wait_notes(facts, rules, [h["sample"] for h in heads if "sample" in h])
+    if facts.gils and facts.gil_free:
+        _gil_cost_notes(facts, rules, heads)
+
+
+#: What each sampler's waits are, as the report says.
+SAMPLED_BY = {
+    "heartbeat": "a thread in the test process; its waits are a lower bound",
+    "py-spy": "py-spy and /proc, outside the test process",
+}
+
+
+def _samplers(heads) -> str:
+    """Each sampler of the gil backend's headers, with what its waits are."""
+    names = sorted({h.get("sampler", "heartbeat") for h in heads})
+    return "; ".join(f"{n} ({SAMPLED_BY.get(n, 'unknown')})" for n in names)
+
+
+def _gil_stall_notes(facts, rules, threshold):
+    """The tests and lines the heartbeat found the GIL held on."""
     floor = rules.gil_min_ms / 1e3
     rows = policy.gil_tests(facts, rules)
     print(
@@ -297,9 +320,6 @@ def _gil_notes(facts, rules):
         )
         if r["source"]:
             print(f"    {r['source']}")
-    _gil_wait_notes(facts, rules, [h["sample"] for h in heads if "sample" in h])
-    if facts.gils and facts.gil_free:
-        _gil_cost_notes(facts, rules, heads)
 
 
 def _gil_wait_notes(facts, rules, samples):

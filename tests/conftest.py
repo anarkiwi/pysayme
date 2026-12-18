@@ -240,6 +240,17 @@ def until(check, seconds=60.0):
     return True
 
 
+def unstarved(measure, enough, tries=5):
+    """The first of `tries` results of `measure` for which `enough` holds, as a host that
+    left the threads under test without a CPU cannot show how they share the GIL; skipped
+    where none does."""
+    for _ in range(tries):
+        got = measure()
+        if enough(got):
+            return got
+    return pytest.skip(f"the host left the threads without a CPU in {tries} runs")
+
+
 def write_tree(root, files):
     root = Path(root)
     for rel, text in files.items():
