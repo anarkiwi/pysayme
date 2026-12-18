@@ -45,7 +45,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --group dev
-      - run: uv run pytest
+      - run: uv run pytest --durations=10
 
   arrays:
     runs-on: ubuntu-latest
@@ -58,7 +58,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --group dev --group arrays
-      - run: uv run pytest --cov-report=json
+      - run: uv run pytest --durations=10 --cov-report=json
       - run: uv run python tools/coverage_floor.py
 
   build:

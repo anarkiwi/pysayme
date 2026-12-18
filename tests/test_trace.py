@@ -481,6 +481,18 @@ def test_a_kernel_compiled_before_no_jit_is_warned_of(monkeypatch):
         with tr.Trace():
             pass
     monkeypatch.delitem(sys.modules, "compiled_early")
+
+    class Proxy:  # pylint: disable=too-few-public-methods
+        """An object that warns when its class is read, as a deprecated alias does."""
+
+        @property
+        def __class__(self):
+            warnings.warn("deprecated", FutureWarning)
+            return Proxy
+
+    aliased = types.ModuleType("aliased_early")
+    aliased.old_name = Proxy()
+    monkeypatch.setitem(sys.modules, "aliased_early", aliased)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         with tr.Trace():

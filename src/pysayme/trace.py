@@ -1173,7 +1173,8 @@ def no_jit() -> None:
 
 
 def _warn_compiled() -> None:
-    """Warn of numba kernels already compiled when the JIT was meant to be off."""
+    """Warn of numba kernels already compiled when the JIT was meant to be off. A value
+    is told by its type alone: reading ``__class__`` runs a proxy's hook."""
     dispatcher = getattr(sys.modules.get("numba.core.dispatcher"), "Dispatcher", None)
     if os.environ.get(NO_JIT) != "1" or dispatcher is None:
         return
@@ -1182,7 +1183,7 @@ def _warn_compiled() -> None:
         for holder in list(sys.modules.values())
         if isinstance(holder, types.ModuleType)
         for name, value in list(vars(holder).items())
-        if isinstance(value, dispatcher)
+        if issubclass(type(value), dispatcher)
     )
     if held:
         warnings.warn(
