@@ -12,8 +12,8 @@ import warnings
 
 import pytest
 
-from conftest import collect, plugin_once, unstarved, until
-from pysayme import churn, cli, gil, policy
+from conftest import collect, unstarved, until
+from pysayme import churn, cli, gil, policy, workers
 from pysayme.cli import main
 
 LIBC = ctypes.PyDLL(ctypes.util.find_library("c"))
@@ -47,7 +47,7 @@ def _beat(work, stall=0.02):
         work()
     finally:
         record = beat.end()
-    return record, [r for r in beat.records[1:] if r["kind"] == "gil_site"]
+    return record, [r for r in beat.rows[1:] if r["kind"] == "gil_site"]
 
 
 def _threads(work, seconds, count=2):
@@ -84,7 +84,7 @@ def _measure(work, seconds, count):
         run()
     finally:
         record = beat.end()
-    return record, [r for r in beat.records if r["kind"] == "gil_wait_site"]
+    return record, [r for r in beat.rows if r["kind"] == "gil_wait_site"]
 
 
 def test_a_call_that_holds_the_gil_stalls_at_its_line():
@@ -237,7 +237,7 @@ def test_without_a_gil_the_stalls_are_absent(monkeypatch):
     record = beat.end()
     assert beat.thread is None
     assert record["stalls"] == record["stalled"] == record["ticks"] == "absent"
-    head = beat.lines("test")[0]
+    head = beat.records()[0]
     assert head["exactness"]["stalled"] == "absent" and not head["gil_enabled"]
 
 
@@ -260,19 +260,14 @@ def test_collect_passes_the_sample_interval_on(tmp_path):
 
 
 def test_a_worker_s_heartbeat_names_its_parent():
-    worker = gil.child({"stall": 0.02, "tick": 0.001, "test": "t"}, None)
+    spec = {"stall": 0.02, "tick": 0.001, "test": "t"}
+    worker = workers.COLLECTORS[gil.BACKEND](spec, None, "spawn")
     hold(0.05)
-    worker.stop()
     lines = worker()
+    assert worker() == []  # written once
     assert lines[0]["kind"] == "run" and lines[0]["backend"] == "gil"
     record = lines[1]
     assert record["parent"] == os.getppid() and record["pid"] == os.getpid()
-
-
-def test_the_plugin_writes_once_per_worker(tmp_path):
-    out = tmp_path / "f.jsonl"
-    facts = plugin_once(gil.Plugin(str(out)), out)
-    assert set(facts.gils) == {"t::x"}
 
 
 def _gil(test, stalls, stalled, **more):
@@ -299,7 +294,7 @@ def _wait(line, test, samples, waited, project=True):
 
 
 def _facts(path, rows):
-    churn.append(path, gil.Heartbeat(0.02, 0.001).lines("test") + rows)
+    churn.append(path, gil.Heartbeat(0.02, 0.001).records() + rows)
     return churn.load(path)
 
 
@@ -362,7 +357,7 @@ def test_the_report_names_tests_and_lines(tmp_path, capsys):
         [_gil("a", 2, 0.25, contended=3, contended_stalled=0.06),
          _site("p.py:3#x", "a", 2, 0.25)],
     )  # fmt: skip
-    head = gil.Heartbeat(0.02, 0.001).lines("test")[0]
+    head = gil.Heartbeat(0.02, 0.001).records()[0]
     churn.append(path, [{**head, "gil_enabled": False}])
     assert main(["churn", "report", str(path)]) == 0
     text = capsys.readouterr().out

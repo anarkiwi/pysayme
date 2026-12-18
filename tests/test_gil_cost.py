@@ -10,7 +10,7 @@ import sys
 import pytest
 
 from conftest import collect, launch
-from pysayme import churn, gil, interpreter, policy
+from pysayme import backend, churn, gil, interpreter, policy
 from pysayme.cli import main
 
 
@@ -165,7 +165,7 @@ class FakeRun:  # pylint: disable=too-few-public-methods
         del check, kwargs
         if command[1:3] == ["-m", "pytest"]:
             self.envs.append(env)
-            churn.append(env[gil.ENV], gil.Heartbeat(0.02, 0.001).lines("test")[:1])
+            churn.append(env[gil.ENV], gil.Heartbeat(0.02, 0.001).records()[:1])
         elif command[1:2] == ["-c"]:
             self.probes.append(command[0])
             return subprocess.CompletedProcess(command, 0, f"{int(self.free)}\n", "")
@@ -233,7 +233,7 @@ def _gil(test, wall, free=False, **more):
 
 
 def _facts(path, rows, free=False):
-    head = gil.Heartbeat(0.02, 0.001).lines("test")[0]
+    head = gil.Heartbeat(0.02, 0.001).records()[0]
     head.update(free_threaded=free, gil_enabled=not free)
     head["python"]["executable"] = "/ft/python" if free else "/gil/python"
     churn.append(path, [head, *rows])
@@ -309,19 +309,20 @@ def test_the_report_says_what_the_gil_costs(tmp_path, capsys):
 
 
 def test_a_failed_phase_marks_the_test_s_record(tmp_path):
-    plugin = gil.Plugin(str(tmp_path / "f.jsonl"))
+    beat = gil.Heartbeat(*gil.settings())
+    plugin = backend.Plugin(str(tmp_path / "f.jsonl"), beat)
 
     class Report:  # pylint: disable=too-few-public-methods
         """A phase's outcome, as the hook sees it."""
 
         failed = True
 
-    plugin.heartbeat.begin("t")
+    beat.begin("t")
     plugin.pytest_runtest_logreport(Report())
-    assert plugin.heartbeat.end()["failed"]
-    plugin.heartbeat.begin("u")
-    assert not plugin.heartbeat.end()["failed"]
-    head = plugin.heartbeat.lines("test")[0]
+    assert beat.end()["failed"]
+    beat.begin("u")
+    assert not beat.end()["failed"]
+    head = beat.records()[0]
     assert head["python"] == {
         "version": platform.python_version(), "executable": sys.executable
     }  # fmt: skip

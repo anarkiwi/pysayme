@@ -12,10 +12,10 @@ def _facts(*recorders, probed=()) -> churn.Facts:
     """`churn.Facts` of arrays recorders (each its own process) and probe records."""
     facts = churn.Facts()
     for worker, recorder in enumerate(recorders):
-        for line in recorder.lines("test"):
+        for line in recorder.records():
             facts.add(line, worker)
     if probed:
-        for line in (probes.header("test"), *probed):
+        for line in (probes.header(), *probed):
             facts.add(line, len(recorders))
     return facts
 
@@ -56,7 +56,7 @@ def test_older_facts_without_ranges_leave_integer_narrowings_notes():
     rec.add("p.py:labels", np.arange(8192, dtype=np.int64) % 7)
     rec.add("p.py:mask", np.arange(4096) % 2)
     facts = churn.Facts()
-    for line in rec.lines("test"):
+    for line in rec.records():
         line.pop("ranges", None)
         line.pop("ranges_dropped", None)
         facts.add(line, 0)
@@ -86,7 +86,7 @@ def test_ranges_merge_exactly_over_workers_and_runs(tmp_path):
     paths = []
     for at, rec in enumerate((one, two)):
         paths.append(tmp_path / f"run{at}.jsonl")
-        churn.append(paths[-1], rec.lines("test"))
+        churn.append(paths[-1], rec.records())
     assert [r["ranges"] for r in churn.load(paths).returned()] == [want]
 
 
@@ -95,10 +95,10 @@ def test_ranges_are_kept_for_the_first_sizes_and_the_rest_counted(monkeypatch):
     rec = _recorder()
     for size in (1024, 2048, 4096, 4096):
         rec.add("p.py:labels", np.arange(size, dtype=np.int64) % 7)
-    [line] = [r for r in rec.lines("test") if r["kind"] == "array"]
+    [line] = [r for r in rec.records() if r["kind"] == "array"]
     assert line["ranges"] == {"1024": [0, 6], "2048": [0, 6]}
     assert line["ranges_dropped"] == 2
-    assert arrays.header("test")["caps"]["sizes"] == 2
+    assert arrays.header()["caps"]["sizes"] == 2
     found, _, _ = policy.memory_verdict(_facts(rec))
     assert "fixed range at 2 sizes" in found["narrow:p.py:labels -> int64:uint8"]
     rec.add("p.py:labels", np.arange(8192, dtype=np.int64) % 100)
@@ -303,7 +303,7 @@ def test_the_report_prints_the_findings_and_notes(tmp_path, capsys, rows):
     rec.add("p.py:levels", (np.arange(1 << 14) % 4) * 0.25)
     rec.add("p.py:grid", np.arange(4096) * 0.5 + rows)
     out = tmp_path / "f.jsonl"
-    churn.append(out, rec.lines("test"))
+    churn.append(out, rec.records())
     rules = tmp_path / "p.toml"
     rules.write_text(f"notes-top = {rows}\nmemory-min-bytes = 4096\n")
     assert main(["churn", "report", "--policy", str(rules), str(out)]) == 0
@@ -346,7 +346,7 @@ def _verdicts(tmp_path, capsys, allow, *options):
     rec.add("p.py:levels", (np.arange(1 << 14) % 4) * 0.25)
     rec.add("p.py:grid", np.arange(4096) * 0.5)
     facts = tmp_path / "f.jsonl"
-    churn.append(facts, rec.lines("test"))
+    churn.append(facts, rec.records())
     config = tmp_path / "pyproject.toml"
     entries = "".join(f'"{k}" = "{v}"\n' for k, v in allow.items())
     config.write_text("[tool.pysayme.allow]\n" + entries)
@@ -404,6 +404,6 @@ def test_verdicts_needs_arrays_or_probes_facts(tmp_path, capsys):
     assert main(["churn", "verdicts", str(none)]) == 2
     assert f"no facts in {none}" in capsys.readouterr().err
     other = tmp_path / "gil.jsonl"
-    churn.append(other, gil.Heartbeat(0.02, 0.001).lines("test")[:1])
+    churn.append(other, gil.Heartbeat(0.02, 0.001).records()[:1])
     assert main(["churn", "verdicts", str(other)]) == 2
     assert "no arrays or probes facts in" in capsys.readouterr().err

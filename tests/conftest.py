@@ -353,24 +353,3 @@ def collect(where, out, *options, tests=(), passed=False):
     assert done.returncode == 0, done.stdout + done.stderr
     assert not passed or "(pytest exited 0)" in done.stdout, done.stdout + done.stderr
     return churn.load(out)
-
-
-def plugin_once(plugin, out):
-    """Run a per-test plugin's hooks as an xdist controller (no test), then as a worker
-    running one test ``t::x``; the facts it wrote to `out`."""
-    from pysayme import churn  # pylint: disable=import-outside-toplevel
-
-    plugin.pytest_sessionfinish(None)
-    assert not out.exists()
-
-    class Item:  # pylint: disable=too-few-public-methods
-        """A test, as the plugin's hooks see it."""
-
-        nodeid = "t::x"
-
-    hook = plugin.pytest_runtest_protocol(Item(), None)
-    next(hook)
-    with pytest.raises(StopIteration):
-        next(hook)
-    plugin.pytest_sessionfinish(None)
-    return churn.load(out)

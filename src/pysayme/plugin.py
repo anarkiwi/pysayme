@@ -140,10 +140,11 @@ def _start_trace(config, pyproject):
         if trace.settings()["memory"]:
             say(f"arrays facts beside the trace in {os.path.relpath(memory)}")
     if trace.settings()["memory"] and not _xdist_controller(config):
-        from . import arrays  # pylint: disable=import-outside-toplevel
+        from . import arrays, backend  # pylint: disable=import-outside-toplevel
 
+        watch = arrays.Watch(arrays.MIN_BYTES)
         config.pluginmanager.register(
-            arrays.Plugin(memory, arrays.MIN_BYTES), "pysayme-trace-arrays"
+            backend.Plugin(memory, watch, arrays.MIN_BYTES), "pysayme-trace-arrays"
         )
     if not _xdist_controller(config):
         trace.start_run(config, output)

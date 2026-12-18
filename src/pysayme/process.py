@@ -1,7 +1,7 @@
 """The process backend (docs/efficiency/memory.md): what each test cost the process.
 
 ``PYSAYME_PROCESS=<facts>`` and ``-p pysayme.process`` read three counters around each test
-(setup, call and teardown) and write one ``process`` record per test:
+(setup, call and teardown; `pysayme.backend`) and write one ``process`` record per test:
 
 - **Page faults**: minor and major, the difference of ``getrusage(RUSAGE_SELF)`` across
   the test. A minor fault maps a page already in memory (a new allocation touched for the
@@ -31,9 +31,7 @@ from __future__ import annotations
 import ctypes
 import resource
 
-import pytest
-
-from . import __version__, churn, workers
+from . import backend, churn, workers
 from .runtime import reset_peak, status
 
 ENV = "PYSAYME_PROCESS"
@@ -66,12 +64,18 @@ def _mallinfo2():
 
 
 class Counters:
-    """The counters of one process, read around each test."""
+    """The counters of one process, read around each test: a watch (`pysayme.backend`)."""
 
     def __init__(self):
         self.mallinfo = _mallinfo2()
-        self.records: list = []
+        self.rows: list = []
         self.held: dict = {}
+
+    def start(self) -> bool:
+        return True
+
+    def stop(self) -> None:
+        """Nothing is held between tests."""
 
     def malloc(self) -> dict | None:
         if self.mallinfo is None:
@@ -79,7 +83,7 @@ class Counters:
         got = self.mallinfo()
         return {name: int(getattr(got, field)) for field, name in MALLOC.items()}
 
-    def before(self) -> None:
+    def begin(self, test: str) -> None:  # pylint: disable=unused-argument
         usage = resource.getrusage(resource.RUSAGE_SELF)
         children = resource.getrusage(resource.RUSAGE_CHILDREN)
         reset = reset_peak()
@@ -89,7 +93,7 @@ class Counters:
             "children_minor": children.ru_minflt, "children_major": children.ru_majflt,
         }  # fmt: skip
 
-    def after(self, test: str) -> dict:
+    def end(self, test: str) -> dict:
         usage = resource.getrusage(resource.RUSAGE_SELF)
         children = resource.getrusage(resource.RUSAGE_CHILDREN)
         now = status()
@@ -111,7 +115,7 @@ class Counters:
                 malloc["arena"] - held["malloc"]["arena"] if held["malloc"] else None
             )
             record["malloc"] = {**malloc, "arena_grown": _or_absent(grown)}
-        self.records.append(record)
+        self.rows.append(record)
         return record
 
     def exactness(self) -> dict:
@@ -126,47 +130,26 @@ class Counters:
             }
         )
 
-    def lines(self, tool: str) -> list[dict]:
+    def records(self) -> list[dict]:
         head = churn.run_header(
-            tool, BACKEND, 0, {}, self.exactness(), ["faults", "rss_peak", "arena"]
+            BACKEND,
+            0,
+            {},
+            self.exactness(),
+            ["faults", "rss_peak", "arena"],
         )
-        return [head, *self.records]
+        return [head, *self.rows]
 
 
 def _or_absent(value):
     return ABSENT if value is None else value
 
 
-class Plugin:
-    """The counters around each test; the facts appended to `path` when the session
-    ends."""
-
-    def __init__(self, path: str, _floor: int = 0):
-        self.path = path
-        self.counters = Counters()
-
-    @pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_protocol(
-        self, item, nextitem
-    ):  # pylint: disable=unused-argument
-        self.counters.before()
-        try:
-            yield
-        finally:
-            self.counters.after(item.nodeid)
-
-    def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
-        if self.counters.records:  # not an xdist controller: its workers ran the tests
-            churn.append(self.path, self.counters.lines(__version__))
-
-
 def pytest_configure(config):
-    made = churn.configure(config, ENV, 0, Plugin, "pysayme-process")
-    if made is not None:
-        workers.register(config, BACKEND, made.path)
+    backend.configure(config, ENV, 0, lambda _: Counters(), "pysayme-process", BACKEND)
 
 
 @workers.collector(BACKEND)
-def child(spec: dict, held):  # pylint: disable=unused-argument
+def child(spec: dict, held, how: str):  # pylint: disable=unused-argument
     """A worker's counters are `pysayme.workers`' own: nothing more to collect."""
     return None

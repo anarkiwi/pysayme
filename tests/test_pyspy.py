@@ -322,7 +322,7 @@ def _two_samplers(tmp_path):
     spied = tmp_path / "spy.jsonl"
     assert pyspy.main([str(_run_dir(tmp_path)), str(spied)]) == 0
     beat = tmp_path / "beat.jsonl"
-    churn.append(beat, gil.Heartbeat(0.02, 0.001).lines("test"))
+    churn.append(beat, gil.Heartbeat(0.02, 0.001).records())
     return str(beat), str(spied)
 
 

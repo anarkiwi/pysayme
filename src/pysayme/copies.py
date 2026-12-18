@@ -35,9 +35,9 @@ import threading
 
 import numpy as np
 
-from . import __version__, backend, churn, naming, tensorcopies, trace
+from . import backend, churn, naming, tensorcopies, trace
 from .arraylike import isa
-from .guard import Guard, is_tracing, start_tracing, stop_tracing, traced
+from .guard import Traced, is_tracing, traced
 
 ENV = "PYSAYME_COPIES"
 BACKEND = "copies"
@@ -70,11 +70,9 @@ EXACTNESS = churn.exactness(
 )
 
 
-def header(tool: str) -> dict:
+def header() -> dict:
     caps = {"none": NONE, "callables": sorted(CALLABLES)}
-    return churn.run_header(
-        tool, BACKEND, 0, caps, EXACTNESS, ["copies", "conversions"]
-    )
+    return churn.run_header(BACKEND, 0, caps, EXACTNESS, ["copies", "conversions"])
 
 
 def _span(code, offset: int) -> str | None:
@@ -198,8 +196,8 @@ class Recorder:
         got["bytes"].add(size, self.scope)
         got["tests"][self.scope] += size
 
-    def records(self, tool: str) -> list[dict]:
-        out = [header(tool)]
+    def records(self) -> list[dict]:
+        out = [header()]
         for key, got in sorted(self.lines.items()):
             line, func, name, source, target, went = key
             row = {
@@ -214,18 +212,17 @@ class Recorder:
         return out
 
 
-class Watch(trace.Tool):
+class Watch(trace.Tool, Traced):
     """``CALL`` and ``C_RETURN`` at project lines, into a `Recorder`."""
 
     def __init__(self):
+        super().__init__()
         self.names = naming.Names()
         self.facts = Recorder()
         self.tool = None
         self.open: list = []  # [(id(code), offset, key, held at the call, bytes)]
         self.dtypes: dict = {}  # (id(code), offset) -> the compiled dtype argument
         self.torch: dict = {}  # tensorcopies.callables(), once torch is imported
-        self.started = False  # whether `start` started tracemalloc
-        self.guard = Guard(self)
 
     @property
     def scope(self) -> str:
@@ -240,7 +237,7 @@ class Watch(trace.Tool):
 
     def resume(self) -> None:
         """Between tests: tracing a test stopped starts again, and no call is open."""
-        self.guard.resume(1)
+        super().resume()
         self.open = []
         if not self.torch:
             self.torch = tensorcopies.callables()
@@ -320,10 +317,7 @@ class Watch(trace.Tool):
             self.open.pop()
 
     def start(self) -> bool:
-        self.started = not is_tracing()
-        if self.started:
-            start_tracing(1)
-        self.guard.install()
+        self.trace()
         self.torch = tensorcopies.callables()
         events = sys.monitoring.events
         self.tool = trace.watch(
@@ -336,10 +330,7 @@ class Watch(trace.Tool):
     def stop(self) -> None:
         """Give the tool id back, and stop ``tracemalloc`` if `start` started it."""
         super().stop()
-        self.guard.uninstall()
-        if self.started and is_tracing():
-            stop_tracing()
-        self.started = False
+        self.untrace()
 
     def begin(self, test: str) -> None:
         self.facts.scope = test
@@ -353,18 +344,11 @@ class Watch(trace.Tool):
 
     def records(self) -> list[dict]:
         """The facts, and the tests that drove ``tracemalloc`` themselves."""
-        return self.facts.records(__version__) + self.guard.lines()
-
-
-class Plugin(backend.Plugin):
-    """Copies watched from the session's start; the facts written at its end."""
-
-    def __init__(self, path: str, _floor: int = 0):
-        super().__init__(path, Watch())
+        return self.facts.records() + self.guard.lines()
 
 
 def pytest_configure(config):
     backend.configure(config, ENV, 0, lambda _: Watch(), "pysayme-copies", BACKEND)
 
 
-backend.follow(BACKEND, Watch, lambda _: Watch())
+backend.follow(BACKEND, lambda _: Watch(), Watch)

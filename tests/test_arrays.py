@@ -125,7 +125,7 @@ def test_the_report_names_narrow_broadcast_replicated_and_retained_arrays(
     assert "proj.py:tiled: <f8, axes 0," in text
     assert "proj.py:copied repeats proj.py:pair: 1 time," in text
     assert "proj.py:window: 33 kB of 2.1 MB" in text
-    assert main(["churn", "report", str(out)]) == 0  # the default floor: 1 MiB
+    assert main(["churn", "report", str(out)]) == 0  # the default floor
     text = capsys.readouterr().out
     assert "0 returned arrays (at least 1.0 MB) whose values" in text
 
@@ -253,7 +253,7 @@ def test_the_recorder_profiles_merges_and_confirms_retention():
     facts.check()  # `base` still held here: unconfirmed
     del base
     facts.check()
-    lines = facts.lines("test")
+    lines = facts.records()
     kinds = [line["kind"] for line in lines]
     assert kinds[0] == "run" and {"array", "replica", "retain"} <= set(kinds)
     by = {(r["func"], r.get("index")): r for r in lines[1:]}
@@ -281,7 +281,7 @@ def test_two_processes_facts_merge(tmp_path):
         facts.add("p.py:g", held % 3)
         del first
         facts.add("p.py:h", np.tile(held[:8], (8, 1)).astype(np.int32))
-        churn.append(out, facts.lines("test"))
+        churn.append(out, facts.records())
     loaded = churn.load(out)
     by = {r["func"]: r for r in loaded.returned()}
     assert by["p.py:f"]["calls"] == 2 and by["p.py:f"]["bytes"].count == 2
@@ -325,23 +325,14 @@ def test_the_watch_holds_its_own_tool_id_and_measures_project_returns(here):
     assert watch.returned(json.dumps.__code__, 0, None) is sys.monitoring.DISABLE
 
 
-def test_the_plugin_writes_once_per_worker(tmp_path):
+def test_a_test_s_start_checks_the_views_the_last_left_and_scopes_the_next(tmp_path):
     out = tmp_path / "f.jsonl"
-    plugin = arrays.Plugin(str(out), 64)
-    plugin.pytest_sessionstart(None)
-    plugin.pytest_sessionfinish(None)  # an xdist controller ran no test
-    assert not out.exists()
-
-    class Item:  # pylint: disable=too-few-public-methods
-        """A test, as the plugin's hooks see it."""
-
-        nodeid = "t::x"
-
-    plugin.pytest_sessionstart(None)
-    plugin.watch.facts.pending[1] = (lambda: None, ("p.py:f", ""))
-    plugin.pytest_runtest_setup(Item())
-    assert plugin.watch.facts.scope == "t::x" and not plugin.watch.facts.pending
-    plugin.pytest_sessionfinish(None)
+    watch = arrays.Watch(64)
+    watch.facts.pending[1] = (lambda: None, ("p.py:f", ""))
+    watch.calling[1] = {"p.py:kernel"}
+    watch.begin("t::x")
+    assert watch.facts.scope == "t::x" and not watch.facts.pending and not watch.calling
+    churn.append(out, watch.records())
     assert churn.load(out).backends() == {"arrays"}
 
 

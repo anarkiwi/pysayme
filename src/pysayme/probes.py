@@ -46,7 +46,7 @@ import numpy as np
 import pytest
 from _pytest.runner import runtestprotocol
 
-from . import __version__, arraylike, churn, naming, policy, trace
+from . import arraylike, churn, naming, policy, trace
 from .arraylike import isa
 from .arrays import returned
 
@@ -79,7 +79,7 @@ EXACTNESS = churn.exactness(
 )
 
 
-def header(tool: str, floor: int = MIN_BYTES) -> dict:
+def header(floor: int = MIN_BYTES) -> dict:
     caps = {
         "per_test": PER_TEST,
         "per_func": PER_FUNC,
@@ -87,7 +87,7 @@ def header(tool: str, floor: int = MIN_BYTES) -> dict:
         "timeout": TIMEOUT,
     }
     return churn.run_header(
-        tool, BACKEND, floor, caps, EXACTNESS, ["void", "partial", "precision"],
+        BACKEND, floor, caps, EXACTNESS, ["void", "partial", "precision"],
         fills=list(FILLS), comb=COMB,
     )  # fmt: skip
 
@@ -494,7 +494,7 @@ class Prober:
         self.min_bytes = min_bytes
         self.per_test, self.per_func = per_test, per_func
         self.counts: dict = defaultdict(int)
-        self.records: list = []
+        self.rows: list = []
         self.run = run
         self.threads: Threads | None = None
 
@@ -517,7 +517,7 @@ class Prober:
             self.threads = Threads()
         running = self.threads.since()
         if running is not None:
-            self.records.append(
+            self.rows.append(
                 {"kind": "probe_skip", "test": item.nodeid, "why": "threads",
                  "threads": running}
             )  # fmt: skip
@@ -525,7 +525,7 @@ class Prober:
         base = self.run(item, None, self.min_bytes)
         if base is None or not base["passed"]:
             why = "died" if base is None else _not_passed(base["outcome"])
-            self.records.append({"kind": "probe_skip", "test": item.nodeid, "why": why})
+            self.rows.append({"kind": "probe_skip", "test": item.nodeid, "why": why})
             return
         chosen = sorted(
             (
@@ -540,13 +540,13 @@ class Prober:
         again = self.run(item, None, self.min_bytes)
         left_out = None if again is None else unstable(base, again)
         if left_out is None:
-            self.records.append(
+            self.rows.append(
                 {"kind": "probe_skip", "test": item.nodeid, "why": "unstable"}
             )
             return
         for (func, at), got in chosen:
             self.counts[(func, at)] += 1
-            self.records.append(self._array(item, base, left_out, func, at, got))
+            self.rows.append(self._array(item, base, left_out, func, at, got))
 
     def _array(self, item, base, left_out, func, at, got) -> dict:
         after = [
@@ -580,8 +580,8 @@ class Prober:
                 record["round"] = compare(base, rounded, func, left_out)[1]
         return record
 
-    def lines(self, tool: str) -> list[dict]:
-        return [header(tool, self.min_bytes), *self.records]
+    def records(self) -> list[dict]:
+        return [header(self.min_bytes), *self.rows]
 
 
 # -- the plugin ------------------------------------------------------------------------------
@@ -605,7 +605,7 @@ class Plugin:
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         if self.count:  # not an xdist controller: its workers ran the tests
-            churn.append(self.path, self.prober.lines(__version__))
+            churn.append(self.path, self.prober.records())
 
 
 def pytest_configure(config):

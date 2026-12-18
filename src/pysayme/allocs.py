@@ -1,10 +1,10 @@
 """The memray backend of the memory facts (docs/efficiency/memory.md): every allocation, by line.
 
 ``PYSAYME_CHURN=<facts>`` and ``-p pysayme.allocs`` run each test under its own
-``memray.Tracker``. When the test ends, the capture is read in the same process, folded into
-facts, and deleted (``PYSAYME_CHURN_KEEP=<dir>`` keeps it). One tracker a test gives every
-fact a test's own scope, and leaves out what collection and imports allocate before the first
-test.
+``memray.Tracker`` (`Tracking`, a watch of `pysayme.backend`). When the test ends, the
+capture is read in the same process, folded into facts, and deleted
+(``PYSAYME_CHURN_KEEP=<dir>`` keeps it). One tracker a test gives every fact a test's own
+scope, and leaves out what collection and imports allocate before the first test.
 
 An allocation is charged to the innermost project line in its stack (``site``), and to the
 dependency line it was made in when that is not the project's (``within``): the line inside
@@ -49,7 +49,7 @@ from pathlib import Path
 
 import pytest
 
-from . import __version__, churn, naming, trace, workers
+from . import backend, churn, naming, trace, workers
 
 ENV = "PYSAYME_CHURN"
 KEEP = ENV + "_KEEP"
@@ -73,9 +73,9 @@ EXACTNESS = churn.exactness(
 FLOOR = "malloc and mmap calls; pymalloc's small objects only as its arenas"
 
 
-def header(tool: str) -> dict:
+def header() -> dict:
     return churn.run_header(
-        tool, BACKEND, 0, {"tests_per_site": TESTS}, EXACTNESS,
+        BACKEND, 0, {"tests_per_site": TESTS}, EXACTNESS,
         ["volume", "mapped", "allocations", "lifetime", "outlived"], sees=FLOOR,
     )  # fmt: skip
 
@@ -252,8 +252,8 @@ class Folder:
     def untracked(self, test: str, why: str) -> None:
         self.tests.append({"kind": "test", "test": test, "tracked": False, "why": why})
 
-    def lines(self, tool: str) -> list[dict]:
-        out = [header(tool)]
+    def records(self) -> list[dict]:
+        out = [header()]
         for (site, within), entry in sorted(self.sites.items()):
             out.append(
                 {"kind": "site", "line": site, "within": within, "func": entry["func"],
@@ -270,47 +270,58 @@ class Folder:
         return out + self.tests
 
 
-# -- the plugin ------------------------------------------------------------------------------
+# -- the watch -------------------------------------------------------------------------------
 
 
-class Plugin:
-    """One tracker per test; the facts appended to `path` when the session ends."""
+class Tracking:
+    """One tracker per test, its capture folded as the test ends: a watch
+    (`pysayme.backend`) whose facts go to `path`, where a forked worker's are written
+    too."""
 
     def __init__(self, path: str, keep: str | None, native: bool):
         self.path, self.keep, self.native = path, keep, native
         self.follow = workers.following()
         self.folder = Folder()
-        self.tmp = tempfile.mkdtemp(prefix="pysayme-churn-")
+        self.tmp: str | None = None
         self.count = 0
+        self.tracker = None
+        self.capture = ""
 
-    @pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_protocol(
-        self, item, nextitem
-    ):  # pylint: disable=unused-argument
+    def start(self) -> bool:
+        self.tmp = tempfile.mkdtemp(prefix="pysayme-churn-")
+        return True
+
+    def begin(self, test: str) -> None:
         from memray import Tracker
 
         self.count += 1
-        path = os.path.join(self.keep or self.tmp, f"{os.getpid()}-{self.count}.bin")
+        self.capture = os.path.join(
+            self.keep or self.tmp, f"{os.getpid()}-{self.count}.bin"
+        )
         try:
             # A forked worker cannot start a tracker of its own: memray follows it into
-            # ``<path>.<pid>`` (`pysayme.workers`).
-            tracker = Tracker(path, native_traces=self.native, follow_fork=self.follow)
+            # ``<capture>.<pid>`` (`pysayme.workers`).
+            tracker = Tracker(
+                self.capture, native_traces=self.native, follow_fork=self.follow
+            )
             tracker.__enter__()  # pylint: disable=unnecessary-dunder-call
         except (RuntimeError, OSError) as err:  # another tracker active, say
-            self.folder.untracked(item.nodeid, str(err) or type(err).__name__)
-            yield
+            self.folder.untracked(test, str(err) or type(err).__name__)
             return
+        self.tracker = tracker
+
+    def end(self, test: str) -> None:
+        tracker, self.tracker = self.tracker, None
+        if tracker is None:
+            return
+        tracker.__exit__(None, None, None)
         try:
-            yield
-        finally:
-            tracker.__exit__(None, None, None)
-        try:
-            self.folder.fold(path, item.nodeid)
+            self.folder.fold(self.capture, test)
         finally:
             if not self.keep:
-                os.remove(path)
-        for forked in sorted(glob.glob(glob.escape(path) + ".*")):
-            self.fold_forked(forked, item.nodeid)
+                os.remove(self.capture)
+        for forked in sorted(glob.glob(glob.escape(self.capture) + ".*")):
+            self.fold_forked(forked, test)
 
     def fold_forked(self, path: str, test: str) -> None:
         """A forked worker's capture, written as that worker's facts: what it had
@@ -318,26 +329,31 @@ class Plugin:
         folder = Folder(self.folder.stacks.names)
         try:
             folder.fold(path, test)
-            churn.append(self.path, folder.lines(__version__))
+            churn.append(self.path, folder.records())
         except Exception as err:  # pylint: disable=broad-exception-caught
             folder.untracked(test, f"forked worker {path}: {err!r}")
-            churn.append(self.path, folder.lines(__version__))
+            churn.append(self.path, folder.records())
         finally:
             if not self.keep:
                 os.remove(path)
 
-    def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
-        if not self.count:
-            return  # an xdist controller: its workers ran the tests
-        churn.append(self.path, self.folder.lines(__version__))
-        try:
-            os.rmdir(self.tmp)
-        except OSError:
-            pass
+    def stop(self) -> None:
+        tmp, self.tmp = self.tmp, None
+        if tmp is not None:
+            try:
+                os.rmdir(tmp)
+            except OSError:
+                pass
+
+    def spec(self) -> dict:
+        return {"native": self.native}
+
+    def records(self) -> list[dict]:
+        return self.folder.records()
 
 
-def _plugin(path: str, _floor: int) -> Plugin:
-    """The plugin `churn.configure` registers: memray is needed from here on."""
+def _watch(_floor: int) -> Tracking:
+    """The watch `backend.configure` registers: memray is needed from here on."""
     try:
         import memray  # pylint: disable=unused-import
     except ImportError as err:
@@ -348,13 +364,11 @@ def _plugin(path: str, _floor: int) -> Plugin:
     keep = os.environ.get(KEEP) or None
     if keep:
         os.makedirs(keep, exist_ok=True)
-    return Plugin(path, keep, bool(os.environ.get(NATIVE)))
+    return Tracking(os.environ[ENV], keep, bool(os.environ.get(NATIVE)))
 
 
 def pytest_configure(config):
-    plugin = churn.configure(config, ENV, 0, _plugin, "pysayme-churn")
-    if plugin is not None:
-        workers.register(config, BACKEND, plugin.path, native=plugin.native)
+    backend.configure(config, ENV, 0, _watch, "pysayme-churn", BACKEND)
 
 
 class _Tracker:
@@ -384,11 +398,11 @@ class _Tracker:
             folder.fold(self.path, self.spec["test"])
         finally:
             os.remove(self.path)
-        return folder.lines(__version__)
+        return folder.records()
 
 
 @workers.collector(BACKEND)
-def child(spec: dict, held):  # pylint: disable=unused-argument
+def child(spec: dict, held, how: str):  # pylint: disable=unused-argument
     """A spawned worker's tracker. memray cannot start one in a forked worker: the test's
-    tracker follows it (`Plugin.fold_forked`)."""
-    return _Tracker(spec)
+    tracker follows it (`Tracking.fold_forked`)."""
+    return None if how == "fork" else _Tracker(spec)

@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 from tqdm import tqdm
 
-from . import __version__, churn, gil, naming
+from . import churn, gil, naming
 
 #: The variable naming the run directory the plugin writes its spans to.
 ENV = "PYSAYME_GIL_PYSPY"
@@ -529,7 +529,7 @@ def records(run: str) -> list[dict]:
             out.extend(tally.waits.get(span["test"], {}).values())
     state = "sampled" if session["gil_enabled"] else gil.ABSENT
     head = churn.run_header(
-        __version__, gil.BACKEND, 0, {},
+        gil.BACKEND, 0, {},
         churn.exactness({"gil_waiting": state, "serialized": state}), gil.METRICS,
         sampler=SAMPLER, rate=rate(sample), sample=sample, clock_offset=shift,
         switch_interval=session["switch_interval"], gil_enabled=session["gil_enabled"],

@@ -68,7 +68,7 @@ def _facts(tmp_path, name, scale=1, noise=()):
     held.add("p.py:g", np.arange(4 * scale, dtype=np.float64))
     seen = copies.Recorder()
     seen.add(("p.py:3#ab", "p.py:f", "numpy.copy", "<f8", "<f8"), 64 * scale)
-    lines = survey.lines("t") + held.lines("t")[1:] + seen.records("t")[1:]
+    lines = survey.records() + held.records()[1:] + seen.records()[1:]
     lines += [
         {"kind": "site", "line": "p.py:3#ab", "within": "numpy/x.py:1", "func": "p.py:f",
          **dict.fromkeys(churn.SITE_SUMS, 8 * scale),
@@ -160,7 +160,7 @@ def test_process_counters_are_absent_not_zero(tmp_path):
     path = tmp_path / "p.jsonl"
     churn.append(
         path,
-        process.Counters().lines("t")
+        process.Counters().records()
         + [{"kind": "process", "test": "t", "minor_faults": 1, "major_faults": 0,
             "rss_start": "absent", "rss_end": "absent", "rss_peak": "absent",
             "malloc": "absent"}],

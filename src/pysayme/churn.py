@@ -39,6 +39,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .about import __version__
 from .compare import (  # pylint: disable=unused-import
     TEST_COUNTS,
     delta_row,
@@ -143,22 +144,22 @@ def versions() -> dict:
 
 
 def run_header(
-    tool: str, backend: str, floor: int, caps: dict, exact: dict, metrics, **extra
+    backend: str, floor: int, caps: dict, exact: dict, metrics, **extra
 ) -> dict:
-    """The ``run`` record every backend's facts start with: the schema, the tool's and the
+    """The ``run`` record every backend's facts start with: the schema, pysayme's and the
     libraries' versions, the `backend`, its recording `floor`, any `extra` fields of the
     backend's own, its `caps`, what it can say of each metric (`exact`, from `exactness`)
     and the `metrics` it measures."""
     return {
-        "kind": "run", "schema": SCHEMA, "tool": tool, "versions": versions(),
+        "kind": "run", "schema": SCHEMA, "tool": __version__, "versions": versions(),
         "backend": backend, "floor": floor, **extra, "caps": caps,
         "exactness": exact, "metrics": list(metrics),
     }  # fmt: skip
 
 
-def header(floor: int, tool: str) -> dict:
+def header(floor: int) -> dict:
     """The tracemalloc backend's `run_header`."""
-    return run_header(tool, BACKEND, floor, CAPS, EXACTNESS, METRICS)
+    return run_header(BACKEND, floor, CAPS, EXACTNESS, METRICS)
 
 
 #: Tests a record keeps by size (`top_tests`); the rest are summed under ``"..."``.
@@ -402,8 +403,10 @@ class Recorder:
                 if given >= first["given"] and excess < first["later"]:
                     first["later"] = excess
 
-    def lines(self, tool: str, touched=()) -> list[dict]:
-        out = [header(self.floor, tool)]
+    def records(self, touched=()) -> list[dict]:
+        """The facts records: a ``run`` header, the functions' and calls', then
+        `touched`, the records of the tests that drove ``tracemalloc``."""
+        out = [header(self.floor)]
         for func, got in self.funcs.items():
             out.append(
                 {"kind": "function", "func": func, "calls": got["calls"],

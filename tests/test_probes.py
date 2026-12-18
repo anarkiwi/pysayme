@@ -240,28 +240,28 @@ def test_the_prober_records_each_probe_s_outcome():
     prober = probes.Prober(min_bytes=1)
     prober.run, calls = _runs({"void@nan": "float", "half:0:lo@zero": "decision"})
     prober.probe(Item())
-    assert len(prober.records) == 1
-    record = prober.records[0]
+    assert len(prober.rows) == 1
+    record = prober.rows[0]
     assert record["void"] is False and record["downstream"] == 2
     assert record["decisions"] == 2 and record["round"] is True
     assert record["halves"] == {"0:lo": False, "0:hi": True, "1:lo": True, "1:hi": True}
     assert calls[:3] == [None, None, ("p.py:f", -1, "void@nan")]
-    lines = prober.lines("test")
+    lines = prober.records()
     assert lines[0]["backend"] == "probes" and lines[1:] == [record]
     prober.probe(Item())
     prober.probe(Item())  # probed in two tests already: not again
-    assert len(prober.records) == 2
+    assert len(prober.rows) == 2
 
 
 def test_the_prober_records_what_it_could_not_probe():
     prober = probes.Prober(min_bytes=1)
     prober.run, _ = _runs({"void@nan": "none"})
     prober.probe(Item())
-    assert prober.records[0]["applied"] is False
+    assert prober.rows[0]["applied"] is False
     whole = probes.Prober(min_bytes=1)
     whole.run, _ = _runs({})
     whole.probe(Item())
-    assert whole.records[0]["void"] is True and not whole.records[0]["halves"]
+    assert whole.rows[0]["void"] is True and not whole.rows[0]["halves"]
 
     def died(item, target=None, min_bytes=0):  # pylint: disable=unused-argument
         return None
@@ -269,7 +269,7 @@ def test_the_prober_records_what_it_could_not_probe():
     gone = probes.Prober()
     gone.run = died
     gone.probe(Item())
-    assert gone.records == [{"kind": "probe_skip", "test": "t.py::test", "why": "died"}]
+    assert gone.rows == [{"kind": "probe_skip", "test": "t.py::test", "why": "died"}]
     shaky = probes.Prober(min_bytes=1)
     run, _ = _runs({})
     seen = []
@@ -283,7 +283,7 @@ def test_the_prober_records_what_it_could_not_probe():
 
     shaky.run = unsteady
     shaky.probe(Item())
-    assert shaky.records[0]["why"] == "unstable"
+    assert shaky.rows[0]["why"] == "unstable"
 
 
 def test_compare_leaves_out_the_target_and_unstable_functions():
