@@ -17,7 +17,7 @@ The cost of a gate decides which CI job runs it.
 | `behaviour` | [duplicates](duplicates/behaviour.md) | runs project and dependency callables on probes | yes | slow; executes dependency code | release or scheduled job |
 | trace | [efficiency](efficiency/trace.md) | runs the tests traced | yes | digests every traced array | a CI job on chosen tests |
 | `churn gate` | [efficiency](efficiency/memory.md#a-regression-gate) | compares facts from two runs | yes, on regression | one measured run per side | a PR job with a baseline from `main` |
-| memory verdicts (`gate.check_facts`) | [efficiency](efficiency/memory.md#verdicts-findings-a-gate-fails-on) | judges arrays and probes facts | yes, via the Python API | arrays about 2x; probes forks every test | scheduled job |
+| memory verdicts (`churn verdicts`) | [efficiency](efficiency/memory.md#verdicts-findings-a-gate-fails-on) | judges saved arrays and probes facts against the allowlist | yes | arrays about 2x; probes forks every test | scheduled job |
 | `rank` | duplicates | static | never | the index, then a sparse product | by hand |
 | `advise`, `advise --profile` | efficiency | static, or a cProfile file | never | as cheap as parsing | by hand |
 | `peak`, `peak --floor` | efficiency | runs the tests under `tracemalloc`, then reruns the top ones | never | about 2x, plus a rerun per ranked call | by hand |
@@ -92,16 +92,16 @@ apply thresholds of your own, run `churn diff` and read its JSON lines. See
 ### Memory verdicts
 
 The arrays and probes backends' findings (`narrow:`, `replica:`, `broadcast:`, `retain:`,
-`void:`, `partial:`) use the allowlist, but no command fails on them. To gate on them, add
-a step of your own:
+`void:`, `partial:`) use the allowlist. `churn verdicts` fails on them:
 
-```python
-from pysayme import churn, config, gate
-
-result = gate.check_facts(config.load_config(), churn.load(["f.jsonl"]))
-print(result)
-raise SystemExit(0 if result.ok else 1)
+```bash
+pysayme churn collect --backend arrays --facts f.jsonl -- -n 4 tests
+pysayme churn collect --backend probes --append --facts f.jsonl -- -n 4 tests
+pysayme churn verdicts f.jsonl --policy p.toml
 ```
+
+It exits 1 on a new finding, a stale entry or an entry without a reason, and 2 when the
+files hold no arrays or probes facts. `gate.check_facts` is the same judgement as an API.
 
 The probes backend forks each test once for every change it makes, so collect its facts on
 a schedule.

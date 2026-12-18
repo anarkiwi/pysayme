@@ -23,6 +23,12 @@ VENVS = ".pysayme"
 DONE = ".pysayme-installed"
 #: The directory pysayme's package is imported from: what `environment` puts on the path.
 SOURCE = str(Path(__file__).resolve().parent.parent)
+#: The variable that keeps a free-threaded build's GIL off (``0``) whatever is imported.
+GIL_ENV = "PYTHON_GIL"
+#: What an interpreter runs to say whether it is a free-threaded build (prints 1 or 0).
+FREE_PROBE = (
+    "import sysconfig; print(int(bool(sysconfig.get_config_var('Py_GIL_DISABLED'))))"
+)
 
 
 class NoUv(RuntimeError):
@@ -131,10 +137,27 @@ def prepare(spec: str, root=None, run=None) -> str:
     return str(environment_for(spec, Path(root) if root else project_root(), run))
 
 
-def environment(env: dict, spec: str) -> dict:
+def free_threaded(spec: str, python: str, run=None) -> bool:
+    """Whether the interpreter ``--python`` `spec` names, at `python`, is a free-threaded
+    build: a version ending in ``t`` is; any other is asked (`FREE_PROBE`), and one that
+    cannot answer is taken for a GIL build."""
+    if not is_path(spec) and spec.endswith("t"):
+        return True
+    try:
+        done = (run or subprocess.run)(
+            [python, "-c", FREE_PROBE], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        return False
+    return done.returncode == 0 and done.stdout.strip() == "1"
+
+
+def environment(env: dict, spec: str, free: bool = False) -> dict:
     """`env` for a run under ``--python`` `spec`: for a version's environment, where
-    pysayme is not installed, pysayme's source first on ``PYTHONPATH``."""
+    pysayme is not installed, pysayme's source first on ``PYTHONPATH``; for a
+    free-threaded build (`free`), `GIL_ENV` set to ``0`` over any value of its own."""
+    out = {**env, GIL_ENV: "0"} if free else env
     if is_path(spec):
-        return env
-    ahead = env.get("PYTHONPATH")
-    return {**env, "PYTHONPATH": os.pathsep.join(filter(None, [SOURCE, ahead]))}
+        return out
+    ahead = out.get("PYTHONPATH")
+    return {**out, "PYTHONPATH": os.pathsep.join(filter(None, [SOURCE, ahead]))}

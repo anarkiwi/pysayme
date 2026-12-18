@@ -96,6 +96,15 @@ def _churn(sub):
         help="rank tests' process counters by (default rss_growth)",
     )
     r.add_argument("facts", nargs="+", help="facts files (pysayme churn collect)")
+    j = verbs.add_parser(
+        "verdicts",
+        help="fail (exit 1) on the arrays and probes facts' findings that are new "
+        "against [tool.pysayme.allow], or on stale entries (runs no test)",
+    )
+    j.add_argument("--policy", help="a TOML file of policy settings")
+    j.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
+    j.add_argument("--all", action="store_true", help="include allowlisted findings")
+    j.add_argument("facts", nargs="+", help="facts files (pysayme churn collect)")
     d = verbs.add_parser(
         "diff",
         help="per-measure deltas between two facts files, as JSON lines (runs no test)",
@@ -189,7 +198,7 @@ def _churn(sub):
         "--python",
         help="gil: run the tests under this interpreter: a path, used as it is, or a "
         "version uv provides (3.14t), in .pysayme/venv-<version> under the project with "
-        "the project and its extras installed",
+        "the project and its extras installed; a free-threaded build runs with PYTHON_GIL=0",
     )
     g.add_argument("--native", action="store_true", help="memray: native stacks too")
     g.add_argument("--keep-captures", help="memray: keep each test's capture here")
@@ -412,7 +421,8 @@ def _lowers(a, funcs) -> dict:
 
 def _churn_cmd(a):
     return {
-        "collect": _churn_collect, "diff": _churn_diff, "gate": _churn_gate
+        "collect": _churn_collect, "diff": _churn_diff, "gate": _churn_gate,
+        "verdicts": _churn_verdicts,
     }.get(a.verb, _churn_report)(a)  # fmt: skip
 
 
@@ -492,6 +502,13 @@ def _churn_collect(a):
     python = _interpreter(a)
     if python is None:
         return 2
+    free = bool(a.python) and interpreter.free_threaded(a.python, python)
+    if free:
+        print(
+            f"pysayme: {python} is a free-threaded build: running it with "
+            f"{interpreter.GIL_ENV}=0, so no import turns the GIL back on",
+            file=sys.stderr,
+        )
     if os.path.exists(a.facts) and not a.append:
         os.remove(a.facts)
     repeat = max(a.repeat, 1)
@@ -502,7 +519,7 @@ def _churn_collect(a):
         for path in paths:
             env, plugin = _backend(a, path)
             if a.python:
-                env = interpreter.environment(env, a.python)
+                env = interpreter.environment(env, a.python, free)
             done = _pytest(plugin, a.pytest_args, env, python)
         if repeat > 1:
             runs = [churn.load(path) for path in paths]
@@ -604,14 +621,53 @@ def _churn_gate(a):
     return 1 if found else 0
 
 
+def _saved(paths):
+    """The facts of `paths`, merged; None, said on stderr, where they hold none."""
+    facts = churn.load(paths)
+    if not facts.headers:
+        print("pysayme: no facts in " + ", ".join(paths), file=sys.stderr)
+        return None
+    return facts
+
+
 def _churn_report(a):
     """``pysayme churn report``: the policy over saved facts; no test runs."""
-    facts = churn.load(a.facts)
-    if not facts.headers:
-        print("pysayme: no facts in " + ", ".join(a.facts), file=sys.stderr)
+    facts = _saved(a.facts)
+    if facts is None:
         return 2
     notes.report(facts, _policy(a))
     return 0
+
+
+def _churn_verdicts(a):
+    """``pysayme churn verdicts``: the memory verdicts of saved facts against the allowlist
+    (`gate.check_facts`); exit 1 when they fail, 2 without arrays or probes facts."""
+    facts = _saved(a.facts)
+    if facts is None:
+        return 2
+    if not policy.judged_keys(facts):
+        print(
+            "pysayme: no arrays or probes facts in " + ", ".join(a.facts)
+            + " (churn collect --backend arrays or probes)",
+            file=sys.stderr,
+        )  # fmt: skip
+        return 2
+    cfg = load_config(a.config, discover=False)
+    return _show(gate.check_facts(cfg, facts, policy.read_policy(a.policy)), a.all)
+
+
+def _show(result, everything=False):
+    """Print `result`'s findings (new ones, or with `everything` all of them), its
+    advice on what to do when any is new, then its allowlist problems and notices; the
+    exit code: 0 when it passes, else 1."""
+    for line in sorted((result.found if everything else result.new).values()):
+        print(line)
+    if result.new:
+        print("\n" + result.how)
+    problems = str(result.problems())
+    if problems:
+        print(problems)
+    return 0 if result.ok else 1
 
 
 def _vectorize(a):
@@ -624,14 +680,8 @@ def _vectorize(a):
     files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
     found = {k: str(f) for k, f in vectorize.find(files, cfg).items()}
     result = gate.check(cfg, found)
-    for line in sorted((result.found if a.all else result.new).values()):
-        print(line)
-    if result.new:
-        print("\n" + gate.VECTORIZE_HOW)
-    problems = str(result.problems())
-    if problems:
-        print(problems)
-    return 0 if result.ok else 1
+    result.how = gate.VECTORIZE_HOW
+    return _show(result, a.all)
 
 
 #: Lines of a traced run's output shown when it could not be judged.

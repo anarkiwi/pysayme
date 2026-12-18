@@ -153,6 +153,77 @@ def test_collect_refuses_python_but_for_gil_and_without_uv(
     assert "non-zero exit status 2" in capsys.readouterr().err
 
 
+class FakeRun:  # pylint: disable=too-few-public-methods
+    """``subprocess.run`` at the boundary of ``churn collect --python``: ``uv venv`` makes
+    the environment's interpreter, the free-threading probe prints `free`, and each
+    pytest run's environment is kept and its facts file given a header."""
+
+    def __init__(self, free):
+        self.free, self.probes, self.envs = free, [], []
+
+    def __call__(self, command, check, env=None, **kwargs):
+        del check, kwargs
+        if command[1:3] == ["-m", "pytest"]:
+            self.envs.append(env)
+            churn.append(env[gil.ENV], gil.Heartbeat(0.02, 0.001).lines("test")[:1])
+        elif command[1:2] == ["-c"]:
+            self.probes.append(command[0])
+            return subprocess.CompletedProcess(command, 0, f"{int(self.free)}\n", "")
+        elif command[1] == "venv":
+            FakeUv()(command, True)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+
+@pytest.mark.parametrize(
+    "spec, free, probed, forced",
+    [
+        ("3.14t", True, False, True),
+        ("3.14", False, True, False),
+        ("3.14", True, True, True),
+        ("python", True, True, True),
+        ("python", False, True, False),
+    ],
+)
+def test_a_free_threaded_build_runs_with_the_gil_forced_off(
+    tmp_path, monkeypatch, capsys, spec, free, probed, forced
+):
+    monkeypatch.chdir(_project(tmp_path / "p"))
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setenv(interpreter.GIL_ENV, "1")
+    if spec == "python":
+        (tmp_path / "python").touch()
+        spec = str(tmp_path / "python")
+    run = FakeRun(free)
+    monkeypatch.setattr(subprocess, "run", run)
+    facts = str(tmp_path / "f.jsonl")
+    assert main(["churn", "collect", "--backend", "gil", "--repeat", "2", "--python",
+                 spec, "--facts", facts]) == 0  # fmt: skip
+    assert len(run.envs) == 2 and len(run.probes) == probed
+    assert [env[interpreter.GIL_ENV] for env in run.envs] == [
+        "0" if forced else "1"
+    ] * 2
+    assert ("is a free-threaded build: running it with PYTHON_GIL=0" in (
+        capsys.readouterr().err
+    )) == forced  # fmt: skip
+
+
+def test_the_free_threading_probe_asks_the_interpreter(tmp_path):
+    here = interpreter.free_threaded(sys.executable, sys.executable)
+    assert here == gil.free_threaded()
+    assert interpreter.free_threaded("3.13", sys.executable) == gil.free_threaded()
+    assert not interpreter.free_threaded("x", str(tmp_path / "none"))
+    broken = tmp_path / "python"
+    broken.write_text("#!/bin/sh\nexit 1\n")
+    broken.chmod(0o755)
+    assert not interpreter.free_threaded(str(broken), str(broken))
+    env = {interpreter.GIL_ENV: "1", "PYTHONPATH": "x"}
+    assert (
+        interpreter.environment(env, sys.executable, True)[interpreter.GIL_ENV] == "0"
+    )
+    assert interpreter.environment(env, sys.executable, False) is env
+    assert env[interpreter.GIL_ENV] == "1"
+
+
 def _gil(test, wall, free=False, **more):
     return {
         "kind": "gil", "test": test, "wall": wall, "cpu": wall, "parallelism": 1.0,

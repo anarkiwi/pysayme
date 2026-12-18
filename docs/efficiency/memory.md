@@ -117,6 +117,9 @@ pysayme churn collect --backend gil --stall-ms 20 --sample-ms 10 --append --fact
 pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no test
 ```
 ```bash
+pysayme churn verdicts f.jsonl --policy p.toml    # exit 1 on a new memory finding
+```
+```bash
 pysayme churn collect --backend memray --repeat 2 --facts a.jsonl -- -n 4 tests
 ```
 ```bash
@@ -145,6 +148,9 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   facts are (joined by line key with memray's `site` records), and the GIL stall
   and wait sections if `gil` facts are, with what the GIL costs where a free-threaded
   run's `gil` facts are loaded beside a GIL run's.
+- **`churn verdicts`** judges the arrays and probes facts' findings against
+  `[tool.pysayme.allow]` (`--config`, default `pyproject.toml`) with the policy
+  (`--policy`). See [Verdicts](#verdicts-findings-a-gate-fails-on).
 
 - **`churn collect --repeat N`** runs the tests N times. It keeps the first run's facts and
   adds the spread of every measure over all N: a noise estimate for `churn diff`.
@@ -568,18 +574,22 @@ The comparison is the same Python version, with and without a GIL, when both sid
 given `--python` (`3.14` and `3.14t`). Each file's header names its Python (`python`:
 `version` and `executable`) and whether it is a free-threaded build (`free_threaded`).
 
-The GIL is not forced off: a free-threaded build runs without it until an extension module
-that does not declare free-threaded support is imported, which turns it back on. Each
-`gil` record reads `gil_enabled` at its test's start and end, so a test that ran with the
-GIL turned back on says so. To force it off whatever is imported, at your own risk, set
-`PYTHON_GIL=0` in the environment of `churn collect`; the run inherits it.
+The GIL is forced off. When `--python` names a free-threaded build (a version ending in
+`t`; any other version or path is asked for `sysconfig`'s `Py_GIL_DISABLED`), `churn
+collect` runs it with `PYTHON_GIL=0`, over any value in its own environment, and says so
+on stderr. An extension module that does not declare free-threaded support then cannot
+turn the GIL back on when imported: it runs without the GIL and may misbehave, and a test
+that fails for it is listed apart as failed. A GIL build is given no `PYTHON_GIL`; it
+inherits the caller's. Each `gil` record still reads `gil_enabled` at its test's start and
+end. With `PYTHON_GIL=0` the GIL should stay off; a test that ran with it on (one that
+sets the variable itself, or a build that ignores it) says so and is listed apart.
 
 The loader keeps a free-threaded build's `gil` records apart (`Facts.gil_free`), so the
 two runs' records of one test are not merged; `policy.gil_cost(facts, rules)` joins them
 by test id. The report's section ("what the GIL costs") ranks the `gil-top` tests by wall
 time saved without the GIL: each with its time in both, their ratio, and, from the GIL
 run, the thread time spent waiting for it and the serialized share. Tests that ran in one
-run only, failed in either, or ran with the GIL turned back on are listed apart with why.
+run only, failed in either, or ran with the GIL on are listed apart with why.
 The stall and wait sections read the GIL run's records alone. It is advice: no gate reads
 it.
 
@@ -865,10 +875,16 @@ These are advice: `churn report` exits 0 whatever they find.
 
 `policy.verdict(facts, rules)` turns the arrays and probes backends' facts into findings
 keyed for `[tool.pysayme.allow]`. It returns `(found, occurred, notes)`: key to message,
-every key that held at any size, and the advice. `gate.check_facts(cfg, facts)` judges them against the
-allowlist: a new key fails, and an entry is stale when its key held nowhere in the facts.
-Only the keys of the backends loaded are judged, so a `void:` entry is not stale in a run
-that had no probes. `churn report` prints them after the advice.
+every key that held at any size, and the advice. `pysayme churn verdicts FACTS...` judges
+them against the allowlist (`gate.check_facts(cfg, facts, rules)` is the API): a new key
+fails, an entry is stale when its key held nowhere in the facts, and an entry needs a
+reason. Only the keys of the backends loaded are judged, so a `void:` entry is not stale
+in a run that had no probes. It prints the new findings (`--all`: every finding), what to
+do about them, the allowlist's problems and the notes, as `pysayme check` does. It exits 0
+when the verdicts pass, 1 when they fail, and 2 when the files hold no arrays or probes
+facts. Facts do not record deselected tests, so a stale entry always fails: collect the
+facts from the full test run. `churn report` prints the findings after the advice and
+never fails.
 
 | Key | Finding |
 |---|---|
@@ -908,5 +924,4 @@ most distinct values any return held, so the smallest return must repeat each va
 - **`churn export`:** pprof sample types for `pprof`, speedscope or Pyroscope.
 - **Device memory:** CuPy and JAX arrays, torch's CUDA caching allocator, their pools.
 - **Judgements:** static memory checks (`COPY`, `FRESH`, `ROUNDTRIP`, `CHAIN`, `WIDEN`);
-  a command that fails on the verdicts (`gate.check_facts` judges them from Python only);
   the trace gate judging `trace-memory` facts.

@@ -31,7 +31,8 @@ belong in CI and which to run by hand.
   writes facts (memray churn, returned arrays, probes, process counters, copies); the
   policy ranks them. Cost depends on the backend, from low (memray) to a fork per probe.
 - **Verdict keys** (`narrow:`, `replica:`, `broadcast:`, `retain:`, `void:`,
-  `partial:`): `gate.check_facts` fails on new ones against the allowlist, from Python.
+  `partial:`): **`pysayme churn verdicts F`** fails on new ones against the allowlist,
+  and on stale entries.
 - `trace-memory = true` runs the arrays backend in the same pytest run as the trace
   gate, writing facts beside the trace.
 - Detail: [memory.md](memory.md).
@@ -63,8 +64,9 @@ belong in CI and which to run by hand.
 
 - **`churn collect --backend gil --python 3.14t` / `churn report A B`**: dynamic; advice.
   Runs the tests on a free-threaded build, in an environment uv makes under the project,
-  and compares each test's wall time with a GIL run's: ranks tests by time saved. Costs
-  an environment (made once, then reused) and a second run of the tests.
+  with `PYTHON_GIL=0` so no import turns the GIL back on, and compares each test's wall
+  time with a GIL run's: ranks tests by time saved. Costs an environment (made once, then
+  reused) and a second run of the tests.
 - `advise` finds, statically, threaded work the GIL serializes (`GIL_THREADS`, `NOGIL_MISSING`).
 - Detail: [memory.md, What the GIL costs](memory.md#what-the-gil-costs).
 
