@@ -27,6 +27,7 @@ from . import (
     policy,
     probes,
     process,
+    pyspy,
     semantic,
     sources,
     vectorize,
@@ -193,6 +194,15 @@ def _churn(sub):
         type=float,
         help=f"gil: the interval between samples of the threads' states (default "
         f"{gil.SAMPLE_MS:g}; {gil.SAMPLE_ENV})",
+    )
+    g.add_argument(
+        "--sampler",
+        choices=pyspy.SAMPLERS,
+        default=gil.SAMPLER,
+        help="gil: heartbeat: a thread in the test process samples the others (stalls "
+        "too; waits a lower bound); py-spy: py-spy and /proc read the threads from "
+        "outside the process, unbiased by the GIL (waits only; needs ptrace and "
+        "pysayme[gil]; no xdist)",
     )
     g.add_argument(
         "--python",
@@ -495,12 +505,36 @@ def _interpreter(a):
         return None
 
 
+def _sampler(a, python):
+    """The py-spy executable ``--sampler py-spy`` runs; None for the heartbeat; ``""``,
+    said on stderr, where py-spy cannot run here."""
+    if a.sampler != pyspy.SAMPLER:
+        return None
+    found = pyspy.executable()
+    why = ""
+    if a.backend != "gil":
+        why = "--sampler runs the gil backend only"
+    elif found is None:
+        why = f"--sampler py-spy needs py-spy: {pyspy.INSTALL}"
+    elif pyspy.xdist(a.pytest_args):
+        why = pyspy.XDIST.removeprefix("pysayme: ")
+    else:
+        why = pyspy.problem(found, python)
+    if why:
+        print(f"pysayme: {why}", file=sys.stderr)
+        return ""
+    return found
+
+
 def _churn_collect(a):
     """``pysayme churn collect``: run the tests with a backend writing facts; with
     ``--repeat N``, N times, keeping the first run's facts and the spread of every measure
     over all N (`churn.noise`)."""
     python = _interpreter(a)
     if python is None:
+        return 2
+    spy = _sampler(a, python)
+    if spy == "":
         return 2
     free = bool(a.python) and interpreter.free_threaded(a.python, python)
     if free:
@@ -520,7 +554,11 @@ def _churn_collect(a):
             env, plugin = _backend(a, path)
             if a.python:
                 env = interpreter.environment(env, a.python, free)
-            done = _pytest(plugin, a.pytest_args, env, python)
+            if spy:
+                sample = float(env.get(gil.SAMPLE_ENV, gil.SAMPLE_MS)) / 1e3
+                done = pyspy.collect(spy, python, a.pytest_args, env, path, sample)
+            else:
+                done = _pytest(plugin, a.pytest_args, env, python)
         if repeat > 1:
             runs = [churn.load(path) for path in paths]
             with open(paths[0], encoding="utf-8") as first:
@@ -548,7 +586,21 @@ def _pair(paths):
         if not facts.headers:
             print(f"pysayme: no facts in {path}", file=sys.stderr)
             return None
+    samplers = [facts.samplers() for facts in pair]
+    if all(samplers) and samplers[0] != samplers[1]:
+        print(
+            f"pysayme: the gil facts of {paths[0]} come from the {_named(samplers[0])} "
+            f"sampler and those of {paths[1]} from the {_named(samplers[1])} sampler: the "
+            "heartbeat's waits are a lower bound, so the deltas would be the samplers' "
+            "difference; collect both with one --sampler",
+            file=sys.stderr,
+        )
+        return None
     return pair
+
+
+def _named(samplers: set) -> str:
+    return " and ".join(sorted(samplers))
 
 
 def _churn_diff(a):

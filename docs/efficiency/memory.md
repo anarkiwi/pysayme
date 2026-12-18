@@ -114,6 +114,9 @@ pysayme churn collect --backend copies --append --facts f.jsonl -- -n 4 tests
 pysayme churn collect --backend gil --stall-ms 20 --sample-ms 10 --append --facts f.jsonl -- -n 4 tests
 ```
 ```bash
+pysayme churn collect --backend gil --sampler py-spy --facts s.jsonl -- tests   # pysayme[gil]
+```
+```bash
 pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no test
 ```
 ```bash
@@ -140,6 +143,8 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   write facts too ([Worker processes](#worker-processes)); `--no-children` (or
   `PYSAYME_CHILDREN=0`) measures the test processes alone. `--python` runs the gil
   backend's tests under another interpreter ([What the GIL costs](#what-the-gil-costs)).
+  `--sampler py-spy` samples the gil backend's threads from outside the test process
+  ([The py-spy sampler](#the-py-spy-sampler)).
 - **`churn report`** applies the policy to facts files, merged. It prints the peak
   sections if `tracemalloc` facts are present, the churn sections if memray facts are,
   the returned-array sections if `arrays` facts are, the probe sections if `probes`
@@ -161,7 +166,8 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   regression limits to the same deltas. It exits 1 on a regression, 2 without facts. See
   [A regression gate](#a-regression-gate).
 
-memray is an optional dependency: `pip install 'pysayme[churn]'` (Linux and macOS).
+memray is an optional dependency: `pip install 'pysayme[churn]'` (Linux and macOS); py-spy,
+for the gil backend's `--sampler py-spy`, is another: `pip install 'pysayme[gil]'`.
 Under pytest-xdist each worker appends its own records to the file, under a lock.
 
 ## The facts file (schema 1)
@@ -171,7 +177,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 
 | Record | Backend | Holds |
 |---|---|---|
-| `run` | both | schema version, tool version, Python, numpy and SciPy versions, backend, recording floor, caps, and each metric's exactness; the gil backend's adds `threshold`, `tick`, `sample`, `switch_interval`, `gil_enabled`, `free_threaded` and `python` (`version`, `executable`) |
+| `run` | both | schema version, tool version, Python, numpy and SciPy versions, backend, recording floor, caps, and each metric's exactness; the gil backend's adds `sampler` (`heartbeat` or `py-spy`), `threshold` and `tick` (heartbeat), `rate` and `clock_offset` (py-spy), `sample`, `switch_interval`, `gil_enabled`, `free_threaded` and `python` (`version`, `executable`) |
 | `function` | `tracemalloc` | one function in one process: calls over the floor, call records dropped by the caps, and per input-size bucket (powers of two) a histogram of `excess`, `over`, `kept`, `input` and `result` |
 | `call` | `tracemalloc` | one call over the floor: `test`, `excess`, `over`, `given`, `made`, `kept`, `within`, `imported`, `first_at_size`, and for a first call `later` |
 | `totals` | `tracemalloc` | one function in one process, over every call: calls, input bytes, excess |
@@ -544,8 +550,58 @@ Limits of the samples:
 - A thread that ended between two samples loses its last part-sample. Under heavy
   contention samples are long, so short-lived threads' `running` and `gil_waiting` are
   lower bounds: compare `running` with `python_cpu` to see how much was lost.
-- An unbiased sampler that reads each thread's state from outside the process (`py-spy
-  --gil --idle`, which needs `ptrace`) is not built.
+- [The py-spy sampler](#the-py-spy-sampler) reads the same states from outside the
+  process, without these biases.
+
+### The py-spy sampler
+
+`churn collect --backend gil --sampler py-spy` (the default is `--sampler heartbeat`)
+reads every thread from outside the test process, so no sample waits for the GIL. It
+needs `pip install 'pysayme[gil]'` (py-spy) and ptrace.
+
+- **Record.** py-spy starts pytest itself: `py-spy record --idle --threads --nonblocking
+  --full-filenames --rate R --format chrometrace -- python -m pytest -p pysayme.pyspy
+  ...`, R being `1000 / --sample-ms`. Beside it, `churn collect` reads each thread of the
+  pytest process every `--sample-ms` from `/proc/<pid>/task/<tid>/schedstat` (CPU and
+  runnable time) and `.../syscall` (the blocking syscall). The plugin `pysayme.pyspy`
+  writes each test's start and end on the monotonic clock, its CPU time and outcome.
+- **Classes.** Each interval between two `/proc` samples inside one test is classed as
+  the heartbeat classes its samples: `running`, `queued`, `parked`, `gil_waiting`,
+  `serialized`; `python_cpu` sums the threads' CPU. Only threads py-spy saw run Python
+  count; native threads (BLAS pools) do not.
+- **Stacks.** A waiting thread is charged to the line py-spy saw it on
+  (`gil_wait_site`), and a stack in a standard-library wait makes it parked. py-spy's
+  trace has its own clock: the plugin sleeps in `pysayme_pyspy_mark` at the session's
+  start and end, and the offset that fits both marks (`clock_offset`) places py-spy's
+  stacks on the monotonic clock, to within a sample interval.
+- **Why this shape.** py-spy knows, per sample, which thread holds the GIL and which
+  are idle, but `record` writes neither: `--gil` and `--idle` only filter samples, and
+  `--gil` leaves holder changes out of the chrometrace timeline. `py-spy dump --json`
+  has both flags but is one process per sample, much slower than the sample interval,
+  and must attach to a running pid. Chrometrace is the one `record` format with times,
+  so it gives the stacks, and `/proc` gives the states.
+- **Records.** A `run` header with `sampler: "py-spy"`, `rate`, `sample` and
+  `clock_offset`; a `gil` record per test; `gil_wait_site` records. The heartbeat-only
+  fields (`stalls`, `stalled`, `max_stall`, `contended`, `contended_stalled`, `ticks`)
+  are `absent`, and no `gil_site` record is written: without the GIL holder per sample
+  there is no hold to charge. `gil_waiting` and `serialized` are `sampled`, at the
+  sampler's rate, but unbiased by the GIL.
+- **Ptrace.** py-spy reads the memory of the process it started, and `churn collect` reads
+  its grandchild's `syscall`; both are allowed with `kernel.yama.ptrace_scope` 0 or 1.
+  `churn collect` exits 2, naming the cause and the fix, when the scope is 3, when it is 2
+  without `CAP_SYS_PTRACE`, or when py-spy cannot read a short probe process (a seccomp
+  profile, a container without `CAP_SYS_PTRACE`). Missing py-spy also exits 2.
+- **One process.** Only the pytest process is sampled: no xdist (`-n` other than 0 exits
+  2, in the arguments or in `addopts`) and no worker processes. `--stall-ms` and
+  `--no-children` have no effect.
+- **Progress.** py-spy's own output streams; `churn collect` prints a line as recording
+  and parsing start and end, with their elapsed time.
+
+Use the heartbeat for holds (`gil_site`), xdist, worker processes, or where ptrace is not
+allowed. Use py-spy for how long threads wait for the GIL under heavy contention, where the
+heartbeat's waits are a lower bound. `churn report` names each sampler of the facts it
+reads. `churn diff` and `churn gate` exit 2 for two files from different samplers: the
+deltas would be the samplers' difference, not a change.
 
 ### What the GIL costs
 

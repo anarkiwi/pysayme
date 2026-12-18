@@ -483,6 +483,14 @@ class Facts:
     def backends(self) -> set:
         return {h.get("backend") for h in self.headers}
 
+    def samplers(self) -> set:
+        """The samplers of the gil backend's headers, ``heartbeat`` where none is named."""
+        return {
+            h.get("sampler", "heartbeat")
+            for h in self.headers
+            if h.get("backend") == "gil"
+        }
+
     def add(self, record: dict, worker: int) -> None:
         handle = {
             "run": self._run, "function": self._function,

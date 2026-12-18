@@ -21,6 +21,8 @@ from . import __version__, churn, naming, workers
 ENV = "PYSAYME_GIL"
 BACKEND = "gil"
 ABSENT = "absent"
+#: The sampler this module runs, as a ``run`` header names it (`pysayme.pyspy` the other).
+SAMPLER = "heartbeat"
 #: The variables that set the stall threshold, tick and sample interval, in milliseconds.
 STALL_ENV, TICK_ENV, SAMPLE_ENV = (
     ENV + "_STALL_MS",
@@ -130,11 +132,63 @@ def settings() -> tuple:
 
 def parked(frame, call) -> bool:
     """Whether a thread on `frame`, blocked in syscall `call` (`task_state`), waits with
-    the GIL released: in a standard-library wait (`PARKED`), or in a syscall other than
-    the futex a GIL wait blocks in."""
-    if frame.f_code.co_filename in PARKED:
+    the GIL released (`parked_in`)."""
+    return parked_in(frame.f_code.co_filename, call)
+
+
+def parked_in(filename: str, call) -> bool:
+    """Whether a thread whose innermost frame is in `filename`, blocked in syscall `call`
+    (None while it runs or where unread), waits with the GIL released: in a
+    standard-library wait (`PARKED`), or in a syscall other than the futex a GIL wait
+    blocks in."""
+    if filename in PARKED:
         return True
     return None not in (call, FUTEX) and call != FUTEX
+
+
+def pick_site(names, frames) -> tuple:
+    """``(filename, lineno, project, scoped)`` of `frames` (``(filename, lineno)``,
+    innermost first): the innermost project frame, else the innermost test frame, else the
+    innermost; whether it is project code, and whether it is project or test code."""
+    scoped = innermost = None
+    for name, lineno in frames:
+        if names.project(name):
+            return name, lineno, True, True
+        if innermost is None:
+            innermost = (name, lineno)
+        if scoped is None and names.scoped(name):
+            scoped = (name, lineno)
+    found = scoped or innermost
+    return found[0], found[1], False, scoped is not None
+
+
+def site_record(names, sites: dict, kind: str, at: tuple, project, test: str) -> dict:
+    """The `kind` record of line `at` (``(filename, lineno)``) and `test` in `sites` (by
+    its line key), made on first use."""
+    key = names.key(*at)
+    got = sites.get(key)
+    if got is None:
+        got = sites[key] = {
+            "kind": kind, "line": key, "source": linecache.getline(*at).strip(),
+            "project": project, "test": test,
+        }  # fmt: skip
+    return got
+
+
+def wait(names, sites: dict, frames, rest: float, test: str) -> None:
+    """Charge `rest` seconds waited for the GIL to the line `pick_site` picks of `frames`
+    (``gil_wait_site``)."""
+    filename, lineno, project, _ = pick_site(names, frames)
+    got = site_record(names, sites, "gil_wait_site", (filename, lineno), project, test)
+    got["samples"] = got.get("samples", 0) + 1
+    got["waited"] = got.get("waited", 0.0) + rest
+
+
+def chain(frame):
+    """``(filename, lineno)`` of `frame` and each frame it was called from."""
+    while frame is not None:
+        yield frame.f_code.co_filename, frame.f_lineno
+        frame = frame.f_back
 
 
 class Heartbeat:  # pylint: disable=too-many-instance-attributes
@@ -240,10 +294,7 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
         if len(wanting) > 1 and sum(one[2] for one in seen) <= ONE * span:
             held["serialized"] += span
         for _, frame, rest in waiting:
-            filename, lineno, project, _ = self.site(frame)
-            got = self._site(self.waits, "gil_wait_site", filename, lineno, project)
-            got["samples"] = got.get("samples", 0) + 1
-            got["waited"] = got.get("waited", 0.0) + rest
+            wait(self.names, self.waits, chain(frame), rest, self.test)
 
     def _stall(self, late: float, me: int, before: dict, now: dict) -> None:
         """Count a stall of `late` seconds: contention when two or more threads ran over
@@ -279,40 +330,21 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
         if any(one[3] for one in found):
             found = [one for one in found if one[3]]
         for filename, lineno, project, _ in found:
-            got = self._site(self.sites, "gil_site", filename, lineno, project)
+            got = site_record(
+                self.names,
+                self.sites,
+                "gil_site",
+                (filename, lineno),
+                project,
+                self.test,
+            )
             got["count"] = got.get("count", 0) + 1
             got["stalled"] = got.get("stalled", 0.0) + late
             got["max_stall"] = max(got.get("max_stall", 0.0), late)
 
-    def _site(
-        self, sites: dict, kind: str, filename: str, lineno: int, project
-    ) -> dict:
-        """The `kind` record of a line in `sites` (by its line key), made on first use."""
-        key = self.names.key(filename, lineno)
-        got = sites.get(key)
-        if got is None:
-            got = sites[key] = {
-                "kind": kind, "line": key,
-                "source": linecache.getline(filename, lineno).strip(),
-                "project": project, "test": self.test,
-            }  # fmt: skip
-        return got
-
     def site(self, frame) -> tuple:
-        """``(filename, lineno, project, scoped)``: the innermost project frame from
-        `frame` out, else the innermost test frame, else `frame` itself; whether it is
-        project code, and whether it is project or test code."""
-        scoped = None
-        at = frame
-        while at is not None:
-            name = at.f_code.co_filename
-            if self.names.project(name):
-                return name, at.f_lineno, True, True
-            if scoped is None and self.names.scoped(name):
-                scoped = at
-            at = at.f_back
-        found = scoped or frame
-        return found.f_code.co_filename, found.f_lineno, False, scoped is not None
+        """`pick_site` of the frames from `frame` out."""
+        return pick_site(self.names, chain(frame))
 
     def _start_thread(self) -> None:
         self.stop_flag.clear()
@@ -381,7 +413,7 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
         state = "sampled" if self.enabled else ABSENT
         head = churn.run_header(
             tool, BACKEND, 0, {}, churn.exactness(dict.fromkeys(METRICS, state)),
-            METRICS, threshold=self.stall, tick=self.tick, sample=self.sample,
+            METRICS, sampler=SAMPLER, threshold=self.stall, tick=self.tick, sample=self.sample,
             switch_interval=sys.getswitchinterval(), gil_enabled=self.enabled,
             free_threaded=free_threaded(),
             python={"version": platform.python_version(), "executable": sys.executable},
