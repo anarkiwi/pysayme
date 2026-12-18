@@ -42,7 +42,11 @@ NO_NOISE = " (no noise estimate: churn collect --repeat 2 makes one)"
 def _common(p):
     p.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
     p.add_argument("--dist", nargs="+", dest="dists", help="installed distributions")
-    p.add_argument("--jobs", type=int, help="indexing processes (default: all CPUs)")
+    p.add_argument(
+        "--jobs",
+        type=int,
+        help="worker processes (default: the CPUs this process may use)",
+    )
     p.add_argument(
         "--no-introspect",
         dest="introspect",

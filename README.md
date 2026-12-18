@@ -39,12 +39,12 @@ have no reason.
 |---|---|---|---|
 | `pysayme check` | duplicates (`--vectorize`, `--trace`, `--behaviour` add more) | yes | the gate outside pytest |
 | `pysayme vectorize` | efficiency | yes | loops numpy replaces |
-| `pysayme churn gate A B` | efficiency | yes | memory regression between two runs |
+| `pysayme churn gate A B` | efficiency | yes | a memory or GIL regression between two runs |
 | `pysayme churn verdicts F` | efficiency | yes | new memory findings against the allowlist |
 | `pysayme rank` | duplicates | no | look-alikes written in another shape |
-| `pysayme advise` | efficiency | no | loops worth vectorizing, parallelizing or JIT-compiling |
+| `pysayme advise` | efficiency | no | loops worth vectorizing, parallelizing or JIT-compiling; GIL-bound thread pools |
 | `pysayme peak` | efficiency | no | calls ranked by peak memory |
-| `pysayme churn collect` / `report` / `diff` | efficiency | no | memory facts, judged by a policy |
+| `pysayme churn collect` / `report` / `diff` | efficiency | no | memory and GIL facts, judged by a policy |
 
 ## Docs
 
@@ -57,7 +57,8 @@ have no reason.
 - [docs/efficiency/](docs/efficiency/README.md): computational and memory efficiency
   - [vectorize.md](docs/efficiency/vectorize.md): `vectorize` and `advise`
   - [trace.md](docs/efficiency/trace.md): repeated computation in a test run
-  - [memory.md](docs/efficiency/memory.md): `peak` and `churn` memory facts
+  - [memory.md](docs/efficiency/memory.md): `peak` and `churn` facts: memory and the GIL
+  - [validation.md](docs/efficiency/validation.md): measurements on real projects
 - [docs/releasing.md](docs/releasing.md): pysayme's own CI and PyPI publishing
 
 ## License

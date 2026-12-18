@@ -342,7 +342,8 @@ def _plugin(path: str, _floor: int) -> Plugin:
         import memray  # pylint: disable=unused-import
     except ImportError as err:
         raise pytest.UsageError(
-            "pysayme churn --backend memray needs memray: pip install 'pysayme[churn]'"
+            "pysayme churn collect --backend memray needs memray: "
+            "pip install 'pysayme[churn]'"
         ) from err
     keep = os.environ.get(KEEP) or None
     if keep:
