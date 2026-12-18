@@ -230,9 +230,23 @@ separately.
 | `LIST_HEAD` | `pop(0)` or `insert(0, ...)` in a loop | `collections.deque` |
 | `STRCAT` | `s += ...` on a name assigned a string, in a loop | `"".join` |
 | `REPEATED` | `L.sort()`, or `sorted`, `max`, `min`, `sum` of a name the loop does not store | compute it once, outside the loop |
+| `GIL_THREADS` | a thread pool (`ThreadPoolExecutor`, `ThreadPool`, `multiprocessing.dummy`, `threading.Thread(target=)`, joblib `prefer="threads"`) runs a function of the same module that loops in Python and calls nothing known to release the GIL | a process pool, or the body in numpy or numba `@njit(nogil=True)` |
+| `NOGIL_MISSING` | a numba `@njit` or `@jit(nopython=True)` function without `nogil=True` is submitted to a thread pool | add `nogil=True` |
 
 `PARALLEL` and `CONCURRENT` say when the project already uses `concurrent.futures`,
 `multiprocessing`, `joblib`, `numba`, `ThreadPool` or `asyncio`.
+
+### GIL advice
+
+Threads run Python bytecode one at a time; only code that releases the GIL runs in
+parallel. `GIL_THREADS` and `NOGIL_MISSING` sit on the pool submission, name the submitted
+function and the line the pool is made on, and score the function's static cost times the
+number of tasks. Calls into numpy, scipy, the `array-libs`, `hashlib`, `zlib`, `bz2`,
+`lzma`, sockets, subprocesses, file I/O, `time.sleep` and numba `nogil=True` functions
+release the GIL; any such call in the submitted function, or in the module functions and
+`self` methods it calls, silences `GIL_THREADS`. Every other callee is assumed to hold the
+GIL. Only callables of the same module are followed: an imported function, or a pool made
+in another function, is not seen. Under `--profile` both kinds score on cumulative time.
 
 ### Score
 
@@ -248,8 +262,8 @@ Cost is a static proxy:
 
 The algorithmic kinds cost the enclosing loops' trip counts times 100. Each kind has a
 gain: how much of the cost a refactor could remove (`VECTORIZE` 3, `JIT` 2, `SERIAL` 0.3,
-`PARALLEL` and `CONCURRENT` 1, `MEMBERSHIP` and `PAIRWISE` 4, `LIST_HEAD` and `REPEATED`
-2, `STRCAT` 1). The score is `10 * log10(1 + cost * gain / 1000)`: 10 is about a thousand
+`PARALLEL`, `CONCURRENT`, `GIL_THREADS` and `NOGIL_MISSING` 1, `MEMBERSHIP` and
+`PAIRWISE` 4, `LIST_HEAD` and `REPEATED` 2, `STRCAT` 1). The score is `10 * log10(1 + cost * gain / 1000)`: 10 is about a thousand
 operations of wasted work, and every 10 more is a factor of ten.
 
 Limits the output states or the numbers carry: independence assumes callees are pure (a
@@ -269,8 +283,8 @@ or a path ending in it), name, and a definition line between its first decorator
 `def`; the module body is matched as `<module>` at line 1. The function's time is shared
 among its advised loops by their static cost, and the score is
 `10 * log10(1 + seconds * share * 1e6 * gain / 1000)`. Which time depends on the kind:
-`PARALLEL`, `CONCURRENT` and `SERIAL` advice uses cumulative time, since running
-iterations side by side also saves the callees' time. Every other kind removes only
+`PARALLEL`, `CONCURRENT`, `SERIAL`, `GIL_THREADS` and `NOGIL_MISSING` advice uses
+cumulative time, since running iterations side by side also saves the callees' time. Every other kind removes only
 interpreter overhead and leaves the callees as slow as before, so it uses the function's
 own time, and its note says which. Functions the profile never saw run are dropped;
 `--include-unprofiled` lists them at score 0. Per-loop times need a line profiler;
