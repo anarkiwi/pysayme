@@ -12,7 +12,6 @@ import importlib.util
 import json
 import runpy
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -23,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from conftest import launch
 from pysayme import Config
 from pysayme import trace as tr
 
@@ -794,13 +794,10 @@ def test_a_trace_with_children_hands_the_environment_on_and_takes_it_back(
 def run_python(tmp_path, code, path, **more):
     """`code` in a fresh interpreter in `tmp_path` with `path` as its PYTHONPATH."""
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": path, **more}
-    return subprocess.run(
+    return launch(
         [sys.executable, "-c", code],
         cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
-        check=False,
     )
 
 
@@ -1010,16 +1007,13 @@ def test_a_child_in_another_directory_writes_where_the_report_reads(
     other = tmp_path / "sub"
     other.mkdir()
     with tr.Trace(output="t.jsonl", children=True):
-        done = subprocess.run(
+        done = launch(
             [
                 sys.executable,
                 "-c",
                 "import numpy as np; x = np.arange(8.0); np.convolve(x, x)",
             ],
             cwd=other,
-            capture_output=True,
-            text=True,
-            check=False,
         )
     assert done.returncode == 0, done.stderr
     assert list(tmp_path.glob("t.jsonl.child-*"))
@@ -1805,16 +1799,13 @@ if __name__ == '__main__':
 def test_a_spawned_job_is_keyed_at_its_shared_frame(tmp_path, job, seeds, key):
     (tmp_path / "pool_jobs.py").write_text(POOL_JOBS, encoding="utf-8")
     (tmp_path / "run.py").write_text(POOL_RUN, encoding="utf-8")
-    done = subprocess.run(
+    done = launch(
         [sys.executable, "run.py", job, *seeds],
         cwd=tmp_path,
         env={
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "PYTHONPATH": f"{CHILD}{os.pathsep}{tmp_path}",
         },
-        capture_output=True,
-        text=True,
-        check=False,
     )
     assert done.returncode == 0, done.stdout + done.stderr
     calls = tr.read(str(tmp_path / "t.jsonl"))

@@ -532,7 +532,7 @@ class _Finder:
                 if op in ("sum", "prod")
                 else ast.Call(ast.Attribute(_np(op), "reduce", ast.Load()), [e], [])
             )
-            return "REDUCE", op, f"{s.target.id} {ast.unparse(s.op)}= {ast.unparse(fn)}"
+            return "REDUCE", op, ast.unparse(ast.AugAssign(s.target, s.op, fn))
         if isinstance(s, ast.If) and not s.orelse and len(s.body) in (1, 2):
             return self.guarded(s, src, v)
         return None

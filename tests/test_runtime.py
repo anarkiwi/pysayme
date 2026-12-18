@@ -223,6 +223,35 @@ def test_workers_retire_a_child_whose_task_failed(rt):
 
 
 @pytest.mark.usefixtures("rt")
+def test_workers_raise_a_lanes_error_and_end_the_children(monkeypatch):
+    with runtime.Workers(runtime.module_exports, 2) as pool:
+        assert pool.map(["rtmods", "rtmods"], 30, progress=False)[0]
+        children = [w[0] for w in pool._idle]  # pylint: disable=protected-access
+        attempt = pool._attempt  # pylint: disable=protected-access
+
+        def broken(worker, task, seconds):
+            if task == "rtmods.noisy":
+                raise KeyError("the pool's own")
+            return attempt(worker, task, seconds)
+
+        tasks = ["rtmods", "rtmods.noisy", "rtmods.slow", "rtmods.bad"]
+        with monkeypatch.context() as patch:
+            patch.setattr(pool, "_attempt", broken)
+            with pytest.raises(KeyError, match="the pool's own"):
+                pool.map(tasks, 30, progress=False)
+        assert pool._idle == [None, None]  # pylint: disable=protected-access
+        assert not any(child.is_alive() for child in children)
+        assert pool.map(tasks, 30, progress=False)[0]
+
+
+def test_workers_raise_when_a_child_cannot_start(monkeypatch):
+    with runtime.Workers(rt_ok, 2) as pool:
+        monkeypatch.setattr(pool, "_start", lambda: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            pool.map([1, 2, 3], 30, progress=False)
+
+
+@pytest.mark.usefixtures("rt")
 def test_workers_judge_a_tasks_peak_not_a_sample(monkeypatch):
     monkeypatch.setattr(runtime, "WATCH_S", 10.0)
     budget = child_budget(144 << 20)

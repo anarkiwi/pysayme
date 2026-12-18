@@ -140,3 +140,4 @@ a schedule.
 | `tools/compare_traces.py RUN1.jsonl RUN2.jsonl` | tasks whose results differ between recorded runs |
 | `tools/replay_child.py TRACE.jsonl PID` | reruns, in order, the tasks one child ran |
 | `tools/trace_figure.py TRACE.jsonl PHASE BUDGET OUT.png` | each task's child memory before the task, and the task's outcome |
+| `tools/coverage_floor.py [coverage.json]` | modules whose own test coverage is under the floor, from `pytest --cov-report=json` (run with `uv sync --group dev --group arrays`) |

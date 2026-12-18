@@ -122,8 +122,10 @@ names), pysayme takes `inspect.unwrap(obj)` and finds the definition:
 The export is recorded when the definition is one of the distribution's own and is
 exported under its own name. Constants are named by the static pass alone. Each
 import has a timeout (`runtime.IMPORT_TIMEOUT`). A module that times out or kills its
-child is skipped, and a fresh child continues with the next. Library output and
-warnings are discarded.
+child is skipped, and a fresh child continues with the next. An index that skipped a
+module this way is not cached, since the next run may import it; a module whose import
+raises exports nothing, and its index is cached. Library output and warnings are
+discarded.
 
 The runtime pass also records an inventory of the public callables that have no
 Python source: ufuncs, builtins, and Cython or Rust functions. Each is recorded with

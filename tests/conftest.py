@@ -229,6 +229,18 @@ KEYS = {
 }
 
 
+#: Seconds a process a test starts may take: more than any needs on a busy host, so one
+#: that hangs fails its test and not the whole run.
+CHILD_TIMEOUT = 300.0
+
+
+def launch(command, check=False, **kw):
+    """``subprocess.run`` of `command`, its output captured as text, ended after
+    `CHILD_TIMEOUT` seconds."""
+    kw = {"capture_output": True, "text": True, "timeout": CHILD_TIMEOUT, **kw}
+    return subprocess.run(command, check=check, **kw)
+
+
 def until(check, seconds=60.0):
     """Whether `check()` comes true within `seconds`: a wait on a condition another
     thread or process brings about, bounded so a test never waits for ever."""
@@ -332,11 +344,11 @@ def collect(where, out, *options, tests=(), passed=False):
         **os.environ,
         "PYTHONPATH": os.pathsep.join(filter(None, [str(where), ahead])),
     }
-    done = subprocess.run(
+    done = launch(
         [sys.executable, "-m", "pysayme.cli", "churn", "collect", "--facts", str(out),
          *options, "--", *tests, "-q", "-p", "no:cacheprovider", "-p", "no:pysayme",
          "-o", "addopts=", "tests"],
-        cwd=where, env=env, capture_output=True, text=True, check=False,
+        cwd=where, env=env,
     )  # fmt: skip
     assert done.returncode == 0, done.stdout + done.stderr
     assert not passed or "(pytest exited 0)" in done.stdout, done.stdout + done.stderr

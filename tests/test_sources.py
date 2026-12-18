@@ -1,10 +1,8 @@
 """Distribution and project file discovery, indexing, caching and public names."""
 
-import subprocess
-
 import pytest
 
-from conftest import write_tree
+from conftest import install, launch, write_tree
 from pysayme import extract, sources
 
 
@@ -95,6 +93,19 @@ def test_dist_index_uncached(cache, tmp_path, monkeypatch):
     with pytest.warns(UserWarning, match="cannot cache"):
         assert sources.dist_index("fakelib")[0]
     assert sources.dist_index("no-such-dist-pysayme") is None
+
+
+@pytest.mark.parametrize(
+    "body, cached", [("import os\nos._exit(3)\n", False), ("raise ImportError\n", True)]
+)
+def test_an_index_that_lost_a_module_is_not_cached(
+    cache, tmp_path, monkeypatch, body, cached
+):
+    files = {"lossy/__init__.py": "def f(x):\n    return x\n", "lossy/gone.py": body}
+    monkeypatch.syspath_prepend(str(install(tmp_path / "site", "lossy", files)))
+    index = sources.dist_index("lossy", jobs=1, progress=False)
+    assert {m.name for m in index.modules} == {"lossy", "lossy.gone"}
+    assert bool(list(cache.glob("lossy-*.pkl"))) is cached
 
 
 def test_cache_dir(monkeypatch, tmp_path):
@@ -263,8 +274,8 @@ def test_project_files_walk(tmp_path, monkeypatch):
 def test_project_files_git(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     base = write_tree(tmp_path / "g", LAYOUT)
-    subprocess.run(["git", "init", "-q"], cwd=base, check=True)
-    subprocess.run(["git", "add", "src/a.py"], cwd=base, check=True)
+    launch(["git", "init", "-q"], cwd=base, check=True)
+    launch(["git", "add", "src/a.py"], cwd=base, check=True)
     (base / "src/a.py").unlink()
     got = sources.project_files(["src"], base, ["*skip*"])
     assert rels(got) == ["src/.hidden/d.py", "src/__pycache__/e.py", "src/pkg/c.py"]

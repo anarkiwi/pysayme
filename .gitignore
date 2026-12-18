@@ -10,3 +10,5 @@ build/
 
 # trace output
 .pysayme/
+.coverage.*
+coverage.json

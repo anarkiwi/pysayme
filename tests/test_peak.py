@@ -3,7 +3,6 @@
 # pylint: disable=protected-access
 import functools
 import os
-import subprocess
 import sys
 import tracemalloc
 
@@ -11,6 +10,7 @@ import pytest
 
 import numpy as np
 
+from conftest import launch
 from pysayme import churn, peak, policy, trace
 from pysayme.policy import Policy
 from pysayme.cli import _flags
@@ -54,10 +54,10 @@ def _run(tmp_path, out, focus=None, test="tests"):
     env.pop(peak.FOCUS, None)
     if focus:
         env[peak.FOCUS] = focus
-    done = subprocess.run(
+    done = launch(
         [sys.executable, "-m", "pytest", "-p", "pysayme.peak", "-p", "no:pysayme",
          "-p", "no:cacheprovider", "-q", "-o", "addopts=", test],
-        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
+        cwd=tmp_path, env=env,
     )  # fmt: skip
     assert done.returncode == 0, done.stdout + done.stderr
     return peak.read(out) if focus else churn.load(out)
@@ -132,6 +132,36 @@ def test_an_exception_through_library_code_leaves_the_survey_running(tmp_path):
     )
     rows = ranked(_run(tmp_path, tmp_path / "s.jsonl"))
     assert [r["func"] for r in rows] == ["proj.py:big"]
+
+
+def test_a_call_that_caught_a_project_function_s_exception_is_measured(here):
+    def failing(x):
+        raise ValueError(x.size)
+
+    def caught(x):
+        try:
+            failing(x)
+        except ValueError:
+            pass
+        return here.padded(x)
+
+    here.failing, here.caught = failing, caught
+    for one in (failing, caught):
+        one.__code__ = one.__code__.replace(co_filename=here.__file__)
+    survey = peak.Survey(1 << 20)
+    assert survey.start()
+    try:
+        survey.resume()
+        assert here.caught(np.ones(1 << 16)) > 0
+    finally:
+        survey.stop()
+    calls = {r["func"]: r for r in survey.records() if r["kind"] == "call"}
+    assert set(calls) == {
+        "proj.py:padded",
+        "proj.py:test_a_call_that_caught_a_project_function_s_exception_is_measured"
+        ".<locals>.caught",
+    }
+    assert all(r["excess"] >= 1 << 22 for r in calls.values())
 
 
 def test_a_cached_python_function_is_no_c_call():
@@ -407,11 +437,11 @@ def test_the_survey_and_a_trace_run_together_on_their_own_tool_ids(here):
 def test_floor_says_which_ranked_functions_would_lower_through_xla(project):
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [
         str(project), os.environ.get("PYTHONPATH")]))}  # fmt: skip
-    done = subprocess.run(
+    done = launch(
         [sys.executable, "-m", "pysayme.cli", "peak", "--floor", "--no-focus",
          "--min-bytes", str(1 << 20), "--", "-q", "-p", "no:pysayme",
          "-p", "no:cacheprovider", "-o", "addopts=", "tests"],
-        cwd=project, env=env, capture_output=True, text=True, check=False,
+        cwd=project, env=env,
     )  # fmt: skip
     assert done.returncode == 0, done.stdout + done.stderr
     assert "XLA floor: lowers" in done.stdout, done.stdout

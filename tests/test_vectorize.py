@@ -173,6 +173,216 @@ CASES = {
         "sum",
         lambda r: (r.normal(size=200),),
     ),
+    "index_as_value": (
+        """
+        def f(x: np.ndarray):
+            out = []
+            for i in range(len(x)):
+                out.append(x[i] * i)
+            return out
+        """,
+        "MAP",
+        "multiply",
+        lambda r: (r.normal(size=200),),
+    ),
+    "index_as_value_inside_bounds": (
+        """
+        def f(x: np.ndarray):
+            out = []
+            for i in range(1, len(x) - 1):
+                out.append(x[i] * i)
+            return out
+        """,
+        "MAP",
+        "multiply",
+        lambda r: (r.normal(size=200),),
+    ),
+    "index_as_value_from_a_start": (
+        """
+        def f(x: np.ndarray):
+            return [x[i] + i for i in range(2, len(x))]
+        """,
+        "MAP",
+        "add",
+        lambda r: (r.normal(size=200),),
+    ),
+    "enumerate_index": (
+        """
+        def f(x: np.ndarray):
+            return [v * i for i, v in enumerate(x)]
+        """,
+        "MAP",
+        "multiply",
+        lambda r: (r.normal(size=200),),
+    ),
+    "and": (
+        """
+        def f(x: np.ndarray):
+            return [v > -1 and v < 1 and v != 0 for v in x]
+        """,
+        "MAP",
+        "bitwise_and",
+        lambda r: (r.normal(size=200),),
+    ),
+    "or": (
+        """
+        def f(x: np.ndarray):
+            return [v < -1 or v > 1 for v in x]
+        """,
+        "MAP",
+        "bitwise_or",
+        lambda r: (r.normal(size=200),),
+    ),
+    "count_of_a_filtered_list": (
+        """
+        def f(x: np.ndarray):
+            return len([v for v in x if v > 0 if v < 1])
+        """,
+        "REDUCE",
+        "count_nonzero",
+        lambda r: (r.normal(size=200),),
+    ),
+    "guarded_count": (
+        """
+        def f(x: np.ndarray, n):
+            for v in x:
+                if v > 0:
+                    n += 1
+            return n
+        """,
+        "REDUCE",
+        "count_nonzero",
+        lambda r: (r.normal(size=200), 7),
+    ),
+    "guarded_sum": (
+        """
+        def f(x: np.ndarray, acc):
+            for v in x:
+                if v > 0:
+                    acc += v * 2
+            return acc
+        """,
+        "REDUCE",
+        "sum",
+        lambda r: (r.normal(size=200), 1.5),
+    ),
+    "positions_from_a_start": (
+        """
+        def f(x: np.ndarray):
+            return [i for i in range(1, len(x)) if x[i] > x[i - 1]]
+        """,
+        "SELECT",
+        "flatnonzero",
+        lambda r: (r.normal(size=200),),
+    ),
+    "positions_inside_bounds": (
+        """
+        def f(x: np.ndarray):
+            return [i for i in range(2, len(x) - 1) if x[i] > 0]
+        """,
+        "SELECT",
+        "flatnonzero",
+        lambda r: (r.normal(size=200),),
+    ),
+    "positions_appended_from_a_start": (
+        """
+        def f(x: np.ndarray):
+            out = []
+            for i in range(1, len(x)):
+                if x[i] > x[i - 1]:
+                    out.append(i)
+            return out
+        """,
+        "SELECT",
+        "flatnonzero",
+        lambda r: (r.normal(size=200),),
+    ),
+    "seeded_sum": (
+        """
+        def f(x: np.ndarray, acc):
+            for v in x:
+                acc += abs(v)
+            return acc
+        """,
+        "REDUCE",
+        "sum",
+        lambda r: (r.normal(size=200), 2.5),
+    ),
+    "seeded_product": (
+        """
+        def f(x: np.ndarray, acc):
+            for v in x:
+                acc *= v
+            return acc
+        """,
+        "REDUCE",
+        "prod",
+        lambda r: (r.uniform(0.9, 1.1, size=200), 3.0),
+    ),
+    "ufunc_reduce": (
+        """
+        def f(x: np.ndarray, acc):
+            for v in x:
+                acc |= v
+            return acc
+        """,
+        "REDUCE",
+        "bitwise_or",
+        lambda r: (r.integers(0, 1 << 8, size=200) << 4, 3),
+    ),
+    "ufunc_reduce_xor": (
+        """
+        def f(x: np.ndarray, acc):
+            for v in x:
+                acc ^= v
+            return acc
+        """,
+        "REDUCE",
+        "bitwise_xor",
+        lambda r: (r.integers(0, 1 << 16, size=200), 5),
+    ),
+    "string_annotation": (
+        """
+        def f(x: "np.ndarray | None"):
+            return [v if v > 0 else -v for v in x]
+        """,
+        "MAP",
+        "where",
+        lambda r: (r.normal(size=200),),
+    ),
+    "builtins_of_two": (
+        """
+        def f(x: np.ndarray):
+            return [min(v, 0.5) + max(v, 0.1) + pow(v, 2) + abs(v) for v in x]
+        """,
+        "MAP",
+        "add",
+        lambda r: (r.normal(size=200),),
+    ),
+    "constants": (
+        """
+        def f(x: np.ndarray):
+            return [int(v) + v * math.pi + math.e for v in x.tolist()]
+        """,
+        "MAP",
+        "add",
+        lambda r: (r.normal(size=200) * 10,),
+    ),
+    "argmax_from_a_start": (
+        """
+        def f(x: np.ndarray):
+            best = -1e9
+            pos = 0
+            for i in range(1, len(x)):
+                if x[i] > best:
+                    best = x[i]
+                    pos = i
+            return pos
+        """,
+        "ARGEXT",
+        "argmax",
+        lambda r: (r.normal(size=200),),
+    ),
 }
 
 QUIET = {
@@ -273,7 +483,8 @@ def test_idiom_found_and_rewrite_equals_loop(name):
     if isinstance(stmt, ast.Expr):
         got = eval(after, scope)  # pylint: disable=eval-used
     else:
-        scope["acc"] = scope["n"] = 0
+        scope.setdefault("acc", 0)
+        scope.setdefault("n", 0)
         first = values[0]
         scope["out"] = np.zeros(len(first), dtype=first.dtype)
         scope["out"][0] = first[0]
@@ -370,6 +581,94 @@ NESTS = {
         """,
         "sum",
         lambda r: (r.normal(size=(7, 11)),),
+    ),
+    "elements_reduced": (
+        """
+        def f(a: np.ndarray, b: np.ndarray):
+            out = []
+            for v in a:
+                acc = 0.0
+                for w in b:
+                    acc += v * w
+                out.append(acc)
+            return out
+        """,
+        "sum",
+        lambda r: (r.normal(size=12), r.normal(size=9)),
+    ),
+    "seeded_row_product": (
+        """
+        def f(m: np.ndarray):
+            out = np.zeros(m.shape[0])
+            for i in range(m.shape[0]):
+                acc = 2.0
+                for j in range(m.shape[1]):
+                    acc *= m[i, j]
+                out[i] = acc
+            return out
+        """,
+        "prod",
+        lambda r: (r.normal(size=(7, 11)),),
+    ),
+    "row_difference": (
+        """
+        def f(m: np.ndarray):
+            out = np.zeros((m.shape[0] - 1, m.shape[1]))
+            for i in range(m.shape[0] - 1):
+                for j in range(m.shape[1]):
+                    out[i, j] = m[i + 1, j] - m[i, j]
+            return out
+        """,
+        "subtract",
+        lambda r: (r.normal(size=(7, 11)),),
+    ),
+    "row_before": (
+        """
+        def f(m: np.ndarray):
+            out = np.zeros(m.shape)
+            for i in range(1, m.shape[0]):
+                for j in range(m.shape[1]):
+                    out[i, j] = m[i - 1, j] + m[i, j]
+            return out
+        """,
+        "add",
+        lambda r: (r.normal(size=(7, 11)),),
+    ),
+    "ranges_from_a_start": (
+        """
+        def f(n):
+            out = np.zeros((n, n))
+            for i in range(1, n):
+                for j in range(2, n):
+                    out[i, j] = i * j
+            return out
+        """,
+        "multiply",
+        lambda r: (9,),
+    ),
+    "fixed_column": (
+        """
+        def f(m: np.ndarray, b: np.ndarray):
+            out = np.zeros((m.shape[0], len(b)))
+            for i in range(m.shape[0]):
+                for j in range(len(b)):
+                    out[i, j] = m[i, 0] * b[j]
+            return out
+        """,
+        "multiply",
+        lambda r: (r.normal(size=(7, 3)), r.normal(size=9)),
+    ),
+    "where_both": (
+        """
+        def f(a: np.ndarray, b: np.ndarray):
+            out = np.zeros((len(a), len(b)))
+            for i in range(len(a)):
+                for j in range(len(b)):
+                    out[i, j] = a[i] if a[i] > b[j] and b[j] > 0 else b[j]
+            return out
+        """,
+        "where",
+        lambda r: (r.normal(size=12), r.normal(size=9)),
     ),
 }
 

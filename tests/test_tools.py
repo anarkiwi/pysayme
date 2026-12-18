@@ -1,12 +1,12 @@
 """The debugging tools: worker-pool traces, report comparison, pair explanation."""
 
-import subprocess
+import json
 import sys
 from pathlib import Path
 
 import pytest
 
-from conftest import UNRELATED, write_tree
+from conftest import UNRELATED, launch, write_tree
 from pysayme import probe, runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import check_links
 import compare_reports
 import compare_traces
+import coverage_floor
 import explain_behaviour
 import explain_pair
 import replay_child
@@ -75,10 +76,8 @@ def test_replay_child(traced):
     rows = trace_figure.load(traced[0])
     first = next(r["pid"] for r in rows if "attempt" in r)
     tool = Path(replay_child.__file__)
-    got = subprocess.run(
+    got = launch(
         [sys.executable, str(tool), str(traced[0]), str(first)],
-        capture_output=True,
-        text=True,
         check=True,
     )
     out = got.stdout.splitlines()
@@ -207,3 +206,41 @@ def test_stress_counts_the_failed_runs_beside_busy_processes(tmp_path, capsys):
     )
     ok, tail = stress_tests.run_once([*args[:-1], str(tmp_path / "slow")], 0.5)
     assert not ok and tail.startswith("timed out")
+
+
+def _coverage_report(tmp_path, percents):
+    path = tmp_path / "coverage.json"
+    files = {
+        name: {"summary": {"percent_covered": percent}}
+        for name, percent in percents.items()
+    }
+    path.write_text(json.dumps({"files": files, "totals": {"percent_covered": 95.0}}))
+    return str(path)
+
+
+def test_coverage_floor_holds_each_module_to_the_floor(tmp_path, capsys):
+    report = _coverage_report(
+        tmp_path,
+        {"src/pysayme/a.py": 99.0, "src/pysayme/sub/b.py": 40.0, "tests/t.py": 10.0},
+    )
+    assert coverage_floor.load(report) == {"a.py": 99.0, "sub/b.py": 40.0}
+    assert coverage_floor.main([report, "--floor", "85"]) == 1
+    out = capsys.readouterr().out
+    assert "sub/b.py: 40.0 < 85" in out and "a.py: 99" not in out
+    assert "2 modules, the least covered sub/b.py (40.0)" in out
+    assert coverage_floor.main([report, "--floor", "40"]) == 0
+    assert coverage_floor.main([report, "--under", "lib/"]) == 1
+    assert "no module under lib/" in capsys.readouterr().out
+
+
+def test_coverage_floor_exceptions_lower_one_module_and_only_shrink():
+    percents = {"a.py": 99.0, "b.py": 40.0, "c.py": 60.0}
+    table = {"b.py": (35.0, "runs only on a GPU"), "c.py": (70.0, "being written")}
+    assert coverage_floor.below(percents, 85.0, table) == [("c.py", 60.0, 70.0)]
+    assert not coverage_floor.stale(percents, 85.0, table)
+    table = {"a.py": (50.0, "was untested"), "gone.py": (10.0, "was removed")}
+    assert coverage_floor.stale(percents, 85.0, table) == ["a.py", "gone.py"]
+    assert [row[0] for row in coverage_floor.below(percents, 85.0, table)] == [
+        "b.py",
+        "c.py",
+    ]

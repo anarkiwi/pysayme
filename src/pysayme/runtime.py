@@ -8,6 +8,8 @@ import functools
 import importlib
 import inspect
 import multiprocessing
+import multiprocessing.connection  # with popen_spawn_posix: not first imported by a lane
+import multiprocessing.popen_spawn_posix
 import os
 import sys
 import tempfile
@@ -266,6 +268,8 @@ class Workers:
     done import or other broken state, is ended so a fresh child takes the next
     task. A child reused from earlier tasks carries their imports and state, so a
     task that fails in one runs again in a fresh child, whose verdict stands.
+    An error of the pool's own, such as a child that cannot be started, fails no
+    task: `map` ends the children it has running and raises it.
     `memory` defaults to an even share of `memory_total()` between the children
     and the caller."""
 
@@ -323,16 +327,22 @@ class Workers:
     def _run(self, worker, task, seconds):
         """`(worker or None, result)` of `task`, on `worker` if it is given and in
         budget, else on a fresh child; a failure on a reused child is run again on a
-        fresh one."""
-        if worker is not None and resident(worker[0].pid) > self.memory:
+        fresh one. An error ends the child it was given or started."""
+        try:
+            if worker is not None and resident(worker[0].pid) > self.memory:
+                self._stop(worker)
+                worker = None
+            fresh = worker is None
+            worker = worker or self._start()
+            done, out = self._attempt(worker, task, seconds)
+            if done:
+                return worker, out
             self._stop(worker)
             worker = None
-        fresh = worker is None
-        worker = worker or self._start()
-        done, out = self._attempt(worker, task, seconds)
-        if done:
-            return worker, out
-        self._stop(worker)
+        except BaseException:
+            if worker is not None:
+                self._stop(worker)
+            raise
         return (None, None) if fresh else self._run(None, task, seconds)
 
     @staticmethod
@@ -351,13 +361,20 @@ class Workers:
         limit = timeout if callable(timeout) else lambda _: timeout
         opts = {"desc": desc, "unit": unit, "leave": False, "file": sys.stderr}
         n = min(self.jobs, len(tasks))
+        failed = []
 
         def lane(k, shown):
-            worker = self._idle[k]
-            for i in range(k, len(tasks), n):
-                worker, out[i] = self._run(worker, tasks[i], limit(tasks[i]))
-                shown.update()
-            self._idle[k] = worker
+            worker, self._idle[k] = self._idle[k], None
+            try:
+                for i in range(k, len(tasks), n):
+                    if failed:
+                        break
+                    worker, out[i] = self._run(worker, tasks[i], limit(tasks[i]))
+                    shown.update()
+            except BaseException as e:  # pylint: disable=broad-exception-caught
+                failed.append(e)
+            else:
+                self._idle[k] = worker
 
         with tqdm(total=len(tasks), disable=not progress, **opts) as shown:
             lanes = [threading.Thread(target=lane, args=(k, shown)) for k in range(n)]
@@ -365,13 +382,19 @@ class Workers:
                 t.start()
             for t in lanes:
                 t.join()
+        if failed:
+            self._end()
+            raise failed[0]
         return out
 
-    def close(self):
+    def _end(self):
         for worker in self._idle:
             if worker is not None:
                 self._stop(worker)
         self._idle = [None] * self.jobs
+
+    def close(self):
+        self._end()
         self._home.cleanup()
 
     def __enter__(self):
@@ -383,7 +406,8 @@ class Workers:
 
 def collect(modules, timeout=IMPORT_TIMEOUT, desc="import", progress=True, jobs=1):
     """{module: [(name, record, spec)]} of each of `modules` imported in a spawned
-    child; one that times out or kills its child is skipped."""
+    child; one that times out, kills its child or takes it over its memory is
+    left out, where one whose import raises exports nothing."""
     with Workers(module_exports, jobs) as pool:
         got = pool.map(modules, timeout, desc, progress, "module")
     return {m: g for m, g in zip(modules, got) if g is not None}
