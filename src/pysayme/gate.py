@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
-import sys
 from dataclasses import dataclass, field
 
 from packaging.utils import canonicalize_name
-from tqdm import tqdm
 
-from . import behaviour, claims, extract, policy, runtime, sources, trace, vectorize
+from . import behaviour, claims, policy, runtime, sources, trace, vectorize
 from .match import allow_key, find, find_constants, find_self
 
 HOW = """\
@@ -45,13 +43,14 @@ function and what was found. Only if it is deliberate, add its key (in brackets)
 [tool.pysayme.allow] in pyproject.toml with the reason as the value."""
 
 
-def _facts(cfg, files):
-    """(top-level modules the package code imports, names the project defines)."""
+def _facts(cfg, files, facts):
+    """(top-level modules the package code imports, names the project defines), from
+    extract.facts() of each of `files` that parsed (`facts`, None for the rest)."""
     imported, defined = set(), set()
-    opts = {"desc": "project facts", "unit": "file", "leave": False}
-    progress = tqdm(files, file=sys.stderr, disable=not cfg.progress, **opts)
-    for tree, _, rel, _ in extract.parsed(progress):
-        tops, defs = extract.facts(tree)
+    for (_, rel, _), got in zip(files, facts):
+        if got is None:
+            continue
+        tops, defs = got
         defined |= defs
         if not cfg.wide(rel):
             imported |= tops
@@ -120,14 +119,11 @@ def scan(cfg):
     owners = {t: canonicalize_name(n) for n, ts in tops.items() for t in ts}
     lib_funcs, lib_consts = sources.publish(idx)
     files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
-    proj_funcs, proj_consts, _ = sources.index_files(
-        files,
-        "project",
-        detail=True,
-        **{**kw, "min_shingles": min(ts, kw["min_shingles"])},
+    proj_funcs, proj_consts, facts = sources.index_project(
+        files, **{**kw, "min_shingles": min(ts, kw["min_shingles"])}
     )
     proj_funcs, marks = _sized(cfg, proj_funcs)
-    imported, defined = _facts(cfg, files)
+    imported, defined = _facts(cfg, files, facts)
     allowed = cfg.package_scope(imported, tops)
     matches = find(
         proj_funcs,

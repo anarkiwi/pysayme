@@ -2,6 +2,7 @@
 ``__all__`` or re-exports, and not an operator by another name."""
 
 import ast
+import fcntl
 import operator
 
 import numpy as np
@@ -317,18 +318,20 @@ APP_KEYS = {
 
 
 @pytest.fixture(name="real", scope="module")
-def fixture_real(tmp_path_factory):
-    """Indexes of a slice of the installed numpy and scipy."""
+def fixture_real(tmp_path_factory, worker_id):
+    """Indexes of a slice of the installed numpy and scipy, built by the first xdist
+    worker to want them and read from its cache by the rest."""
     found = [
         (n, [e for e in sources.dist_files(n) if e[2] in mods])
         for n, mods in REAL.items()
     ]
-    mp = pytest.MonkeyPatch()
-    mp.setenv("PYSAYME_CACHE", str(tmp_path_factory.mktemp("cache")))
-    try:
-        yield sources.build(found, jobs=2, progress=False)
-    finally:
-        mp.undo()
+    base = tmp_path_factory.getbasetemp()
+    cache = (base if worker_id == "master" else base.parent) / "real-index"
+    cache.mkdir(exist_ok=True)
+    with pytest.MonkeyPatch.context() as mp, open(cache / "lock", "wb") as lock:
+        mp.setenv("PYSAYME_CACHE", str(cache))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return sources.build(found, jobs=2, progress=False)
 
 
 def test_real_api_survives(real):

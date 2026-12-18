@@ -141,3 +141,4 @@ a schedule.
 | `tools/replay_child.py TRACE.jsonl PID` | reruns, in order, the tasks one child ran |
 | `tools/trace_figure.py TRACE.jsonl PHASE BUDGET OUT.png` | each task's child memory before the task, and the task's outcome |
 | `tools/coverage_floor.py [coverage.json]` | modules whose own test coverage is under the floor, from `pytest --cov-report=json` (run with `uv sync --group dev --group arrays`) |
+| `tools/import_cost.py MODULE ... [--after pytest]` | the seconds a fresh interpreter takes to import each module, the modules it loads, and whether numpy, scipy or torch are among them |

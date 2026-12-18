@@ -3,7 +3,16 @@
 import pytest
 
 from conftest import KEYS, UNRELATED
-from pysayme import Config, behaviour, check, gate, load_config, report, runtime
+from pysayme import (
+    Config,
+    behaviour,
+    check,
+    extract,
+    gate,
+    load_config,
+    report,
+    runtime,
+)
 from pysayme.cli import main
 
 
@@ -18,6 +27,20 @@ def test_report_on_project(project):
     assert "redefines fakelib:COLORS" in found["proj/mod.py:PALETTE -> fakelib:COLORS"]
     cfg.private = True
     assert set(report(cfg)) - KEYS == {"proj/mod.py:grid_of -> fakelib._hidden:secret"}
+
+
+def test_the_gate_parses_each_project_file_once(project, monkeypatch):
+    (project / "proj" / "broken.py").write_text("def (:\n")
+    cfg = load_config(project / "pyproject.toml", progress=False)
+    report(cfg)  # the library's index is cached from here on
+    parses = []
+    parse = extract.parse
+    monkeypatch.setattr(
+        extract, "parse", lambda path: parses.append(str(path)) or parse(path)
+    )
+    assert set(report(cfg)) == KEYS
+    mine = sorted(p for p in parses if p.startswith(str(project / "proj")))
+    assert mine == sorted(str(p) for p in (project / "proj").rglob("*.py"))
 
 
 def test_report_self(project, capsys):

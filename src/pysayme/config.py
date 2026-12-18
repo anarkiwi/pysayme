@@ -13,6 +13,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 from . import extract, match
+from .pyproject import has_section  # pylint: disable=unused-import
 from .vecexpr import EXCLUDE
 from .trace import MIN_BYTES, OUTPUT
 
@@ -329,11 +330,3 @@ def load_config(pyproject="pyproject.toml", discover=True, **overrides):
         project=doc.get("project", {}),
         **kw,
     )
-
-
-def has_section(pyproject):
-    path = Path(pyproject)
-    if not path.is_file():
-        return False
-    with open(path, "rb") as f:
-        return "pysayme" in tomllib.load(f).get("tool", {})

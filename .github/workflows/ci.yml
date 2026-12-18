@@ -45,7 +45,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --group dev
-      - run: uv run pytest --durations=10
+      - run: uv run pytest --durations=10 ${{ matrix.python != '3.14' && '--no-cov' || '' }}
 
   arrays:
     runs-on: ubuntu-latest

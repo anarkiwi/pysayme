@@ -35,6 +35,7 @@ import linecache
 import math
 import os
 import platform
+from importlib import metadata
 from pathlib import Path
 
 import numpy as np
@@ -133,13 +134,15 @@ RATIO_FLOOR = 1 << 16
 
 
 def versions() -> dict:
+    """The versions of Python and of the numeric libraries installed, read from their
+    metadata: a process that is ending (a followed worker writing its facts) cannot
+    import one it has not imported yet."""
     out = {"python": platform.python_version()}
     for name in ("numpy", "scipy"):
         try:
-            module = __import__(name)
-        except ImportError:
+            out[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
             continue
-        out[name] = getattr(module, "__version__", "?")
     return out
 
 

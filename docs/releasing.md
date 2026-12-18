@@ -5,9 +5,10 @@
 `.github/workflows/ci.yml` runs on pushes to `main` and on pull requests:
 
 - **lint**: `black --check` and `pylint` over `src`, `tests` and `tools`, on Python 3.13.
-- **test**: `pytest`, with xdist and line and branch coverage of at least 85%, on
-  Python 3.12–3.14. pysayme's own `[tool.pysayme]` table makes the suite gate pysayme
-  against its own dependencies.
+- **test**: `pytest` with xdist on Python 3.12–3.14; line and branch coverage of at
+  least 85% is measured on 3.14 (and in **arrays**), the other two run `--no-cov`.
+  pysayme's own `[tool.pysayme]` table makes the suite gate pysayme against its own
+  dependencies.
 - **arrays**: the same suite on Python 3.13 with the `arrays` dependency group (CPU-only
   torch, numba, array-api-strict), which the tests of tensors and numba kernels need;
   then `tools/coverage_floor.py` holds every module to the floor on its own.
