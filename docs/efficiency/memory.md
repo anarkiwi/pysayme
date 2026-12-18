@@ -25,7 +25,8 @@ test cost the process: page faults, its resident high-water mark and the malloc 
 sixth, `copies`, records the bytes numpy's copying and converting calls left held, and the
 dtypes they converted between, by the project line that made them. A seventh, `gil`,
 measures time rather than memory: how long each test's threads waited on a call that held
-the GIL, by the line that made it.
+the GIL, by the line that made it, and how far its threads ran in parallel, with the lines
+they queued behind the GIL on.
 
 | Metric | `tracemalloc` backend (`peak`) | memray backend (`pysayme[churn]`) |
 |---|---|---|
@@ -55,7 +56,7 @@ fails a build: the policy (`churn report`, `churn gate`) and the trace gate judg
 | probes | `churn collect --backend probes` | `probe`, `probe_skip` | each test forked once observed and once per change; 120 s alarm a child | [How the probes backend changes arrays](#how-the-probes-backend-changes-arrays) |
 | process counters | `churn collect --backend process` | `process` (with `children_*`) | about 2x | [How the process backend counts](#how-the-process-backend-counts) |
 | copies | `churn collect --backend copies` | `copy`, `tracemalloc` | 2x to 3x | [How the copies backend sees a copy](#how-the-copies-backend-sees-a-copy) |
-| GIL stalls | `churn collect --backend gil` | `gil`, `gil_site` | a thread wake per tick (1 ms) | [How the gil backend counts](#how-the-gil-backend-counts) |
+| GIL stalls and waits | `churn collect --backend gil` | `gil`, `gil_site`, `gil_wait_site` | a thread wake per tick (1 ms); two `/proc` reads per thread per sample (10 ms) | [How the gil backend counts](#how-the-gil-backend-counts) |
 | worker processes | every backend above but probes; `--no-children` turns it off | each worker's records and a `process` record with its `parent` | pysayme's imports per spawned interpreter, then its backend's | [Worker processes](#worker-processes) |
 | run-to-run noise | `churn collect --repeat N` | `noise`, `noise_run` | N runs | [Comparing runs](#comparing-runs) |
 | deltas | `churn diff A B` | one JSON line per changed measure | none: reads two files | [Comparing runs](#comparing-runs) |
@@ -110,7 +111,7 @@ pysayme churn collect --backend process --append --facts f.jsonl -- -n 4 tests
 pysayme churn collect --backend copies --append --facts f.jsonl -- -n 4 tests
 ```
 ```bash
-pysayme churn collect --backend gil --stall-ms 20 --append --facts f.jsonl -- -n 4 tests
+pysayme churn collect --backend gil --stall-ms 20 --sample-ms 10 --append --facts f.jsonl -- -n 4 tests
 ```
 ```bash
 pysayme churn report f.jsonl --policy p.toml      # judge saved facts; runs no test
@@ -141,7 +142,7 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   facts are, the tests' process counters if `process` facts are (joined by test id with
   memray's `test` records where both were loaded), the copy sections if `copies`
   facts are (joined by line key with memray's `site` records), and the GIL stall
-  sections if `gil` facts are.
+  and wait sections if `gil` facts are.
 
 - **`churn collect --repeat N`** runs the tests N times. It keeps the first run's facts and
   adds the spread of every measure over all N: a noise estimate for `churn diff`.
@@ -178,8 +179,9 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
 | `process` (worker) | `tracemalloc`, memray, `arrays`, `copies`, `process`, `gil` | one worker process a test started: the test's id (`test`), its `pid`, its `parent` pid, how it started (`start`: `spawn` or `fork`), the `backend`, and the counters above over its life |
 | `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), the eight tests with the most bytes, `direction` (`same`, `h2d`, `d2h` or `d2d`) and, for torch's calls, `bytes_from: "shape"` |
-| `gil` | `gil` | one test: its `wall` time, the heartbeat's `ticks`, the most other `threads` alive at once, the holds (`stalls`), their total (`stalled`) and longest (`max_stall`), the stalls two or more threads ran through (`contended`, `contended_stalled`), times in seconds, `switch_interval`, `gil_enabled` and `free_threaded`; with the GIL disabled every count is `absent`. A worker process's adds its `pid` and `parent` |
+| `gil` | `gil` | one test: its `wall` time, the process's CPU over it (`cpu`, native threads included) and `parallelism` (`cpu / wall`), the heartbeat's `ticks`, the most other `threads` alive at once, the holds (`stalls`), their total (`stalled`) and longest (`max_stall`), the stalls two or more threads ran through (`contended`, `contended_stalled`), the thread `samples`, the Python threads' CPU (`python_cpu`), their thread-seconds `running`, `queued` for a CPU, `parked` and `gil_waiting`, the wall time of samples that ran one thread at a time while two or more wanted to (`serialized`), times in seconds, `switch_interval`, `gil_enabled` and `free_threaded`; with the GIL disabled every count but `wall`, `cpu` and `parallelism` is `absent`. A worker process's adds its `pid` and `parent` |
 | `gil_site` | `gil` | one line key (as `site` names it) and test a hold was charged to: its `source` line, whether it is `project` code, the holds (`count`), their total (`stalled`) and longest (`max_stall`) |
+| `gil_wait_site` | `gil` | one line key and test threads waited for the GIL on: its `source` line, whether it is `project` code, the `samples` that found a thread waiting there, and the thread-seconds they waited (`waited`) |
 | `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
 
 The fields, in short:
@@ -471,16 +473,42 @@ tick.
   `contended_stalled`, and charged to no line. Any other stall is a hold.
 - **Attribution.** At a hold the heartbeat reads every thread's frames
   (`sys._current_frames()`). The thread that used that CPU through it is charged. If
-  none did (a call that blocked holding the GIL), every thread not parked in the
-  standard library's waits (`threading`, `queue`, `selectors`, an idle pool worker) is,
-  those in project or test code alone if any are. Each is charged at its innermost
+  none did (a call that blocked holding the GIL), every thread not parked is: not in the
+  standard library's waits (`threading`, `queue`, `selectors`, an idle pool worker) and
+  not blocked in a syscall other than `futex` (a read, a sleep), those in project or test
+  code alone if any are. Each is charged at its innermost
   project frame, else its innermost test frame, else its innermost frame (`project:
   false`). The thread that held the GIL is still on the line that made the call, or
   just past it.
 - **Forks.** The heartbeat stops before a fork and starts again after it in the parent, so
   no process forks with it alive.
 - **Without a GIL** (`sys._is_gil_enabled()` false on a free-threaded build) no heartbeat
-  runs: the record says so and every count is `absent`, as is the header's exactness.
+  runs: the record says so and every count but `wall`, `cpu` and `parallelism` is
+  `absent`, as is the header's exactness. `gil_enabled` is read at the test's start and
+  end, so a test that imported an extension that turned the GIL on says so.
+
+How far threads run in parallel: every sample interval (`--sample-ms`,
+`PYSAYME_GIL_SAMPLE_MS`, 10 ms; the header's `sample`) the heartbeat reads, for each other
+Python thread, the CPU it used and the time it waited runnable for a CPU since the last
+sample (`/proc/self/task/<tid>/schedstat`), the syscall it is blocked in
+(`/proc/self/task/<tid>/syscall`) and its innermost frame (`sys._current_frames()`). The
+files are read through libc with the GIL held, so a sample hands the GIL to no thread.
+- **Running**: the CPU it used.
+- **Queued**: the time it was runnable with no CPU free. It is the host's limit, not the
+  GIL's.
+- **Parked**: the rest of the sample, when its innermost frame is in a standard-library
+  wait (as for holds) or it is blocked in a syscall other than `futex` (a sleep, a read, a
+  `select`): it waits with the GIL released.
+- **Waiting for the GIL**: the rest of the sample, when it is not parked and another
+  thread ran in the sample. Charged to its innermost project frame, else its innermost
+  test frame, else its innermost frame (`gil_wait_site`), as holds are.
+- **Serialized**: a sample in which two or more threads ran or waited for the GIL, and at
+  most about one thread's worth of CPU was used. `serialized / wall` is the share of the
+  test spent so.
+- `cpu` is `time.process_time()` over the test: every thread of the process, native ones
+  (BLAS, a pool of C threads) and the heartbeat included. `python_cpu` is the Python
+  threads' own, from their per-thread clocks. `parallelism` is `cpu / wall`: about 1 when
+  the threads take turns, up to the CPU count when they run at once.
 
 Limits:
 - It names the line, not the C function that held the GIL.
@@ -495,6 +523,18 @@ Limits:
   call.
 - Each tick wakes a thread that takes the GIL: a CPU-bound test hands it to the heartbeat
   once a switch interval, and every test has a thread wake per tick.
+
+Limits of the samples:
+- The sampler needs the GIL to run. Under heavy contention it wakes late and samples
+  fewer times; the thread-seconds stay whole (each sample spans the time since the last),
+  but each is classed by where the thread stood at the sample's end.
+- Waiting for the GIL and waiting on any other `futex` (a `threading.Lock` acquired
+  outside the standard library's waits, a C library's mutex) look the same: both are
+  counted as waiting. A thread in a C call that releases the GIL and blocks is parked only
+  when its syscall or frame says so.
+- A thread that ended between two samples loses its last part-sample.
+- An unbiased sampler that reads each thread's state from outside the process (`py-spy
+  --gil --idle`, which needs `ptrace`) is not built.
 
 ### How the copies backend sees a copy
 
@@ -600,8 +640,9 @@ hash, so a measure survives an edit that only moves its line.
 | `retain <func><where>` | `drag` |
 | `process <id>` | `minor_faults`, `major_faults`, `rss_growth` |
 | `copy <line> <callable> <from>-><to>` | `calls`, `copied` |
-| `gil <id>` | `stalls`, `stalled`, `max_stall`, `contended_stalled` |
+| `gil <id>` | `stalls`, `stalled`, `max_stall`, `contended_stalled`, `gil_waiting`, `serialized` |
 | `gil_site <line>` | `count`, `stalled`, `max_stall`, over every test |
+| `gil_wait_site <line>` | `samples`, `waited`, over every test |
 
 Probe verdicts are no measure: they are yes or no per test, not sizes.
 
@@ -645,8 +686,8 @@ A delta row is a regression (`policy.regressions`) when all of these hold:
   it, counts as grown by any ratio;
 - it grew by at least `gate-min-bytes`, `gate-min-count` for a metric that counts
   (`calls`, `all_calls`, `allocations`, `count`, `minor_faults`, `major_faults`,
-  `stalls`), or `gate-min-seconds` for one in seconds (`stalled`, `max_stall`,
-  `contended_stalled`).
+  `stalls`, `samples`), or `gate-min-seconds` for one in seconds (`stalled`,
+  `max_stall`, `contended_stalled`, `gil_waiting`, `serialized`, `waited`).
 
 `gate-metrics` sets a `ratio` and `floor` per metric. The metrics in `gate-ignore` never
 fail; by default these are `calls`, `all_calls` and `input`, which are what the tests asked
@@ -693,8 +734,8 @@ process-by = "rss_growth"      # tests: rss_growth, minor_faults, major_faults o
 process-top = 10               # tests: rows; 0 for all
 copies-min-bytes = 16777216    # copies: least bytes a line's copies left held
 copies-top = 10                # copies: lines; 0 for all
-gil-min-ms = 20                # GIL stalls: least time a test or line is named for
-gil-top = 10                   # GIL stalls: tests and lines; 0 for all
+gil-min-ms = 20                # GIL stalls and waits: least time a test or line is named for
+gil-top = 10                   # GIL stalls and waits: tests and lines; 0 for all
 gate-ratio = 1.1               # churn gate: see "A regression gate"
 gate-min-bytes = 1048576
 gate-min-count = 1000
@@ -758,7 +799,9 @@ callable and dtype pairs and memray's volume at the line where loaded.
 The GIL rules name the `gil-top` tests and the `gil-top` lines with the most time held,
 at least `gil-min-ms`, longest first. A line is ranked over every test, with the test that
 stalled most there and its source; one outside the project is marked. The tests run
-without a GIL are counted.
+without a GIL are counted. The same settings name the tests whose threads spent the most
+thread time waiting for the GIL, each with its threads, `parallelism` and serialized share,
+and the lines they waited on.
 
 These are advice: `churn report` exits 0 whatever they find.
 

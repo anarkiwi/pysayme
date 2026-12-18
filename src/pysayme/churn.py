@@ -58,7 +58,7 @@ ALL_METRICS = (
     "lifetime", "outlived", "byte_seconds", "dtype", "fits", "range", "ranges",
     "distinct", "constant_axes", "view_ratio", "replicas", "retained", "void", "partial",
     "precision", "faults", "rss_peak", "arena", "copies", "conversions", "stalls",
-    "stalled", "max_stall", "contended",
+    "stalled", "max_stall", "contended", "gil_waiting", "serialized",
 )  # fmt: skip
 
 
@@ -110,17 +110,23 @@ PROCESS_COUNTS = ("minor_faults", "major_faults", "rss_start", "rss_end", "rss_p
 #: What a ``gil`` record holds, of which a test run twice keeps the larger.
 GIL_COUNTS = (
     "wall", "ticks", "threads", "stalls", "stalled", "max_stall", "contended",
-    "contended_stalled",
+    "contended_stalled", "cpu", "python_cpu", "samples", "running", "queued", "parked",
+    "gil_waiting", "serialized",
 )  # fmt: skip
+#: What ``gil_site`` and ``gil_wait_site`` records count; a repeat keeps the larger.
+GIL_SITE_COUNTS = ("count", "stalled", "max_stall")
+GIL_WAIT_COUNTS = ("samples", "waited")
 #: Counts a ``retain`` record sums, and those it keeps the largest of.
 RETAIN_SUMS = ("calls", "held", "drag")
 #: The `measures` metrics that count events; every other one is in bytes.
 COUNT_METRICS = frozenset(
     ("calls", "all_calls", "allocations", "count", "minor_faults", "major_faults",
-     "stalls")
+     "stalls", "samples")
 )  # fmt: skip
 #: The `measures` metrics in seconds.
-TIME_METRICS = frozenset(("stalled", "max_stall", "contended_stalled"))
+TIME_METRICS = frozenset(
+    ("stalled", "max_stall", "contended_stalled", "gil_waiting", "serialized", "waited")
+)  # fmt: skip
 #: The floor of the size a call's memory is compared with (`ratio`).
 RATIO_FLOOR = 1 << 16
 
@@ -440,8 +446,9 @@ class Facts:
     and the process backend's `processes` (node id -> its counters), and `workers` (the
     ``process`` records of the worker processes tests started, any backend), and the copies
     backend's `copies` ((line, function, callable, from, to) -> calls and bytes), the gil
-    backend's `gils` (node id -> its ``gil`` record), `gil_sites` ((line, node id) -> its
-    ``gil_site`` record) and `gil_workers` (the worker processes' ``gil`` records), and
+    backend's `gils` (node id -> its ``gil`` record), `gil_sites` and `gil_waits` ((line,
+    node id) -> its ``gil_site`` or ``gil_wait_site`` record) and `gil_workers` (the
+    worker processes' ``gil`` records), and
     what ``churn collect --repeat`` measured of run-to-run noise: `noise` ((key, metric)
     -> its spread) and `noise_runs` (the most runs it was measured over; 0: never).
     """
@@ -466,6 +473,7 @@ class Facts:
         self.kernels: dict = {}
         self.gils: dict = {}
         self.gil_sites: dict = {}
+        self.gil_waits: dict = {}
         self.gil_workers: list = []
         self.noise: dict = {}
         self.noise_runs = 0
@@ -484,6 +492,7 @@ class Facts:
             "probe_skip": self.skipped.append, "process": self._process,
             "copy": self._copy, "noise": self._noise, "noise_run": self._noise_run,
             "kernel": self._kernel, "gil": self._gil, "gil_site": self._gil_site,
+            "gil_wait_site": self._gil_wait_site,
         }.get(record.get("kind"))  # fmt: skip
         if handle is not None:  # a kind a later schema adds is skipped
             handle(record)
@@ -632,36 +641,34 @@ class Facts:
         _per_test(record, self.processes, self.workers, PROCESS_COUNTS)
 
     def _gil(self, record: dict) -> None:
-        """The same test in two runs keeps the larger of each count; a worker process's
-        record (it names its `parent`) is kept apart, in `gil_workers`."""
+        """The same test in two runs keeps the larger of each count, its ``parallelism``
+        the merged ``cpu`` over the merged ``wall``; a worker process's record (it names
+        its `parent`) is kept apart, in `gil_workers`."""
         _per_test(record, self.gils, self.gil_workers, GIL_COUNTS)
+        got = self.gils.get(record["test"])
+        if got is not None and number(got.get("cpu")) is not None and got["wall"] > 0:
+            got["parallelism"] = got["cpu"] / got["wall"]
 
     def _gil_site(self, record: dict) -> None:
         """The same line and test twice (two runs, or a worker and its test) keeps the
         larger of each count."""
-        key = (record["line"], record["test"])
-        got = self.gil_sites.get(key)
-        if got is None:
-            self.gil_sites[key] = dict(record)
-            return
-        _keep_larger(got, record, ("count", "stalled", "max_stall"))
+        _per_line(self.gil_sites, record, GIL_SITE_COUNTS)
+
+    def _gil_wait_site(self, record: dict) -> None:
+        """As `_gil_site`, for the lines threads waited for the GIL on."""
+        _per_line(self.gil_waits, record, GIL_WAIT_COUNTS)
 
     def gil_lines(self) -> list[dict]:
         """Per line a stall was charged to, over every test: its ``source``, whether it is
         ``project`` code, the stalls (``count``), their total (``stalled``) and longest
         (``max_stall``) in seconds, and ``tests`` (node id -> seconds stalled there)."""
-        lines: dict = {}
-        for (line, test), got in sorted(self.gil_sites.items()):
-            row = lines.setdefault(
-                line,
-                {"line": line, "source": got["source"], "project": got["project"],
-                 "count": 0, "stalled": 0.0, "max_stall": 0.0, "tests": {}},
-            )  # fmt: skip
-            row["count"] += got["count"]
-            row["stalled"] += got["stalled"]
-            row["max_stall"] = max(row["max_stall"], got["max_stall"])
-            row["tests"][test] = row["tests"].get(test, 0) + got["stalled"]
-        return [lines[line] for line in sorted(lines)]
+        return _lines(self.gil_sites, GIL_SITE_COUNTS, "stalled")
+
+    def gil_wait_lines(self) -> list[dict]:
+        """Per line threads waited for the GIL on, over every test: its ``source``,
+        whether it is ``project`` code, the waits sampled there (``samples``), the
+        thread-seconds waited (``waited``), and ``tests`` (node id -> seconds)."""
+        return _lines(self.gil_waits, GIL_WAIT_COUNTS, "waited")
 
     def _noise(self, record: dict) -> None:
         key = (record["key"], record["metric"])
@@ -833,6 +840,33 @@ def _per_test(record: dict, tests: dict, apart: list, keys) -> None:
         _keep_larger(tests[record["test"]], record, keys)
     else:
         tests[record["test"]] = dict(record)
+
+
+def _per_line(sites: dict, record: dict, keys) -> None:
+    """A per-line, per-test record into `sites` ((line, test) -> record), the larger of
+    each of `keys` kept for one seen twice."""
+    key = (record["line"], record["test"])
+    if key in sites:
+        _keep_larger(sites[key], record, keys)
+    else:
+        sites[key] = dict(record)
+
+
+def _lines(sites: dict, keys, by: str) -> list[dict]:
+    """The records of `sites` ((line, test) -> record) merged per line over every test:
+    each of `keys` summed (a ``max_`` one, the largest), and ``tests`` (test -> `by`).
+    """
+    lines: dict = {}
+    for (line, test), got in sorted(sites.items()):
+        row = lines.setdefault(
+            line,
+            {"line": line, "source": got["source"], "project": got["project"],
+             **dict.fromkeys(keys, 0), "tests": {}},
+        )  # fmt: skip
+        for k in keys:
+            row[k] = max(row[k], got[k]) if k.startswith("max_") else row[k] + got[k]
+        row["tests"][test] = row["tests"].get(test, 0) + got[by]
+    return [lines[line] for line in sorted(lines)]
 
 
 def _keep_larger(held: dict, record: dict, keys) -> None:

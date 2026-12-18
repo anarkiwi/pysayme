@@ -297,6 +297,40 @@ def _gil_notes(facts, rules):
         )
         if r["source"]:
             print(f"    {r['source']}")
+    _gil_wait_notes(facts, rules, [h["sample"] for h in heads if "sample" in h])
+
+
+def _gil_wait_notes(facts, rules, samples):
+    """The tests whose threads queued behind the GIL, and the lines they queued on."""
+    if not samples:
+        return
+    floor = rules.gil_min_ms / 1e3
+    rows = policy.gil_waiting(facts, rules)
+    print(
+        f"\npysayme: the {len(rows)} tests whose threads queued behind the GIL longest "
+        f"(sampled every {ms(max(samples))}; at least {ms(floor)} of thread time):"
+    )
+    for r in rows:
+        share = r["serialized"] / r["wall"] if r["wall"] > 0 else None
+        print(
+            f"  {r['test']}: {ms(r['gil_waiting'])} waiting for the GIL over "
+            f"{ms(r['wall'])}; up to {trace.plural(r['threads'], 'thread')}, parallelism "
+            f"{r['parallelism']:.2f}, serialized {_share(share)} of the time"
+        )
+    rows = policy.gil_wait_sites(facts, rules)
+    print(
+        f"\npysayme: the {len(rows)} lines threads waited for the GIL on (at least "
+        f"{ms(floor)} in all):"
+    )
+    for r in rows:
+        where = "" if r["project"] else " (not project code)"
+        most = max(r["tests"], key=r["tests"].get)
+        print(
+            f"  {r['line']}{where}: {ms(r['waited'])} in "
+            f"{trace.plural(r['samples'], 'sample')}; most in {most}"
+        )
+        if r["source"]:
+            print(f"    {r['source']}")
 
 
 def peak_notes(facts, rules):

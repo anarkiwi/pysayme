@@ -49,7 +49,9 @@ The rules:
   least `copies-min-bytes` over the run, with memray's volume at the same line where it
   was loaded too. Advice only.
 - **GIL stalls** (the gil backend's facts): the `gil-top` tests and lines with the most
-  time stalled on a held GIL, at least `gil-min-ms` of it. Advice only.
+  time stalled on a held GIL, at least `gil-min-ms` of it; and the `gil-top` tests and
+  lines with the most thread time waiting for the GIL, at least `gil-min-ms` of it.
+  Advice only.
 - **Regressions** (`regressions`, over `churn.diff`'s ``delta`` rows): a measure that grew,
   outside the run-to-run noise (where the facts record one) by at least `gate-ratio` times
   (a measure new in the later run, or 0 before, counts as grown by any ratio) and by at
@@ -456,21 +458,37 @@ def copy_lines(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
 def gil_tests(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
     """The tests that stalled longest on a held GIL, at least `policy.gil_min_ms`, the
     longest first; tests run without a GIL (stalls ``absent``) are left out."""
-    rows = [r for r in facts.gils.values() if not isinstance(r["stalled"], str)]
-    return _longest(rows, "test", policy)
+    return _longest(_measured(facts, "stalled"), "test", "stalled", policy)
 
 
 def gil_sites(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
     """The lines stalls were charged to most, at least `policy.gil_min_ms` over every
     test, the longest first, as `churn.Facts.gil_lines` gives them."""
-    return _longest(facts.gil_lines(), "line", policy)
+    return _longest(facts.gil_lines(), "line", "stalled", policy)
 
 
-def _longest(rows: list, name: str, policy: Policy) -> list:
-    """The `rows` stalled at least `policy.gil_min_ms`, the longest first (then by
-    `name`), `policy.gil_top` of them."""
-    rows = [r for r in rows if r["stalled"] >= policy.gil_min_ms / 1e3]
-    rows.sort(key=lambda r: (-r["stalled"], r[name]))
+def gil_waiting(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
+    """The tests whose threads waited longest for the GIL (thread-seconds), at least
+    `policy.gil_min_ms`, the longest first; tests not sampled are left out."""
+    return _longest(_measured(facts, "gil_waiting"), "test", "gil_waiting", policy)
+
+
+def gil_wait_sites(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
+    """The lines threads waited for the GIL on most, at least `policy.gil_min_ms` over
+    every test, the longest first, as `churn.Facts.gil_wait_lines` gives them."""
+    return _longest(facts.gil_wait_lines(), "line", "waited", policy)
+
+
+def _measured(facts: churn.Facts, metric: str) -> list[dict]:
+    """The ``gil`` records with a number for `metric`."""
+    return [r for r in facts.gils.values() if churn.number(r.get(metric)) is not None]
+
+
+def _longest(rows: list, name: str, metric: str, policy: Policy) -> list:
+    """The `rows` with at least `policy.gil_min_ms` of `metric`, the longest first (then
+    by `name`), `policy.gil_top` of them."""
+    rows = [r for r in rows if r[metric] >= policy.gil_min_ms / 1e3]
+    rows.sort(key=lambda r: (-r[metric], r[name]))
     return _top(rows, policy.gil_top)
 
 

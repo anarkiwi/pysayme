@@ -152,7 +152,8 @@ def _churn(sub):
         "test rerun in forked children); process: each test's page faults, resident "
         "high-water mark and malloc arena; copies: the bytes numpy's copying and "
         "converting calls left held, and their dtypes, by project line; gil: the "
-        "time each test's threads waited on a call that held the GIL, by line",
+        "time each test's threads waited on a call that held the GIL, and queued "
+        "behind it, by line",
     )
     g.add_argument("--facts", required=True, help="the facts file to write")
     g.add_argument(
@@ -176,6 +177,12 @@ def _churn(sub):
         type=float,
         help=f"gil: the least lateness of the heartbeat counted as a stall (default "
         f"{gil.STALL_MS:g}; {gil.STALL_ENV})",
+    )
+    g.add_argument(
+        "--sample-ms",
+        type=float,
+        help=f"gil: the interval between samples of the threads' states (default "
+        f"{gil.SAMPLE_MS:g}; {gil.SAMPLE_ENV})",
     )
     g.add_argument("--native", action="store_true", help="memray: native stacks too")
     g.add_argument("--keep-captures", help="memray: keep each test's capture here")
@@ -441,8 +448,10 @@ def _backend(a, path):
     env = _env(module, os.path.abspath(path), floor)
     if a.no_children:
         env[workers.FOLLOW] = "0"
-    if module is gil and a.stall_ms is not None:
-        env[gil.STALL_ENV] = str(a.stall_ms)
+    if module is gil:
+        for value, name in ((a.stall_ms, gil.STALL_ENV), (a.sample_ms, gil.SAMPLE_ENV)):
+            if value is not None:
+                env[name] = str(value)
     if module is allocs:
         if a.native:
             env[allocs.NATIVE] = "1"
