@@ -228,6 +228,21 @@ def test_a_name_read_before_its_augmented_assignment_is_carried():
     assert flow.carried() == ["acc"]
 
 
+def test_flow_reads_comprehensions_in_the_order_they_run_and_names_shared_stores():
+    loop = ast.parse(
+        "for p in paths:\n"
+        "    out[p] = [e * k for e in table[p] if e]\n"
+        "    best = {e: n for e in seen}\n"
+        "    self.total = len(best)\n"
+        "    cache[0] = p\n"
+        "    k = p\n"
+    ).body[0]
+    flow = advise._flow(loop, {"p"})  # pylint: disable=protected-access
+    assert flow.carried() == ["k"]  # read by the first comprehension, written after
+    assert flow.first["e"] == "store" and flow.first["best"] == "store"
+    assert flow.shared == ["self.total", "cache[0]"] and not flow.early
+
+
 GIL = ("GIL_THREADS", "NOGIL_MISSING")
 
 CRUNCH = """

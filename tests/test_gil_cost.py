@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from conftest import collect
+from conftest import collect, launch
 from pysayme import churn, gil, interpreter, policy
 from pysayme.cli import main
 
@@ -332,8 +332,8 @@ def _free_threaded_available() -> bool:
     uv = shutil.which("uv")
     if uv is None:
         return False
-    done = subprocess.run(
-        [uv, "python", "find", "3.14t"], capture_output=True, check=False
+    done = launch(
+        [uv, "python", "find", "3.14t"],
     )  # fmt: skip
     return done.returncode == 0
 

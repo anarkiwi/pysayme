@@ -206,7 +206,9 @@ def build(
 ):
     """Index of each (name, entries) of `found`, cached by the size and mtime of
     each file. Uncached distributions are parsed in one process pool and their
-    public modules imported by `jobs` workers; `introspect` adds what they export."""
+    public modules imported by `jobs` workers; `introspect` adds what they export.
+    An index one of whose modules cost its child (runtime.collect) is not cached,
+    as another run may import it."""
     jobs = jobs or runtime.cpu_total()
     params = (min_shingles, k, introspect, sys.version)
     keys = [_cache_key(n, e, params) if cache else None for n, e in found]
@@ -233,6 +235,7 @@ def build(
     collected = (
         runtime.collect(modules, progress=progress, jobs=jobs) if modules else {}
     )
+    lost = set(modules).difference(collected)
     for i in todo:
         entries = found[i][1]
         own = {m for _, _, m in entries}
@@ -241,7 +244,7 @@ def build(
         api = api_modules(mods, runtime.links(mine))
         rt = runtime.resolve(entries, mine, api) if introspect else ({}, [], [])
         out[i] = Index(funcs, consts, mods, *rt, api, keys[i])
-        if paths[i] is not None:
+        if paths[i] is not None and not lost & own:
             save(paths[i], out[i])
     return out
 

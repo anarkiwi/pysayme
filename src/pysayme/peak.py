@@ -206,13 +206,15 @@ class Survey:
         )
         return None
 
-    def returned(self, code, _offset, value):
+    def returned(self, code, _offset, value, frame=None):
+        """`frame`: the frame that returned, the caller's when not given."""
         if _ident() != _MAIN:
             return None
         func = self.names.watched(code)
         if not func:
             return sys.monitoring.DISABLE
-        frame = _frame(1)
+        if frame is None:
+            frame = _frame(1)
         while self.stack and self.stack[-1][1] != id(frame):
             self.stack.pop()  # a frame left without an event: forget it
         if not self.stack:
@@ -272,7 +274,7 @@ class Survey:
 
     def unwound(self, code, offset, _exc):
         # PY_UNWIND cannot be disabled: CPython would raise and drop the callback.
-        self.returned(code, offset, None)
+        self.returned(code, offset, None, _frame(1))
 
     def resume(self) -> None:
         """Between tests: tracing a test stopped starts again."""

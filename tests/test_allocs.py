@@ -2,13 +2,12 @@
 
 # pylint: disable=unbalanced-tuple-unpacking
 import os
-import subprocess
 import sys
 import textwrap
 
 import pytest
 
-from conftest import collect
+from conftest import collect, launch
 from pysayme import allocs, churn, policy
 from pysayme.cli import main
 
@@ -196,11 +195,11 @@ def test_xdist_workers_each_write_and_the_controller_does_not(project):
     single = facts.volumes["proj.py:churny"]["inclusive"]
     env = {**os.environ, "PYTHONPATH": str(project)}
     out = project / "x.jsonl"
-    subprocess.run(
+    launch(
         [sys.executable, "-m", "pysayme.cli", "churn", "collect", "--backend", "memray",
          "--facts", str(out), "--", "-q", "-n", "2", "-p", "no:cacheprovider",
          "-p", "no:pysayme", "-o", "addopts=", "tests"],
-        cwd=project, env=env, capture_output=True, text=True, check=True,
+        cwd=project, env=env, check=True,
     )  # fmt: skip
     spread = churn.load(out)
     assert 1 <= len(spread.headers) <= 2  # the workers that ran tests; no controller
