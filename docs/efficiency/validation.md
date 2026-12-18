@@ -1,0 +1,88 @@
+# Validation: measurements of the efficiency checks
+
+Measurements on real projects, kept apart from the reference docs. Each figure is from
+one run on one machine; the reference docs give only coarse costs.
+
+## Vectorize precision
+
+The precision target is `tactira/sigmfalyzer`: about 100k lines, already heavily
+vectorized, so it is the realistic "good" codebase to hold false positives against.
+AST scans for structural patterns alone, without data flow, found:
+
+| Structural pattern, no data-flow | Hits in `sigmfalyzer/` | Actually iterating an ndarray |
+|---|---|---|
+| `np.array([f(x) for x in ...])` | 140 | **2** (`preamble.py:327`, `:399`) |
+| `sum/any/all/max/min(<comprehension>)` | 83 / 33 / 30 / 31 / 23 | mostly dicts, records, strings |
+| `for i in range(len(...))` with subscripts | 6 | mostly strings and lists |
+| `for` with `math.*` call and subscripts | 12 | mostly scalar tables, not sample loops |
+| `.tolist()` | 119 | many legitimate (JSON, keys) |
+
+What follows from it, and what [vectorize.md](vectorize.md) is built on:
+- **Pattern matching alone is useless.** It flags hundreds of lines, nearly all iterating
+  small Python collections. Only loops over data known to be a numpy array are worth
+  failing on, so the analysis needs [provenance](vectorize.md#provenance).
+- **A mature numpy codebase comes out nearly clean.** The two true hits
+  (`np.array([_lltf_gate(int(one)) for one in np.asarray(tones).reshape(-1)])`) are the
+  shape worth reporting: a Python call per element of an ndarray, the `likely`-tier
+  `MAPCALL`. Zero to few findings on sigmfalyzer at the `proved` tier is the acceptance
+  bar.
+
+## Memory instruments
+
+Overheads behind the coarse costs in [memory.md](memory.md#instruments):
+
+| Instrument | Measured overhead |
+|---|---|
+| `tracemalloc` survey | about +80%; 6.1x on tactira-torchsig, whose metadata accessors ran per attribute lookup |
+| memray | +30% on two test files; within noise on sigmfalyzer's 1 563 tests |
+| arrays | 1.6x on tactira-torchsig's `tests/datasets` |
+| process counters | 1.7x on tactira-torchsig's `tests/datasets` |
+| copies | 2.7x on tactira-torchsig's `tests/test_lora.py` |
+| worker processes | about 1 s of imports per spawned interpreter |
+
+### sigmfalyzer
+
+A numpy and SciPy suite: 40 test files, 1 563 tests, `-n 4`.
+
+| Pass | Wall time | Facts |
+|---|---|---|
+| plain pytest | 3 min 30 s | |
+| memray | 3 min 30 s | 20.2 MB: 14 610 sites, 1 316 functions |
+| `tracemalloc`, appended | 4 min 15 s | +5.2 MB, 564 functions |
+
+The tests allocated 372 GB of heap, 328 GB of it at project lines; 5.0 GB outlived its
+test.
+
+| Line | Volume | Allocations | Median lifetime |
+|---|---|---|---|
+| `transforms.py:92 -> scipy/fft/_duccfft/basic.py:31` | 39.9 GB | 1 367 331 | 3 kB |
+| `boxer/level.py:78` | 19.2 GB | 38 511 | 93 kB |
+| `matched.py:131` | 11.6 GB | 6 170 | 46 kB |
+
+The ratios separate two kinds of high volume:
+- **Called often, at its input's size.** `transforms._run` allocated 44.5 GB over 67 110
+  calls, 1.2x its inputs and 1.7x its peaks summed.
+- **Rebuilding its peak per call.** `row_levels` allocated 22 GB at 89.7x its inputs and
+  14.3x its peaks summed. That looks like a loop rebuilding a buffer it could keep, and no
+  peak ranking shows it.
+
+Ranked by `outlived`, `matched.py:103` left 1.8 GB alive past its tests, none of it freed,
+which reads as a cache with no bound.
+
+### tactira-torchsig
+
+A torch and numba suite: 7 984 tests, `-n 4 --dist loadfile`, plain pytest 577 s, CPU only.
+
+| Pass | Wall time | Facts |
+|---|---|---|
+| `peak`, the survey | 58 min 36 s (6.1x) | 17 MB; the same 25 environment failures as plain pytest |
+| `peak`, each focus rerun | 10 to 40 min | the lines live at the peak; 5 reruns took the next hour |
+| `copies`, `tests/test_lora.py` | 54 s (plain 20 s) | 85 copy sites; numpy's and torch's calls |
+| `probes`, the two resident test files | 561 s (plain 334 s) | 117 probes of 66 functions; the 26 CUDA tests skipped, none died |
+| `arrays`, `tests/datasets` | 182 s (plain 114 s) | 97 array records; 56 worker processes (48 spawned, 8 forked) |
+| `process`, `tests/datasets` | 193 s (plain 114 s) | 55 worker processes; the largest child 1 GB resident |
+
+The survey's cost is its input count at each project call: a metadata accessor that runs
+on every attribute lookup walks its object's fields each time. A focus rerun of a test
+that calls the focused function thousands of times takes a `tracemalloc` snapshot in each
+call; `--no-focus` skips the reruns.

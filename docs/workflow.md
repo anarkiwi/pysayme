@@ -1,0 +1,138 @@
+# CI or by hand: where each check runs
+
+pysayme has two kinds of output:
+- **Gates** fail a build on a new finding. Each finding has a key that an allowlist entry,
+  with a reason, can accept. A stale entry also fails, so the list only shrinks. Gates
+  belong in CI.
+- **Advice** ranks where to look and never fails. Run it by hand while refactoring.
+
+The cost of a gate decides which CI job runs it.
+
+## Every check at a glance
+
+| Check | Family | How it runs | Fails | Cost | Where |
+|---|---|---|---|---|---|
+| copies, inlining, constants, self-join | [duplicates](duplicates/README.md) | static; imports dependencies' public modules in a child | yes | indexes cached; warm runs take seconds | every commit |
+| `vectorize` | [efficiency](efficiency/vectorize.md) | static | yes | about as cheap as parsing | every commit |
+| `behaviour` | [duplicates](duplicates/behaviour.md) | runs project and dependency callables on probes | yes | slow; executes dependency code | release or scheduled job |
+| trace | [efficiency](efficiency/trace.md) | runs the tests traced | yes | digests every traced array | a CI job on chosen tests |
+| `churn gate` | [efficiency](efficiency/memory.md#a-regression-gate) | compares facts from two runs | yes, on regression | one measured run per side | a PR job with a baseline from `main` |
+| memory verdicts (`gate.check_facts`) | [efficiency](efficiency/memory.md#verdicts-findings-a-gate-fails-on) | judges arrays and probes facts | yes, via the Python API | arrays about 2x; probes forks every test | scheduled job |
+| `rank` | duplicates | static | never | the index, then a sparse product | by hand |
+| `advise`, `advise --profile` | efficiency | static, or a cProfile file | never | as cheap as parsing | by hand |
+| `peak`, `peak --floor` | efficiency | runs the tests under `tracemalloc`, then reruns the top ones | never | about 2x, plus a rerun per ranked call | by hand |
+| `churn collect`, `churn report` | efficiency | runs the tests under one backend; judges facts | never | depends on the backend | by hand |
+| `churn diff` | efficiency | compares two facts files | never | reads two files | CI, as input to your own thresholds |
+| `tools/*.py` | both | explains one finding or one run | never | one pair, function or run | by hand |
+
+## In CI
+
+### Every commit
+
+The pytest plugin adds one `pyproject.toml::pysayme` item to a full run. With
+`vectorize = true`, the item also fails on loops that numpy replaces:
+
+```toml
+[tool.pysayme]
+roots = ["src", "tests"]
+vectorize = true
+```
+
+```
+pytest -n auto
+```
+
+The item runs once under pytest-xdist, with one worker's share of CPUs and memory.
+Dependency indexes are cached in `$PYSAYME_CACHE`, or else `~/.cache/pysayme`. Keep that
+directory between CI runs so that only changed dependencies are reindexed.
+
+### A trace job
+
+Tracing slows every traced test, so trace a set of tests that represents the main
+pipelines, not the whole suite:
+
+```toml
+[tool.pysayme]
+trace-pytest-args = ["-m", "traced"]
+```
+
+```
+pysayme check --trace          # the static gate, then the marked tests traced
+```
+
+Or leave `trace` off and add `--pysayme-trace` to one CI job's pytest command. See
+[efficiency/trace.md](efficiency/trace.md#keeping-ci-cost-down).
+
+### A release or scheduled job
+
+`behaviour` runs dependency code on generated inputs, and it is slow. Run it before a
+release or on a schedule:
+
+```
+pysayme check --behaviour      # or: pytest --pysayme-behaviour
+```
+
+### A memory regression job
+
+Record a baseline on `main`, with its run-to-run noise, and keep the file as an artifact.
+Compare each PR against it:
+
+```
+pysayme churn collect --repeat 2 --backend memray --facts main.jsonl -- tests  # on main
+pysayme churn collect --backend memray --facts pr.jsonl -- tests               # on the PR
+pysayme churn gate main.jsonl pr.jsonl --policy gate.toml
+```
+
+`churn gate` exits 1 when a measure grew past the noise, the ratio and the floor. To
+apply thresholds of your own, run `churn diff` and read its JSON lines. See
+[efficiency/memory.md](efficiency/memory.md#comparing-runs).
+
+### Memory verdicts
+
+The arrays and probes backends' findings (`narrow:`, `replica:`, `broadcast:`, `retain:`,
+`void:`, `partial:`) use the allowlist, but no command fails on them. To gate on them, add
+a step of your own:
+
+```python
+from pysayme import churn, config, gate
+
+result = gate.check_facts(config.load_config(), churn.load(["f.jsonl"]))
+print(result)
+raise SystemExit(0 if result.ok else 1)
+```
+
+The probes backend forks each test once for every change it makes, so collect its facts on
+a schedule.
+
+## Interactive tools
+
+### Finding what to change
+
+- `pysayme rank --top 3` lists dependency functions that resemble a project function
+  written in a different shape. Its features are names, literals and expression subtrees
+  ([duplicates/matching.md](duplicates/matching.md#semantic-ranking-pysayme-rank)).
+- `pysayme advise` ranks loops to vectorize, spread over cores, JIT, or fix as an O(n^2)
+  pattern. `--profile out.prof` ranks them by measured time
+  ([efficiency/vectorize.md](efficiency/vectorize.md)).
+- `pysayme peak` ranks calls by the memory they held beyond their inputs and result. It
+  names the lines live at each peak.
+- `pysayme churn collect` and `churn report` show allocation volume, array widths,
+  replicas, and arrays that change nothing downstream
+  ([efficiency/memory.md](efficiency/memory.md)).
+
+### Explaining a finding
+
+| Tool | Shows |
+|---|---|
+| `tools/explain_pair.py "a.py:f -> b.py:g"` | why the self-join keeps or drops a pair: sizes, Jaccard, calls between the sides, the shared-callee cut |
+| `tools/explain_behaviour.py "a.py:f -> module:g"` | why behaviour mode keeps or drops a function: each probe's inputs, both outputs, whether their digests agree |
+
+### Developing pysayme
+
+| Tool | Shows |
+|---|---|
+| `tools/compare_reports.py OLD_SRC NEW_SRC PROJECT` | keys only one source tree reports on a project, the allowlist entries each leaves stale, and the newer tree's notices |
+| `tools/trace_workers.py TRACE.jsonl ...` | runs a pysayme command and records every worker-pool task as JSON lines |
+| `tools/compare_traces.py RUN1.jsonl RUN2.jsonl` | tasks whose results differ between recorded runs |
+| `tools/replay_child.py TRACE.jsonl PID` | reruns, in order, the tasks one child ran |
+| `tools/trace_figure.py TRACE.jsonl PHASE BUDGET OUT.png` | each task's child memory before the task, and the task's outcome |

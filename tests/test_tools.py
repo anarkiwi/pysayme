@@ -12,6 +12,7 @@ from pysayme import probe, runtime
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 # pylint: disable=wrong-import-position,wrong-import-order,import-error
+import check_links
 import compare_reports
 import compare_traces
 import explain_behaviour
@@ -156,3 +157,33 @@ def test_explain_behaviour(tmp_path, capsys):
     got = capsys.readouterr().out
     assert "kinds ('int',)" in got and "verify 3 X" in got
     assert explain_behaviour.main([key, "--base", str(tmp_path), "--kinds", "int"]) == 0
+
+
+def test_check_links_anchors(tmp_path):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "README.md").write_text(
+        "# Sub\n\n## A, b (`c = d`)\n## A, b (`c = d`)\n"
+    )
+    doc = tmp_path / "doc.md"
+    doc.write_text(
+        "# Top\n"
+        "[ok](sub/README.md#a-b-c--d) [dup](sub/#a-b-c--d-1) [self](#top)\n"
+        "[web](https://example.com/x.md) [file](sub/README.md)\n"
+        "```\n[fenced](missing.md)\n```\n"
+    )
+    assert not check_links.broken(doc)
+    assert check_links.main([str(tmp_path)]) == 0
+
+
+def test_check_links_broken(tmp_path, capsys):
+    doc = tmp_path / "doc.md"
+    doc.write_text("# Top\n[gone](missing.md)\n[anchor](#nowhere)\n")
+    assert check_links.broken(doc) == [(2, "missing.md"), (3, "#nowhere")]
+    assert check_links.main([str(doc)]) == 1
+    assert "doc.md:2: missing.md" in capsys.readouterr().out
+
+
+def test_repository_docs_links():
+    root = Path(__file__).resolve().parents[1]
+    files = check_links.markdown([root / "README.md", root / "docs"])
+    assert {str(f): check_links.broken(f) for f in files if check_links.broken(f)} == {}

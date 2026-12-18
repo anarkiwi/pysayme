@@ -1,16 +1,16 @@
 """Whether a project function could be lowered through XLA: a coverage check, no floor.
 
-A memory floor (not built: docs/churn.md, "Not built yet") would run a numpy-only function as
-``jax.numpy`` under ``jit`` and read XLA's temporary bytes. This is the check that would
-gate it: which functions translate at all, by rebinding numpy's names to ``jax.numpy`` with
-nothing else changed. A function translates when every call its body makes is a numpy (or
-``numpy.fft``/``scipy.fft``) function ``jax.numpy`` has, a method of an array, or a
-harmless builtin; when it stores to no item, slice or attribute (``a[i] = v``,
-``a[i] += v``, ``out.real, out.imag = ...``); and when no ``if`` or ``while`` tests a value
-computed from an array (``jit`` traces values abstractly). Its decorators, defaults and
-annotations are not read: they run when the function is defined. Anything else is refused
-with the first reason found. It runs no code but the imports `resolve` makes.
-"""
+A memory floor (not built: docs/efficiency/memory.md, "Not built yet") would run a
+numpy-only function as ``jax.numpy`` under ``jit`` and read XLA's temporary bytes. This
+is the check that would gate it: which functions translate at all, by rebinding numpy's
+names to ``jax.numpy`` with nothing else changed. A function translates when every call
+its body makes is a numpy (or ``numpy.fft``/``scipy.fft``) function ``jax.numpy`` has, a
+method of an array, or a harmless builtin; when it stores to no item, slice or attribute
+(``a[i] = v``, ``a[i] += v``, ``out.real, out.imag = ...``); and when no ``if`` or
+``while`` tests a value computed from an array (``jit`` traces values abstractly). Its
+decorators, defaults and annotations are not read: they run when the function is
+defined. Anything else is refused with the first reason found. It runs no code but the
+imports `resolve` makes."""
 
 from __future__ import annotations
 

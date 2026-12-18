@@ -1,4 +1,4 @@
-"""The probes backend of the memory facts (docs/churn.md): what changing a returned array
+"""The probes backend (docs/efficiency/memory.md): what changing a returned array
 changes downstream.
 
 ``PYSAYME_PROBES=<facts>`` and ``-p pysayme.probes`` run each test first in forked children:

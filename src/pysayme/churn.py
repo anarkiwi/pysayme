@@ -43,7 +43,7 @@ SCHEMA = 1
 BACKEND = "tracemalloc"
 #: Metrics a ``function`` record keeps a histogram of, per input-size bucket.
 METRICS = ("excess", "over", "kept", "input", "result")
-#: Every metric a ``run`` header states the exactness of (docs/churn.md).
+#: Every metric a ``run`` header states the exactness of (docs/efficiency/memory.md).
 ALL_METRICS = (
     "peak", "over", "kept", "input", "result", "volume", "mapped", "allocations",
     "lifetime", "outlived", "byte_seconds", "dtype", "fits", "range", "ranges",
@@ -57,7 +57,7 @@ def exactness(known: dict) -> dict:
     return {metric: known.get(metric, "absent") for metric in ALL_METRICS}
 
 
-#: What the tracemalloc backend can say of each metric in docs/churn.md.
+#: What the tracemalloc backend can say of each metric in docs/efficiency/memory.md.
 EXACTNESS = exactness(
     {
         "peak": "exact",  # `excess`: the high-water mark above the call's start
@@ -745,7 +745,7 @@ class Facts:
     def functions(self, metric: str = "excess", percentile: float = 100) -> list[dict]:
         """Per function: calls over the floor, `metric` at `percentile` over every input
         size, its exact maximum and the test that set it, the scaling exponent, and the
-        ratios docs/churn.md names (None where the facts loaded cannot give them).
+        ratios docs/efficiency/memory.md names (None where the facts loaded cannot give them).
 
         ``volume`` and ``self_volume`` are memray's (inclusive and own bytes). The ratios
         join both backends' facts, of the same tests: ``amplification`` is the inclusive

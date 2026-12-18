@@ -109,9 +109,6 @@ deliberate repeat goes in `[tool.pysayme.allow]` with a reason, as other keys do
 - an entry without a reason fails, `until` works as for other keys, and a `claim` on a
   `repeat:` key is an error.
 
-Keys written for pysayme 0.7.0 named the innermost function, so some need re-keying to the
-shared function: the stale entries and new findings of the first run name both sides.
-
 Pass or fail never depends on time: timings vary between machines, so they are reported
 and never compared. The static gate ignores `repeat:` entries, and a run that did not trace
 does not judge them.
@@ -217,7 +214,7 @@ t.dump("trace.jsonl")
 
 ## Settings
 
-The `trace-*` keys of `[tool.pysayme]` (see the README's configuration table). An
+The `trace-*` keys of `[tool.pysayme]` (see [configuration.md](../configuration.md#efficiency)). An
 environment variable overrides each recording key, which is also how a traced process
 hands its settings to the interpreters it spawns.
 

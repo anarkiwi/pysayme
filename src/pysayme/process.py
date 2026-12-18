@@ -1,4 +1,4 @@
-"""The process backend of the memory facts (docs/churn.md): what each test cost the process.
+"""The process backend (docs/efficiency/memory.md): what each test cost the process.
 
 ``PYSAYME_PROCESS=<facts>`` and ``-p pysayme.process`` read three counters around each test
 (setup, call and teardown) and write one ``process`` record per test:

@@ -1,4 +1,4 @@
-"""Which code is the project's, and how the facts backends name it (docs/churn.md).
+"""Which code is the project's, and how the facts backends name it (docs/efficiency/memory.md).
 
 Every backend that watches project code (the peak survey and focus, memray's sites, the
 arrays, copies and probes backends) names what it saw the same way, so facts from two
