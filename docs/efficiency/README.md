@@ -47,6 +47,27 @@ belong in CI and which to run by hand.
 - `advise` finds the same risk statically (`GIL_THREADS`, `NOGIL_MISSING`).
 - Detail: [memory.md, How the gil backend counts](memory.md#how-the-gil-backend-counts).
 
+## How far do threads run in parallel?
+
+- **`pysayme churn collect --backend gil` / `churn report`**: dynamic; advice. The same
+  heartbeat samples every thread every 10 ms: CPU used, time queued for a CPU, parked in
+  a wait that released the GIL, or waiting for the GIL. Ranks tests by thread time spent
+  waiting for the GIL, with each test's `parallelism` (process CPU over wall time) and
+  serialized share, and the lines threads waited on. Costs two `/proc` reads per thread
+  per sample.
+- **`pysayme churn gate A B`**: a gate when a test's or a line's waiting time grew.
+- `advise` finds pure-Python CPU work handed to threads statically (`GIL_THREADS`).
+- Detail: [memory.md, How the gil backend counts](memory.md#how-the-gil-backend-counts).
+
+## What does the GIL cost?
+
+- **`churn collect --backend gil --python 3.14t` / `churn report A B`**: dynamic; advice.
+  Runs the tests on a free-threaded build, in an environment uv makes under the project,
+  and compares each test's wall time with a GIL run's: ranks tests by time saved. Costs
+  an environment (made once, then reused) and a second run of the tests.
+- `advise` finds, statically, threaded work the GIL serializes (`GIL_THREADS`, `NOGIL_MISSING`).
+- Detail: [memory.md, What the GIL costs](memory.md#what-the-gil-costs).
+
 ## Did memory regress between two runs?
 
 - **`pysayme churn diff A B`**: compares two facts files; prints per-measure deltas and

@@ -2,8 +2,10 @@
 
 import ctypes
 import ctypes.util
+import hashlib
 import inspect
 import os
+import sys
 import threading
 import time
 import warnings
@@ -11,7 +13,7 @@ import warnings
 import pytest
 
 from conftest import collect, plugin_once
-from pysayme import churn, gil, policy
+from pysayme import churn, cli, gil, policy
 from pysayme.cli import main
 
 LIBC = ctypes.PyDLL(ctypes.util.find_library("c"))
@@ -29,6 +31,13 @@ def busy(seconds):
         pass
 
 
+def hashing(seconds, buffer=b"x" * (16 << 20)):
+    """Hash `buffer` over and over for `seconds`: ``hashlib`` releases the GIL."""
+    end = time.perf_counter() + seconds
+    while time.perf_counter() < end:
+        hashlib.sha256(buffer).digest()
+
+
 def _beat(work, stall=0.02):
     beat = gil.Heartbeat(stall, 0.001)
     beat.begin("t")
@@ -36,7 +45,27 @@ def _beat(work, stall=0.02):
         work()
     finally:
         record = beat.end()
-    return record, beat.records[1:]
+    return record, [r for r in beat.records[1:] if r["kind"] == "gil_site"]
+
+
+def _threads(work, seconds, count=2):
+    """The ``gil`` record and ``gil_wait_site`` records of `count` threads running
+    `work` for `seconds` while the main thread joins them."""
+
+    def run():
+        threads = [threading.Thread(target=work, args=(seconds,)) for _ in range(count)]
+        for one in threads:
+            one.start()
+        for one in threads:
+            one.join()
+
+    beat = gil.Heartbeat(0.02, 0.001)
+    beat.begin("t")
+    try:
+        run()
+    finally:
+        record = beat.end()
+    return record, [r for r in beat.records if r["kind"] == "gil_wait_site"]
 
 
 def test_a_call_that_holds_the_gil_stalls_at_its_line():
@@ -77,6 +106,67 @@ def test_busy_python_threads_contend_but_hold_nothing():
     assert record["threads"] >= 2
 
 
+def test_busy_python_threads_queue_behind_the_gil_at_their_line():
+    line = inspect.getsourcelines(busy)[1] + 2
+    record, waits = _threads(busy, 0.4)
+    assert record["samples"] > 0 and record["gil_waiting"] >= 0.05
+    assert record["serialized"] >= 0.1 * record["wall"]
+    assert record["parallelism"] < 1.5 and record["cpu"] >= record["python_cpu"] * 0.5
+    assert record["parked"] >= 0.1  # the main thread, in join
+    top = max(waits, key=lambda w: w["waited"])
+    assert top["line"].startswith(f"tests/test_gil.py:{line}#")
+    assert top["waited"] >= 0.5 * sum(w["waited"] for w in waits)
+    assert top["source"] == "while time.perf_counter() < end:" and top["samples"] >= 1
+
+
+def test_threads_in_calls_that_release_the_gil_do_not_wait_for_it():
+    record, _ = _threads(hashing, 0.4)
+    assert record["running"] + record["queued"] >= 0.2
+    assert record["gil_waiting"] <= 0.25 * (record["running"] + record["queued"])
+    busy_record, _ = _threads(busy, 0.4)
+    assert record["gil_waiting"] < busy_record["gil_waiting"]
+
+
+def test_sleeping_threads_are_parked_not_waiting():
+    record, waits = _threads(time.sleep, 0.3)
+    assert record["parked"] >= 0.5 * 3 * 0.3
+    assert record["gil_waiting"] < 0.02 and not waits and record["serialized"] == 0
+
+
+def test_a_thread_s_state_comes_from_proc():
+    cpu, queued, call = gil.task_state(threading.get_native_id())
+    assert cpu > 0 and queued >= 0 and call is not None  # this thread is in a read
+    assert gil.task_state(-1) == (None, None, None)
+    gate = threading.Event()
+    other = threading.Thread(target=gate.wait)
+    other.start()
+    try:
+        time.sleep(0.05)
+        assert gil.task_state(other.native_id)[2] == gil.FUTEX
+    finally:
+        gate.set()
+        other.join()
+
+
+def test_a_thread_is_parked_in_a_standard_library_wait_or_another_syscall():
+    frame = inspect.currentframe()
+    assert not gil.parked(frame, None) and not gil.parked(frame, gil.FUTEX)
+    assert gil.parked(frame, 230 if gil.FUTEX != 230 else 231)
+    waiting = []
+    gate = threading.Event()
+    other = threading.Thread(
+        target=lambda: waiting.append(gate.wait(1)) or None
+    )  # fmt: skip
+    other.start()
+    try:
+        time.sleep(0.05)
+        frames = sys._current_frames()  # pylint: disable=protected-access
+        assert gil.parked(frames[other.ident], gil.FUTEX)
+    finally:
+        gate.set()
+        other.join()
+
+
 def test_a_sleep_releases_the_gil_and_stalls_nothing():
     record, sites = _beat(lambda: time.sleep(HOLD), stall=0.1)
     assert record["stalls"] == 0 and not sites
@@ -111,10 +201,21 @@ def test_without_a_gil_the_stalls_are_absent(monkeypatch):
 
 
 def test_settings_come_from_the_environment(monkeypatch):
-    assert gil.settings() == (gil.STALL_MS / 1e3, gil.TICK_MS / 1e3)
+    assert gil.settings() == (
+        gil.STALL_MS / 1e3, gil.TICK_MS / 1e3, gil.SAMPLE_MS / 1e3
+    )  # fmt: skip
     monkeypatch.setenv(gil.STALL_ENV, "50")
     monkeypatch.setenv(gil.TICK_ENV, "2")
-    assert gil.settings() == (0.05, 0.002)
+    monkeypatch.setenv(gil.SAMPLE_ENV, "5")
+    assert gil.settings() == (0.05, 0.002, 0.005)
+
+
+def test_collect_passes_the_sample_interval_on(tmp_path):
+    args = cli.parser().parse_args(
+        ["churn", "collect", "--backend", "gil", "--sample-ms", "5", "--facts", "f"]
+    )
+    env, _ = cli._backend(args, str(tmp_path / "f"))  # pylint: disable=protected-access
+    assert env[gil.SAMPLE_ENV] == "5.0" and gil.STALL_ENV not in env
 
 
 def test_a_worker_s_heartbeat_names_its_parent():
@@ -146,6 +247,13 @@ def _site(line, test, count, stalled, project=True):
     return {
         "kind": "gil_site", "line": line, "source": "f(x)", "project": project,
         "test": test, "count": count, "stalled": stalled, "max_stall": stalled,
+    }  # fmt: skip
+
+
+def _wait(line, test, samples, waited, project=True):
+    return {
+        "kind": "gil_wait_site", "line": line, "source": "x += 1", "project": project,
+        "test": test, "samples": samples, "waited": waited,
     }  # fmt: skip
 
 
@@ -226,6 +334,72 @@ def test_the_report_names_tests_and_lines(tmp_path, capsys):
     assert "  p.py:3#x: 250 ms in 2 stalls, longest 250 ms; most in a\n    f(x)" in text
 
 
+def test_waits_merge_per_line_and_rank_by_thread_time(tmp_path):
+    queued = {"cpu": 1.0, "python_cpu": 0.9, "samples": 90, "running": 0.9}
+    queued.update(parked=1.0, gil_waiting=0.8, serialized=0.9, parallelism=1.0)
+    facts = _facts(
+        tmp_path / "f.jsonl",
+        [
+            _gil("a", 0, 0.0, **queued), _gil("a", 0, 0.0, **{**queued, "cpu": 1.5}),
+            _gil("b", 0, 0.0, **{**queued, "gil_waiting": 0.01}), _gil("c", 0, 0.0),
+            _wait("p.py:5#w", "a", 40, 0.5), _wait("p.py:5#w", "a", 30, 0.3),
+            _wait("p.py:5#w", "b", 2, 0.01), _wait("q.py:1#v", "a", 9, 0.005),
+        ],
+    )  # fmt: skip
+    assert facts.gils["a"]["cpu"] == 1.5 and facts.gils["a"]["parallelism"] == 1.5
+    lines = {r["line"]: r for r in facts.gil_wait_lines()}
+    assert (lines["p.py:5#w"]["samples"], lines["p.py:5#w"]["waited"]) == (42, 0.51)
+    assert lines["p.py:5#w"]["tests"] == {"a": 0.5, "b": 0.01}
+    measured = churn.measures(facts)
+    assert measured[("gil a", "gil_waiting")] == 0.8
+    assert measured[("gil a", "serialized")] == 0.9
+    assert measured[("gil_wait_site p.py:5#w", "waited")] == 0.51
+    assert measured[("gil_wait_site p.py:5#w", "samples")] == 42
+    assert ("gil a", "parallelism") not in measured and (
+        "gil c",
+        "gil_waiting",
+    ) not in (measured)
+    assert [r["test"] for r in policy.gil_waiting(facts)] == ["a"]
+    assert [r["line"] for r in policy.gil_wait_sites(facts)] == ["p.py:5#w"]
+    rules = policy.Policy(gil_min_ms=1)
+    assert [r["line"] for r in policy.gil_wait_sites(facts, rules)] == [
+        "p.py:5#w", "q.py:1#v",
+    ]  # fmt: skip
+    assert policy.gate_limits("waited") == (policy.GATE_RATIO, policy.GATE_MIN_SECONDS)
+    assert policy.gate_limits("samples")[1] == policy.GATE_MIN_COUNT
+
+
+def test_a_wait_that_grew_fails_the_gate_by_its_time_floor(tmp_path, capsys):
+    before = [_gil("a", 0, 0.0, gil_waiting=0.05), _wait("p.py:5#w", "a", 5, 0.05)]
+    after = [_gil("a", 0, 0.0, gil_waiting=0.6), _wait("p.py:5#w", "a", 60, 0.6)]
+    _facts(tmp_path / "a.jsonl", before)
+    _facts(tmp_path / "b.jsonl", after)
+    args = ["churn", "gate", str(tmp_path / "a.jsonl"), str(tmp_path / "b.jsonl")]
+    assert main(args) == 1
+    out = capsys.readouterr().out
+    assert "  gil a gil_waiting: 50 ms -> 600 ms (+550 ms, 12.00x; limits" in out
+    assert "  gil_wait_site p.py:5#w waited: 50 ms -> 600 ms" in out
+    assert "samples" not in out  # under the count floor
+    assert main([*args, "--min-seconds", "1"]) == 0
+
+
+def test_the_report_names_threads_queued_behind_the_gil(tmp_path, capsys):
+    path = tmp_path / "f.jsonl"
+    queued = {"cpu": 1.02, "samples": 90, "gil_waiting": 0.48, "serialized": 0.95}
+    _facts(
+        path,
+        [_gil("a", 0, 0.0, parallelism=1.02, **queued), _wait("p.py:5#w", "a", 48, 0.48)],
+    )  # fmt: skip
+    assert main(["churn", "report", str(path)]) == 0
+    text = capsys.readouterr().out
+    assert (
+        "the 1 tests whose threads queued behind the GIL longest (sampled every 10 ms; "
+        "at least 20 ms of thread time):\n  a: 480 ms waiting for the GIL over 1000 ms; "
+        "up to 2 threads, parallelism 1.02, serialized 95.0% of the time" in text
+    )
+    assert "  p.py:5#w: 480 ms in 48 samples; most in a\n    x += 1" in text
+
+
 def test_a_policy_file_names_the_gil_settings(tmp_path):
     path = tmp_path / "p.toml"
     path.write_text("gil-top = 3\ngil-min-ms = 5.0\ngate-min-seconds = 0.5\n")
@@ -236,12 +410,28 @@ def test_a_policy_file_names_the_gil_settings(tmp_path):
 PROJECT = """
 import ctypes
 import ctypes.util
+import threading
+import time
 
 LIBC = ctypes.PyDLL(ctypes.util.find_library("c"))
 
 
 def hold(seconds):
     LIBC.usleep(int(seconds * 1e6))
+
+
+def spin(seconds):
+    end = time.perf_counter() + seconds
+    while time.perf_counter() < end:
+        pass
+
+
+def spin_in_threads(seconds, count=2):
+    threads = [threading.Thread(target=spin, args=(seconds,)) for _ in range(count)]
+    for one in threads:
+        one.start()
+    for one in threads:
+        one.join()
 """
 
 TESTS = """
@@ -249,7 +439,11 @@ import subprocess
 import sys
 import time
 
-from proj import hold
+from proj import hold, spin_in_threads
+
+
+def test_threads():
+    spin_in_threads(0.3)
 
 
 def test_hold():
@@ -278,9 +472,14 @@ def test_collect_end_to_end(tmp_path):
     assert facts.gils[tests + "hold"]["max_stall"] >= 0.15
     assert facts.gils[tests + "rest"]["ticks"] > 10
     lines = {r["line"].split("#")[0]: r for r in facts.gil_lines()}
-    assert lines["proj.py:9"]["project"]
-    assert lines["proj.py:9"]["source"] == "LIBC.usleep(int(seconds * 1e6))"
-    assert set(lines["proj.py:9"]["tests"]) >= {tests + "hold", tests + "child"}
+    assert lines["proj.py:11"]["project"]
+    assert lines["proj.py:11"]["source"] == "LIBC.usleep(int(seconds * 1e6))"
+    assert set(lines["proj.py:11"]["tests"]) >= {tests + "hold", tests + "child"}
+    assert head["sample"] == gil.SAMPLE_MS / 1e3
+    assert facts.gils[tests + "threads"]["gil_waiting"] > 0
+    waits = {r["line"].split("#")[0]: r for r in facts.gil_wait_lines()}
+    spun = [waits[k] for k in ("proj.py:16", "proj.py:17") if k in waits]
+    assert spun and all(r["project"] and tests + "threads" in r["tests"] for r in spun)
     assert len(facts.gil_workers) == 1
     worker = facts.gil_workers[0]
     assert worker["test"] == tests + "child" and worker["stalls"] >= 1

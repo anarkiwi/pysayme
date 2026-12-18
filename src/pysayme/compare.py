@@ -11,6 +11,10 @@ if TYPE_CHECKING:
 
 #: Counts a memray ``test`` record holds.
 TEST_COUNTS = ("volume", "mapped", "allocations", "peak", "outlived")
+#: What `measures` compares of a ``gil`` record: additive times and counts, no ratio.
+GIL_MEASURES = (
+    "stalls", "stalled", "max_stall", "contended_stalled", "gil_waiting", "serialized"
+)  # fmt: skip
 
 
 def number(value):
@@ -25,8 +29,8 @@ def measures(facts: Facts) -> dict:
     """``(key, metric) -> number``: what `diff` and `noise` compare, one entry per fact
     that has a size, a count or a time. Keys name what they measure by kind (``function``,
     ``site``, ``test``, ``array``, ``replica``, ``retain``, ``process``, ``copy``, ``gil``,
-    ``gil_site``) and by the names the facts use (line keys keep their source hash, so
-    they survive moved lines).
+    ``gil_site``, ``gil_wait_site``) and by the names the facts use (line keys keep their
+    source hash, so they survive moved lines).
     """
     out: dict = {}
     for one in (_call_measures, _site_measures, _array_measures, _other_measures):
@@ -83,11 +87,15 @@ def _other_measures(facts: Facts):
         yield key, "calls", got["calls"]
         yield key, "copied", got["copied"]
     for test, got in facts.gils.items():
-        for metric in ("stalls", "stalled", "max_stall", "contended_stalled"):
+        for metric in GIL_MEASURES:
             yield f"gil {test}", metric, got.get(metric)
-    for row in facts.gil_lines():
-        for metric in ("count", "stalled", "max_stall"):
-            yield f"gil_site {row['line']}", metric, row[metric]
+    for kind, rows, metrics in (
+        ("gil_site", facts.gil_lines(), ("count", "stalled", "max_stall")),
+        ("gil_wait_site", facts.gil_wait_lines(), ("samples", "waited")),
+    ):
+        for row in rows:
+            for metric in metrics:
+                yield f"{kind} {row['line']}", metric, row[metric]
 
 
 def noise(runs: list) -> list[dict]:

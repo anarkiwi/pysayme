@@ -22,7 +22,8 @@ The cost of a gate decides which CI job runs it.
 | `advise`, `advise --profile` | efficiency | static, or a cProfile file | never | as cheap as parsing | by hand |
 | `peak`, `peak --floor` | efficiency | runs the tests under `tracemalloc`, then reruns the top ones | never | about 2x, plus a rerun per ranked call | by hand |
 | `churn collect`, `churn report` | efficiency | runs the tests under one backend; judges facts | never | depends on the backend | by hand |
-| GIL stalls (`churn collect --backend gil`) | [efficiency](efficiency/memory.md#how-the-gil-backend-counts) | runs the tests beside a heartbeat thread | never; `churn gate` on regression | a thread wake per millisecond | by hand, or a scheduled job through `churn gate` |
+| GIL stalls and waits (`churn collect --backend gil`) | [efficiency](efficiency/memory.md#how-the-gil-backend-counts) | runs the tests beside a heartbeat thread that samples every thread | never; `churn gate` on regression | a thread wake per millisecond; `/proc` reads per thread every 10 ms | by hand, or a scheduled job through `churn gate` |
+| GIL cost (`churn collect --backend gil --python 3.14t`, `churn report A B`) | [efficiency](efficiency/memory.md#what-the-gil-costs) | runs the tests on a free-threaded build and joins each test's wall time with a GIL run's | never | an environment uv makes under the project, then a second run of the tests | by hand, or a scheduled job |
 | `churn diff` | efficiency | compares two facts files | never | reads two files | CI, as input to your own thresholds |
 | `tools/*.py` | both | explains one finding or one run | never | one pair, function or run | by hand |
 

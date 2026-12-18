@@ -21,6 +21,7 @@ from . import (
     floor as xla,
     gate,
     gil,
+    interpreter,
     notes,
     peak,
     policy,
@@ -152,7 +153,8 @@ def _churn(sub):
         "test rerun in forked children); process: each test's page faults, resident "
         "high-water mark and malloc arena; copies: the bytes numpy's copying and "
         "converting calls left held, and their dtypes, by project line; gil: the "
-        "time each test's threads waited on a call that held the GIL, by line",
+        "time each test's threads waited on a call that held the GIL, and queued "
+        "behind it, by line",
     )
     g.add_argument("--facts", required=True, help="the facts file to write")
     g.add_argument(
@@ -176,6 +178,18 @@ def _churn(sub):
         type=float,
         help=f"gil: the least lateness of the heartbeat counted as a stall (default "
         f"{gil.STALL_MS:g}; {gil.STALL_ENV})",
+    )
+    g.add_argument(
+        "--sample-ms",
+        type=float,
+        help=f"gil: the interval between samples of the threads' states (default "
+        f"{gil.SAMPLE_MS:g}; {gil.SAMPLE_ENV})",
+    )
+    g.add_argument(
+        "--python",
+        help="gil: run the tests under this interpreter: a path, used as it is, or a "
+        "version uv provides (3.14t), in .pysayme/venv-<version> under the project with "
+        "the project and its extras installed",
     )
     g.add_argument("--native", action="store_true", help="memray: native stacks too")
     g.add_argument("--keep-captures", help="memray: keep each test's capture here")
@@ -411,10 +425,11 @@ BACKENDS = {
 }  # fmt: skip
 
 
-def _pytest(plugin: str, args, env: dict, **kwargs):
-    """Run pytest with the pysayme `plugin` module loaded, in a process of its own."""
+def _pytest(plugin: str, args, env: dict, python: str = sys.executable, **kwargs):
+    """Run pytest with the pysayme `plugin` module loaded, in a process of its own (of
+    `python`)."""
     return subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", plugin, *args],
+        [python, "-m", "pytest", "-p", plugin, *args],
         env=env,
         check=False,
         **kwargs,
@@ -441,8 +456,10 @@ def _backend(a, path):
     env = _env(module, os.path.abspath(path), floor)
     if a.no_children:
         env[workers.FOLLOW] = "0"
-    if module is gil and a.stall_ms is not None:
-        env[gil.STALL_ENV] = str(a.stall_ms)
+    if module is gil:
+        for value, name in ((a.stall_ms, gil.STALL_ENV), (a.sample_ms, gil.SAMPLE_ENV)):
+            if value is not None:
+                env[name] = str(value)
     if module is allocs:
         if a.native:
             env[allocs.NATIVE] = "1"
@@ -451,10 +468,30 @@ def _backend(a, path):
     return env, module.__name__
 
 
+def _interpreter(a):
+    """The interpreter ``churn collect`` runs pytest with (`interpreter.prepare` for
+    ``--python``); None, said on stderr, where it cannot be had."""
+    if not a.python:
+        return sys.executable
+    if a.backend != "gil":
+        print("pysayme: --python runs the gil backend only", file=sys.stderr)
+        return None
+    try:
+        return interpreter.prepare(a.python)
+    except (
+        interpreter.NoUv, FileNotFoundError, subprocess.CalledProcessError
+    ) as error:  # fmt: skip
+        print(error, file=sys.stderr)
+        return None
+
+
 def _churn_collect(a):
     """``pysayme churn collect``: run the tests with a backend writing facts; with
     ``--repeat N``, N times, keeping the first run's facts and the spread of every measure
     over all N (`churn.noise`)."""
+    python = _interpreter(a)
+    if python is None:
+        return 2
     if os.path.exists(a.facts) and not a.append:
         os.remove(a.facts)
     repeat = max(a.repeat, 1)
@@ -464,7 +501,9 @@ def _churn_collect(a):
         ]  # fmt: skip
         for path in paths:
             env, plugin = _backend(a, path)
-            done = _pytest(plugin, a.pytest_args, env)
+            if a.python:
+                env = interpreter.environment(env, a.python)
+            done = _pytest(plugin, a.pytest_args, env, python)
         if repeat > 1:
             runs = [churn.load(path) for path in paths]
             with open(paths[0], encoding="utf-8") as first:
