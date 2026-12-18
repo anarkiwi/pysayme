@@ -13,10 +13,14 @@ PAIRWISE    all-pairs loops over one collection: O(n^2)
 LIST_HEAD   ``pop(0)`` / ``insert(0, ...)`` in a loop: use a deque
 STRCAT      ``s += ...`` on a string in a loop: use ``"".join``
 REPEATED    a scan or sort of a loop-invariant collection on every iteration
+GIL_THREADS a thread pool runs pure-Python loops, which the GIL runs one at a time
+NOGIL_MISSING  a numba function without ``nogil=True`` submitted to a thread pool
 
 The cost model is static: an iterable of unknown size counts as `UNKNOWN_TRIP` items,
 an array as `ARRAY_TRIP`, and each node, call and nested loop adds weight.
 Independence of iterations assumes the callees are pure; the advice says so.
+Thread-pool advice assumes callees outside `NOGIL_ROOTS` / `NOGIL_CALLS` and I/O hold
+the GIL.
 """
 
 # pylint: disable=too-many-branches,too-many-return-statements,too-many-locals
@@ -39,6 +43,7 @@ from .vecexpr import (
     PROVED,
     _array,
     _assigned_name,
+    _dotted,
     _names,
     _own,
     _stores,
@@ -66,6 +71,28 @@ IO_METHODS = frozenset(
     """read_text write_text read_bytes write_bytes urlopen fetchall execute recv
     send""".split()
 )
+#: Module roots whose calls release the GIL while they run: C loops over arrays,
+#: hashing, compression and process or socket I/O.
+NOGIL_ROOTS = frozenset(
+    "numpy scipy hashlib zlib bz2 lzma subprocess socket select ssl".split()
+)
+#: Single callables that release the GIL, beyond the I/O of `IO_CALLS` and `IO_ROOTS`.
+NOGIL_CALLS = frozenset(("time.sleep", "os.read", "os.write"))
+#: Constructors of pools whose workers are threads of this process.
+THREAD_POOLS = frozenset(
+    (
+        "concurrent.futures.ThreadPoolExecutor",
+        "concurrent.futures.thread.ThreadPoolExecutor",
+        "multiprocessing.pool.ThreadPool",
+        "multiprocessing.dummy.Pool",
+    )
+)
+#: Pool methods that run their first argument once per item of their second.
+POOL_MAPS = frozenset("map imap imap_unordered starmap map_async starmap_async".split())
+#: Pool methods that run their first argument once.
+POOL_CALLS = frozenset(("submit", "apply", "apply_async"))
+JOBLIB_THREADS = "joblib.Parallel(threads)"
+LOOPS = (ast.For, ast.While, ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)
 COLLECT = frozenset(("append", "extend", "add", "update"))
 MUTATE = frozenset(("pop", "remove", "clear", "insert", "sort", "reverse", "discard"))
 CONCURRENCY = (
@@ -79,9 +106,12 @@ CONCURRENCY = (
 MULT = {  # how much of a loop's cost a refactor of this kind could remove
     "VECTORIZE": 3.0, "PARALLEL": 1.0, "CONCURRENT": 1.0, "JIT": 2.0, "SERIAL": 0.3,
     "MEMBERSHIP": 4.0, "PAIRWISE": 4.0, "LIST_HEAD": 2.0, "STRCAT": 1.0, "REPEATED": 2.0,
+    "GIL_THREADS": 1.0, "NOGIL_MISSING": 1.0,
 }  # fmt: skip
 #: Kinds whose refactor also saves the callees' time, so they score on cumulative time.
-CUMULATIVE_KINDS = frozenset({"PARALLEL", "CONCURRENT", "SERIAL"})
+CUMULATIVE_KINDS = frozenset(
+    {"PARALLEL", "CONCURRENT", "SERIAL", "GIL_THREADS", "NOGIL_MISSING"}
+)
 ADVICE = {
     "PARALLEL": "independent iterations, heavy body: run them across cores "
     "(process pool); assumes the callees are pure",
@@ -98,6 +128,11 @@ ADVICE = {
     "STRCAT": "quadratic string building: collect the pieces and ''.join them",
     "REPEATED": "rescans or re-sorts a loop-invariant collection every iteration: "
     "compute it once, outside the loop",
+    "GIL_THREADS": "the threads hold the GIL while running Python, so they run one at a "
+    "time: use a process pool, or move the body into numpy or numba @njit(nogil=True); "
+    "assumes callees not known to release the GIL hold it",
+    "NOGIL_MISSING": "compiled without nogil=True, so the threads run it one at a time: "
+    "add nogil=True to the decorator so they run it in parallel",
 }
 
 
@@ -145,7 +180,7 @@ class Advice(NamedTuple):
 
     def __str__(self):
         return (
-            f"{self.score:5.1f}  {self.kind:<10} {self.path}:{self.line} {self.qualname}\n"
+            f"{self.score:5.1f}  {self.kind:<13} {self.path}:{self.line} {self.qualname}\n"
             f"          {self.why}\n          -> {self.action}\n          `{self.source}`"
         )
 
@@ -265,6 +300,7 @@ class _Advisor:
         self.measured, self.fn_cost = measured, None
         self.out, self.marked = [], {}
         self.listish, self.strs = self.containers()
+        self.gil = _Gil(self)
         self.vec = {
             f.line: f
             for f in vectorize._Finder(scope, rel, qual).run()
@@ -408,6 +444,7 @@ class _Advisor:
             if isinstance(s, DEFS):
                 continue
             self.algorithmic(s, chain)
+            self.gil.threads(s, chain)
             if isinstance(s, (ast.For, ast.While)):
                 self.loop(s, chain)
                 self.walk(s.body + s.orelse, chain + [s])
@@ -486,18 +523,22 @@ class _Advisor:
         self.add(node, kind, cost, f"{base}; no carried state, no shared writes{extra}")
 
     def has_io(self, node):
-        for n in (m for s in node.body for m in ast.walk(s)):
-            if isinstance(n, ast.Call):
-                full = self.sc.res(n.func) or ""
-                if full in IO_CALLS or full.split(".")[0] in IO_ROOTS:
-                    return True
-                if (
-                    isinstance(n.func, ast.Attribute)
-                    and n.func.attr in IO_METHODS
-                    and self.sc.kind(n.func.value) != ARRAY
-                ):
-                    return True
-        return False
+        return any(
+            isinstance(n, ast.Call) and self.waits(n)
+            for s in node.body
+            for n in ast.walk(s)
+        )
+
+    def waits(self, call):
+        """Whether `call` waits on I/O."""
+        full = self.sc.res(call.func) or ""
+        if full in IO_CALLS or full.split(".")[0] in IO_ROOTS:
+            return True
+        return (
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr in IO_METHODS
+            and self.sc.kind(call.func.value) != ARRAY
+        )
 
     def numeric(self, node):
         """Only arithmetic, subscripts, math calls: something a JIT compiles well."""
@@ -645,6 +686,21 @@ class _Advisor:
                 self.marked.setdefault(id(c), "PAIRWISE")
                 return
 
+    # -- threads and the GIL --------------------------------------------------------
+    def calls(self, node, trip):
+        """(call, trip) of each call in expression `node` outside nested scopes, `trip`
+        scaled by the comprehensions around it."""
+        if isinstance(node, SCOPES):
+            return
+        if isinstance(
+            node, (ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)
+        ):
+            trip *= math.prod(self.iter_trip(g.iter) for g in node.generators)
+        if isinstance(node, ast.Call):
+            yield node, trip
+        for c in ast.iter_child_nodes(node):
+            yield from self.calls(c, trip)
+
     @staticmethod
     def iter_key(it):
         """A name for what a loop iterates, normalising range(len(X)) and range(i + 1, len(X))."""
@@ -674,6 +730,200 @@ class _Advisor:
         return None
 
 
+def _kw(call, name):
+    """The constant value of keyword `name` of `call`, else None."""
+    for k in call.keywords:
+        if k.arg == name and isinstance(k.value, ast.Constant):
+            return k.value.value
+    return None
+
+
+def _method(node):
+    """The method name of ``self.name`` / ``cls.name``, else None."""
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in ("self", "cls")
+    ):
+        return node.attr
+    return None
+
+
+class _Gil:
+    """Thread pools of one scope, what they run, and whether that holds the GIL."""
+
+    def __init__(self, advisor):
+        self.adv, self.sc, self.fns = advisor, advisor.sc, advisor.ctx["fns"]
+        self.local, self.pools = {}, {}
+        for n in _own(self.sc.body):
+            if isinstance(n, ast.FunctionDef):
+                self.local.setdefault(n.name, n)
+            elif isinstance(n, ast.withitem) and n.optional_vars is not None:
+                self.bind(n.optional_vars, n.context_expr)
+            elif isinstance(n, ast.Assign) and len(n.targets) == 1:
+                self.bind(n.targets[0], n.value)
+
+    def threads(self, s, chain):
+        """GIL advice on the thread-pool submissions in statement `s`'s own expressions."""
+        base = math.prod(self.adv.trip(c) for c in chain)
+        for part in ast.iter_child_nodes(s):
+            if isinstance(part, (ast.stmt, ast.ExceptHandler)):
+                continue
+            for call, trip in self.adv.calls(part, base):
+                for target, fan, pool, line in self.submitted(call, trip):
+                    self.submission(call, target, fan, f"{pool} (line {line})")
+
+    def submission(self, call, target, fan, pool):
+        """GIL_THREADS or NOGIL_MISSING for callable `target` run `fan` times by `pool`."""
+        name, fn = self.target(target)
+        if fn is None:
+            return
+        lam = isinstance(fn, ast.Lambda)
+        body = self.adv.expr_cost(fn.body) if lam else self.adv.block_cost(fn.body)
+        where = f"`{name}` submitted to {pool}, ~{fan} tasks"
+        jit = None if lam else self.jitted(fn)
+        if jit is False:
+            self.adv.add(
+                call, "NOGIL_MISSING", fan * body, f"{where}; numba without nogil=True"
+            )
+        elif jit is None and body >= PER_ITER and self.holds(fn, {name}):
+            self.adv.add(
+                call,
+                "GIL_THREADS",
+                fan * body,
+                f"{where}; loops in Python, calls nothing known to release the GIL",
+            )
+
+    def bind(self, target, value):
+        """Record `target` as naming the thread pool `value` constructs, if it does."""
+        label, key = self.pool(value), _dotted(target)
+        if label and key:
+            self.pools[key] = (label, value.lineno)
+
+    def pool(self, node):
+        """The name of the thread pool that `node` constructs, else None."""
+        if not isinstance(node, ast.Call):
+            return None
+        full = self.sc.res(node.func) or ""
+        if full in THREAD_POOLS:
+            return full.rsplit(".", 1)[-1]
+        if full == "joblib.Parallel" and (
+            _kw(node, "prefer") == "threads" or _kw(node, "backend") == "threading"
+        ):
+            return JOBLIB_THREADS
+        return None
+
+    def owner(self, node):
+        """(pool name, line it is made on) of the thread pool `node` is or names."""
+        label = self.pool(node)
+        if label:
+            return label, node.lineno
+        return self.pools.get(_dotted(node), (None, 0))
+
+    def submitted(self, call, trip):
+        """(callable, times run, pool, pool line) of what `call` hands to threads, `call`
+        itself running `trip` times."""
+        f = call.func
+        if self.sc.res(f) == "threading.Thread":
+            for k in call.keywords:
+                if k.arg == "target":
+                    yield k.value, trip, "threading.Thread", call.lineno
+            return
+        label, line = self.owner(f)
+        if label == JOBLIB_THREADS:
+            for arg in call.args:
+                for inner, times in self.adv.calls(arg, trip):
+                    if self.sc.res(inner.func) == "joblib.delayed" and inner.args:
+                        yield inner.args[0], times, label, line
+            return
+        if not (isinstance(f, ast.Attribute) and call.args):
+            return
+        if f.attr not in POOL_MAPS | POOL_CALLS:
+            return
+        label, line = self.owner(f.value)
+        if label and label != JOBLIB_THREADS:
+            if f.attr in POOL_MAPS and len(call.args) > 1:
+                trip *= self.adv.iter_trip(call.args[1])
+            yield call.args[0], trip, label, line
+
+    def target(self, node):
+        """(name, def or lambda) of the callable `node` when this module defines it, else
+        (None, None)."""
+        if (
+            isinstance(node, ast.Call)
+            and self.sc.res(node.func) == "functools.partial"
+            and node.args
+        ):
+            node = node.args[0]
+        if isinstance(node, ast.Lambda):
+            return "<lambda>", node
+        if isinstance(node, ast.Name):
+            fn = self.local.get(node.id) or self.fns.get(node.id)
+            if fn is not None:
+                return node.id, fn
+        name = _method(node)
+        if name in self.fns:
+            return name, self.fns[name]
+        return None, None
+
+    def jitted(self, fn):
+        """None when numba does not compile `fn` in nopython mode, else whether it is
+        compiled with ``nogil=True``."""
+        for d in fn.decorator_list:
+            call = d if isinstance(d, ast.Call) else None
+            full = self.sc.res(call.func if call else d)
+            if full not in ("numba.njit", "numba.jit"):
+                continue
+            if call and (_kw(call, "nopython") is False or _kw(call, "forceobj")):
+                return None
+            return bool(call and _kw(call, "nogil"))
+        return None
+
+    def releases(self, call):
+        """Whether `call` releases the GIL while it runs."""
+        full = self.sc.res(call.func) or ""
+        head = full.split(".")[0]
+        return (
+            head in NOGIL_ROOTS
+            or head in self.sc.roots
+            or full in NOGIL_CALLS
+            or self.adv.waits(call)
+        )
+
+    def holds(self, fn, seen):
+        """Whether `fn` loops in Python and calls nothing that releases the GIL, following
+        the module's own functions; `seen` holds the names already followed."""
+        loops, releases = self.traits(fn, seen)
+        return loops and not releases
+
+    def traits(self, fn, seen):
+        """(whether `fn` or a module function it calls loops, whether any of them calls
+        something that releases the GIL)."""
+        loops = False
+        body = fn.body if isinstance(fn.body, list) else [fn.body]
+        for n in (m for s in body for m in ast.walk(s)):
+            loops = loops or isinstance(n, LOOPS)
+            if not isinstance(n, ast.Call):
+                continue
+            if self.releases(n):
+                return loops, True
+            name = _method(n.func) or self.sc.res(n.func) or ""
+            callee = self.fns.get(name)
+            if callee is None or name in seen:
+                continue
+            seen.add(name)
+            jit = self.jitted(callee)
+            if jit:
+                return loops, True
+            more, releases = (
+                (True, False) if jit is False else self.traits(callee, seen)
+            )
+            if releases:
+                return loops, True
+            loops = loops or more
+        return loops, False
+
+
 def _libs(texts):
     return [k for k in CONCURRENCY if any(k in t for t in texts)]
 
@@ -683,10 +933,16 @@ def _defs_cost(tree):
     out = {}
     for n in ast.walk(tree):
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            out[n.name] = any(
-                isinstance(x, (ast.For, ast.While, ast.ListComp, ast.GeneratorExp))
-                for x in ast.walk(n)
-            )
+            out[n.name] = any(isinstance(x, LOOPS) for x in ast.walk(n))
+    return out
+
+
+def _functions(tree):
+    """{name: def} of the module's functions, a top-level def winning over a nested one."""
+    out = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.FunctionDef):
+            out.setdefault(n.name, n)
     return out
 
 
@@ -700,6 +956,7 @@ def scan(
         return []
     ctx = {
         "defs": _defs_cost(tree),
+        "fns": _functions(tree),
         "min_trip": cfg.vectorize_min_trip,
         "libs": list(libs),
         "profile": profile,
