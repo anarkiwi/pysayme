@@ -1,6 +1,8 @@
 """Input kinds, probe inputs, output digests and in-process probe runs."""
 
 import ast
+import faulthandler
+import signal
 import sys
 import time
 import typing
@@ -331,6 +333,27 @@ def slow(n):
     return n + 1
 
 
+@pytest.fixture(name="watchdog")
+def fixture_watchdog(monkeypatch):
+    """faulthandler's C watchdog, recorded rather than armed: one that fires ends the
+    whole process, and here that is the xdist worker. `test_watchdog_ends_held_calls`
+    runs the real one in a child."""
+    armed = {}
+    monkeypatch.setattr(
+        faulthandler,
+        "dump_traceback_later",
+        lambda s, exit=False: armed.update(s=s, exit=exit),
+    )
+    monkeypatch.setattr(faulthandler, "cancel_dump_traceback_later", armed.clear)
+    return armed
+
+
+def ticking():
+    """Whether the interval timer `probe._call` arms is still running."""
+    return signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0)
+
+
+@pytest.mark.usefixtures("watchdog")
 def test_run(tmp_path, monkeypatch):
     here = (None, __name__, "slow")
     got = probe.run((here, ((),), ((I,),), 0))
@@ -345,6 +368,43 @@ def test_run(tmp_path, monkeypatch):
     assert shaped[0][0] == probe.digest(2)[0] and shaped[probe.KINDLY] is None
     monkeypatch.setattr(probe, "CALL_TIMEOUT", 0.01)
     assert probe.run((here, ((),), ((I,),), 0)) is None
+    assert not ticking()
+
+
+def test_a_call_arms_the_watchdog_past_its_alarm_and_disarms_both(watchdog):
+    seen = []
+
+    def look():
+        seen.append((dict(watchdog), ticking()))
+        return 7
+
+    assert probe._call(look, (), {}) == 7  # pylint: disable=protected-access
+    assert seen == [({"s": 2 * probe.CALL_TIMEOUT + 1, "exit": True}, True)]
+    assert not watchdog and not ticking()
+
+
+def test_an_alarm_that_cuts_the_cleanup_short_stops_the_timers_itself(
+    watchdog, monkeypatch
+):
+    # pylint: disable=protected-access
+    monkeypatch.setattr(probe, "CALL_TIMEOUT", 0.02)
+    cancel = faulthandler.cancel_dump_traceback_later
+    cut = []
+
+    def interrupted():
+        if not cut:
+            cut.append(1)
+            raise probe._Late  # a tick landing as the cleanup starts
+        cancel()
+
+    monkeypatch.setattr(faulthandler, "cancel_dump_traceback_later", interrupted)
+    with pytest.raises(probe._Late):
+        probe._call(lambda: 1, (), {})
+    assert watchdog and ticking()
+    deadline = time.monotonic() + 30
+    while ticking() and time.monotonic() < deadline:
+        time.sleep(probe.CALL_TIMEOUT)
+    assert not ticking() and not watchdog
 
 
 def test_watchdog_ends_held_calls(tmp_path, monkeypatch):

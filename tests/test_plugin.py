@@ -1,6 +1,5 @@
 """The pytest plugin's gate item, run in a nested pytest session."""
 
-import os
 from types import SimpleNamespace
 
 import pytest
@@ -81,7 +80,7 @@ def test_no_section_no_gate(pytester):
 def test_gate_runs_once_under_xdist(proj):
     res = proj.runpytest_subprocess("-n", "2", "-rA")
     res.assert_outcomes(passed=1, failed=1)
-    jobs = max(1, (os.cpu_count() or 1) // 2)
+    jobs = max(1, runtime.cpu_total() // 2)
     res.stdout.fnmatch_lines(
         [
             "*2 workers*",
@@ -140,7 +139,7 @@ def test_xdist_workers(monkeypatch, workerinput, env, want):
 
 
 def test_share(monkeypatch):
-    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(runtime, "cpu_total", lambda: 8)
     monkeypatch.setattr(runtime, "memory_total", lambda: 1 << 33)
     cfg = plugin.share(Config(), 2)
     assert (cfg.jobs, cfg.child_memory) == (4, (1 << 33) // 10)

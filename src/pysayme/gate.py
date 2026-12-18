@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import dataclasses
-import os
 import sys
 from dataclasses import dataclass, field
 
 from packaging.utils import canonicalize_name
 from tqdm import tqdm
 
-from . import behaviour, claims, extract, policy, sources, trace, vectorize
+from . import behaviour, claims, extract, policy, runtime, sources, trace, vectorize
 from .match import allow_key, find, find_constants, find_self
 
 HOW = """\
@@ -104,7 +103,7 @@ def _sized(cfg, funcs):
 def scan(cfg):
     """(report, owners): report(cfg), and {top-level module: canonical
     distribution} of the distributions indexed."""
-    jobs = cfg.jobs or os.cpu_count() or 1
+    jobs = cfg.jobs or runtime.cpu_total()
     tc, ti, ts, tm = cfg.test_thresholds()
     kw = {
         "jobs": jobs,

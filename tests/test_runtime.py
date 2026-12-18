@@ -7,6 +7,7 @@ import math
 import os
 import time
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -107,7 +108,7 @@ def fixture_rt(tmp_path, monkeypatch):
         {
             "rtmods/__init__.py": "def ok(x):\n    return x\n",
             "rtmods/boom.py": "import os\nos._exit(3)\n",
-            "rtmods/hang.py": "import time\ntime.sleep(60)\n",
+            "rtmods/hang.py": "import threading\nthreading.Event().wait()\n",
             "rtmods/bad.py": "raise ImportError('no')\n",
             "rtmods/noisy.py": "print('noise')\nimport sys\nprint('x', file=sys.stderr)\n",
             "rtmods/hog.py": "import time\nheld = b'\\x01' * (1 << 30)\ntime.sleep(60)\n",
@@ -127,9 +128,15 @@ def fixture_rt(tmp_path, monkeypatch):
     return path
 
 
+def seconds_for(task):
+    """Seconds to give `task`: a short wait for the module that never finishes importing,
+    a generous one for the rest, whose answer the test checks."""
+    return 2 if task == "rtmods.hang" else runtime.IMPORT_TIMEOUT
+
+
 def test_collect_isolates_crashes_and_hangs(rt):
     mods = ["rtmods.boom", "rtmods", "rtmods.hang", "rtmods.bad", "rtmods.noisy"]
-    got = runtime.collect(mods, timeout=5, progress=False)
+    got = runtime.collect(mods, timeout=seconds_for, progress=False)
     assert set(got) == {"rtmods", "rtmods.bad", "rtmods.noisy"}
     here = os.path.realpath(rt / "rtmods/__init__.py")
     assert got["rtmods"] == [("ok", ("def", here, "ok"), probe.spec(rt_ok))]
@@ -144,10 +151,10 @@ def rt_ok(x):
 def test_workers_isolate_and_reuse():
     tasks = ["rtmods", "rtmods.boom", "rtmods.noisy", "rtmods.hang", "rtmods"]
     with runtime.Workers(runtime.module_exports, 2) as pool:
-        got = pool.map(tasks, lambda t: 5, progress=False)
+        got = pool.map(tasks, seconds_for, progress=False)
         assert [g is None for g in got] == [False, True, False, True, False]
-        assert pool.map(["rtmods"], 5, progress=False)[0] == got[0]
-        assert not pool.map([], 5, progress=False)
+        assert pool.map(["rtmods"], seconds_for, progress=False)[0] == got[0]
+        assert not pool.map([], seconds_for, progress=False)
 
 
 @pytest.mark.usefixtures("rt")
@@ -252,6 +259,51 @@ def test_memory_reading(tmp_path):
     assert limit(tmp_path / "cap") == 1 << 20
     assert limit(tmp_path / "missing") is None
     assert runtime.Workers(plain, 3).memory == runtime.memory_total() // 4
+
+
+def quota_files(tmp_path, v2=None, v1=None):
+    """CPU_QUOTA paths under `tmp_path`, holding `v2` (cpu.max) and `v1` (quota, period)."""
+    paths = tuple(str(tmp_path / name) for name in ("cpu.max", "quota_us", "period_us"))
+    if v2 is not None:
+        Path(paths[0]).write_text(v2, encoding="ascii")
+    if v1 is not None:
+        Path(paths[1]).write_text(v1[0], encoding="ascii")
+        Path(paths[2]).write_text(v1[1], encoding="ascii")
+    return paths
+
+
+@pytest.mark.parametrize(
+    "v2, v1, want",
+    [
+        (None, None, 6),
+        ("max 100000\n", None, 6),
+        ("250000 100000\n", None, 3),
+        ("100000 100000\n", None, 1),
+        ("900000 100000\n", None, 6),
+        ("garbage\n", ("-1\n", "100000\n"), 6),
+        (None, ("200000\n", "100000\n"), 2),
+        (None, ("x\n", "100000\n"), 6),
+    ],
+)
+def test_cpu_total_is_the_affinity_or_the_cgroup_quota(
+    monkeypatch, tmp_path, v2, v1, want
+):
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 6, raising=False)
+    monkeypatch.setattr(runtime, "CPU_QUOTA", quota_files(tmp_path, v2, v1))
+    assert runtime.cpu_total() == want
+
+
+def test_cpu_total_counts_the_cpus_this_process_may_run_on(monkeypatch, tmp_path):
+    assert 1 <= runtime.cpu_total() <= len(os.sched_getaffinity(0))
+    monkeypatch.setattr(runtime, "CPU_QUOTA", quota_files(tmp_path))
+    monkeypatch.delattr(os, "process_cpu_count", raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 5})
+    monkeypatch.setattr(os, "cpu_count", lambda: 72)
+    assert runtime.cpu_total() == 2
+    with runtime.Workers(plain, 0) as pool:
+        assert pool.jobs == 2
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set())
+    assert runtime.cpu_total() == 1
 
 
 def test_introspect_merges_records(monkeypatch, tmp_path):

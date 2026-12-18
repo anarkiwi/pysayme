@@ -54,6 +54,7 @@ dev = [
     "memray==1.21.0",
     "pylint==4.2.0",
     "pytest-cov==7.1.0",
+    "pytest-repeat==0.9.4",
     "pytest-split>=0.11.0",
     "pytest-xdist==3.8.0",
 ]

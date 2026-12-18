@@ -12,12 +12,14 @@ import warnings
 
 import pytest
 
-from conftest import collect, plugin_once
+from conftest import collect, plugin_once, until
 from pysayme import churn, cli, gil, policy
 from pysayme.cli import main
 
 LIBC = ctypes.PyDLL(ctypes.util.find_library("c"))
 HOLD = 0.2
+#: Samples a thread measurement takes before its threads stop.
+SAMPLES = 10
 
 
 def hold(seconds):
@@ -48,12 +50,31 @@ def _beat(work, stall=0.02):
     return record, [r for r in beat.records[1:] if r["kind"] == "gil_site"]
 
 
-def _threads(work, seconds, count=2):
+def _threads(work, seconds, count=2, tries=5):
+    """`_measure` of `count` threads running `work`, from the first of `tries` runs in
+    which the host gave them a CPU at least three quarters of the time; skipped where none
+    did, as a host that queues them cannot show how they share the GIL."""
+    for _ in range(tries):
+        record, waits = _measure(work, seconds, count)
+        if record["queued"] <= 0.25 * count * record["wall"]:
+            return record, waits
+    return pytest.skip(f"the threads mostly waited for a CPU in {tries} runs")
+
+
+def _measure(work, seconds, count):
     """The ``gil`` record and ``gil_wait_site`` records of `count` threads running
-    `work` for `seconds` while the main thread joins them."""
+    `work` for `seconds`, then on until the heartbeat has taken `SAMPLES` samples (it
+    needs the GIL to, and busy threads can keep it from it), while the main thread joins
+    them."""
+    end = time.monotonic() + 60
+
+    def repeat():
+        work(seconds)
+        while beat.held["samples"] < SAMPLES and time.monotonic() < end:
+            work(0.05)
 
     def run():
-        threads = [threading.Thread(target=work, args=(seconds,)) for _ in range(count)]
+        threads = [threading.Thread(target=repeat) for _ in range(count)]
         for one in threads:
             one.start()
         for one in threads:
@@ -78,6 +99,20 @@ def test_a_call_that_holds_the_gil_stalls_at_its_line():
     assert site["line"].startswith(f"tests/test_gil.py:{line}#")
     assert site["source"] == "LIBC.usleep(int(seconds * 1e6))"
     assert not site["project"] and site["count"] >= 1 and site["test"] == "t"
+
+
+def test_a_wake_the_host_delayed_is_no_stall(monkeypatch):
+    real = gil.schedstat
+
+    def queued_throughout(native_id):
+        """The heartbeat's own wait for a CPU as all the time since it began."""
+        if native_id == threading.get_native_id():
+            return 0.0, time.perf_counter()
+        return real(native_id)
+
+    monkeypatch.setattr(gil, "schedstat", queued_throughout)
+    record, sites = _beat(lambda: hold(HOLD))
+    assert record["stalls"] == 0 and not sites and record["ticks"] > 0
 
 
 def test_a_compute_hold_beside_a_parked_thread_is_charged_to_the_holder_alone():
@@ -141,8 +176,7 @@ def test_a_thread_s_state_comes_from_proc():
     other = threading.Thread(target=gate.wait)
     other.start()
     try:
-        time.sleep(0.05)
-        assert gil.task_state(other.native_id)[2] == gil.FUTEX
+        assert until(lambda: gil.task_state(other.native_id)[2] == gil.FUTEX)
     finally:
         gate.set()
         other.join()
@@ -159,7 +193,7 @@ def test_a_thread_is_parked_in_a_standard_library_wait_or_another_syscall():
     )  # fmt: skip
     other.start()
     try:
-        time.sleep(0.05)
+        assert until(lambda: gil.task_state(other.native_id)[2] == gil.FUTEX)
         frames = sys._current_frames()  # pylint: disable=protected-access
         assert gil.parked(frames[other.ident], gil.FUTEX)
     finally:
@@ -435,15 +469,21 @@ def spin_in_threads(seconds, count=2):
 """
 
 TESTS = """
+import os
 import subprocess
 import sys
 import time
 
 from proj import hold, spin_in_threads
+from pysayme import gil
 
 
 def test_threads():
     spin_in_threads(0.3)
+    beat = gil._ACTIVE[os.getpid()]  # pylint: disable=protected-access
+    end = time.monotonic() + 60
+    while beat.held["samples"] < 5 and time.monotonic() < end:
+        spin_in_threads(0.05)
 
 
 def test_hold():

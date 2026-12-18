@@ -4,6 +4,7 @@ import importlib
 import os
 import subprocess
 import sys
+import time
 import tracemalloc
 from pathlib import Path
 from textwrap import dedent
@@ -226,6 +227,17 @@ KEYS = {
     "proj/mod.py:TIMEOUT -> fakelib:TIMEOUT",
     "proj/mod.py:PALETTE -> fakelib:COLORS",
 }
+
+
+def until(check, seconds=60.0):
+    """Whether `check()` comes true within `seconds`: a wait on a condition another
+    thread or process brings about, bounded so a test never waits for ever."""
+    end = time.monotonic() + seconds
+    while not check():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.01)
+    return True
 
 
 def write_tree(root, files):

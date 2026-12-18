@@ -682,8 +682,21 @@ class _Late(BaseException):
     """A probe call ran past CALL_TIMEOUT."""
 
 
-def _alarm(*_):
-    raise _Late
+def _disarm():
+    """Stop the C watchdog and the alarm `_call` started, the alarm last: while either
+    runs, the alarm still ticks, and a tick outside `_call` stops both."""
+    faulthandler.cancel_dump_traceback_later()
+    signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def _alarm(_signum, frame):
+    """Interrupt the `_call` running; with none, the call it timed is over (its own
+    cleanup was cut short by an earlier tick), so stop the timers."""
+    while frame is not None:
+        if frame.f_code is _call.__code__:
+            raise _Late
+        frame = frame.f_back
+    _disarm()
 
 
 def _call(fn, args, kw, late=False):
@@ -704,8 +717,7 @@ def _call(fn, args, kw, late=False):
     except BaseException as e:  # pylint: disable=broad-exception-caught
         return Raised(type(e).__name__)
     finally:
-        faulthandler.cancel_dump_traceback_later()
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        _disarm()
 
 
 def resolve(target):

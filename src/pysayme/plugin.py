@@ -262,7 +262,7 @@ def share(cfg, workers):
     every worker's children and parents."""
     if workers > 1:
         if not cfg.jobs:
-            cfg.jobs = max(1, (os.cpu_count() or 1) // workers)
+            cfg.jobs = max(1, runtime.cpu_total() // workers)
         if not cfg.child_memory:
             cfg.child_memory = runtime.memory_total() // (workers * (cfg.jobs + 1))
     return cfg
@@ -304,7 +304,7 @@ class GateItem(pytest.Item):
         say(
             f"checking {', '.join(cfg.roots)} against "
             f"{trace.plural(len(cfg.dists), 'distribution')} "
-            f"(jobs={cfg.jobs or os.cpu_count()}, "
+            f"(jobs={cfg.jobs or runtime.cpu_total()}, "
             f"child-memory={memory}{where})"
         )
         start = time.monotonic()
