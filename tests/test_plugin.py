@@ -1,10 +1,12 @@
 """The pytest plugin's gate item, run in a nested pytest session."""
 
+import json
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-from conftest import KEYS, PROJECT, write_tree
+from conftest import KEYS, PROJECT, launch, write_tree
 from pysayme import Config, gate, plugin, runtime
 
 pytestmark = pytest.mark.usefixtures("site")
@@ -161,3 +163,34 @@ def test_gate_behaviour_flag(proj, monkeypatch, args, want):
     monkeypatch.setattr(gate, "check", check)
     proj.runpytest(*args).assert_outcomes(passed=2)
     assert seen == [want]
+
+
+def _loaded(statement):
+    """The top-level modules a fresh interpreter holds after `statement`."""
+    code = f"import json, sys\n{statement}\nprint(json.dumps(sorted(sys.modules)))"
+    got = launch([sys.executable, "-c", code], check=True)
+    return {name.split(".", 1)[0] for name in json.loads(got.stdout)}, set(
+        json.loads(got.stdout)
+    )
+
+
+def test_a_pytest_run_that_is_not_gated_imports_no_numeric_library():
+    tops, modules = _loaded("import pysayme.plugin")
+    assert "pytest" in tops and "pysayme.plugin" in modules
+    assert not tops & {"numpy", "scipy"}
+    assert not modules & {"pysayme.gate", "pysayme.trace", "pysayme.runtime"}
+
+
+def test_the_package_s_public_names_are_imported_when_asked_for():
+    tops, modules = _loaded("import pysayme")
+    assert "numpy" not in tops and "pysayme.gate" not in modules
+    statement = (
+        "from pysayme import *\nimport pysayme\n"
+        "assert set(pysayme.__all__) <= set(globals())\n"
+        "assert check is pysayme.gate.check and Config is pysayme.config.Config\n"
+        "assert set(pysayme.__all__) <= set(dir(pysayme))"
+    )
+    _, modules = _loaded(statement)
+    assert {"pysayme.gate", "pysayme.match", "pysayme.config"} <= modules
+    with pytest.raises(AttributeError, match="no attribute 'nothing'"):
+        getattr(sys.modules["pysayme"], "nothing")

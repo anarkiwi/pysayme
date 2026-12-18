@@ -18,6 +18,7 @@ import compare_traces
 import coverage_floor
 import explain_behaviour
 import explain_pair
+import import_cost
 import replay_child
 import stress_tests
 import trace_figure
@@ -244,3 +245,14 @@ def test_coverage_floor_exceptions_lower_one_module_and_only_shrink():
         "b.py",
         "c.py",
     ]
+
+
+def test_import_cost_names_what_a_module_loads(capsys):
+    got = import_cost.cost("json.tool", 2, after="json")
+    assert got["seconds"] > 0 and "json.tool" in got["loaded"]
+    assert "json" not in got["loaded"]  # loaded before the clock started
+    assert import_cost.main(["colorsys", "--runs", "1", "--heavy", "colorsys"]) == 0
+    assert "colorsys: 0.0" in (out := capsys.readouterr().out)
+    assert out.rstrip().endswith("heavy: colorsys")
+    assert import_cost.main(["colorsys", "--runs", "1"]) == 0
+    assert capsys.readouterr().out.rstrip().endswith("heavy: none")

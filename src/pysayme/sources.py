@@ -3,6 +3,7 @@ with per-distribution indexes cached on disk."""
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import multiprocessing
 import importlib.util
@@ -42,12 +43,16 @@ def module_name(rel):
     return mod.removesuffix(".__init__")
 
 
+@functools.lru_cache(maxsize=1)
+def _packages(_path):
+    """``metadata.packages_distributions()``, which reads every installed distribution's
+    metadata, read once for an import path `_path`."""
+    return metadata.packages_distributions()
+
+
 def _top_level(dist):
-    names = {
-        k
-        for k, v in metadata.packages_distributions().items()
-        if dist.metadata["Name"] in v
-    }
+    packages = _packages(tuple(sys.path))
+    names = {k for k, v in packages.items() if dist.metadata["Name"] in v}
     for name in sorted(names):
         spec = importlib.util.find_spec(name)
         if spec is None:
@@ -103,10 +108,14 @@ def index_file(entry, min_shingles=12, k=extract.K, detail=False):
     """(functions, constants, [Module]) of one (path, display, module) entry; a
     ``.pyi`` stub contributes its Module record only. `detail` as in
     extract.functions."""
-    path, display, module = entry
-    tree = extract.parse(path)
+    tree = extract.parse(entry[0])
     if tree is None:
         return [], [], []
+    return _indexed(tree, entry, min_shingles, k, detail)
+
+
+def _indexed(tree, entry, min_shingles, k, detail):
+    path, display, module = entry
     path = Path(path)
     info = [extract.module_info(tree, module, path.stem == "__init__")]
     if path.suffix == ".pyi":
@@ -118,24 +127,42 @@ def index_file(entry, min_shingles=12, k=extract.K, detail=False):
     )
 
 
-def _index_star(args):
-    return index_file(*args)
+def project_file(entry, min_shingles=12, k=extract.K, detail=True):
+    """index_file() of a project's file and, from the same parse, extract.facts() of
+    it: (functions, constants, [Module], facts), the facts None when it does not
+    parse."""
+    tree = extract.parse(entry[0])
+    if tree is None:
+        return [], [], [], None
+    return (*_indexed(tree, entry, min_shingles, k, detail), extract.facts(tree))
+
+
+def _star(args):
+    one, *rest = args
+    return one(*rest)
 
 
 def index_each(
-    entries, desc, jobs=None, min_shingles=12, k=extract.K, progress=True, detail=False
+    entries,
+    desc,
+    jobs=None,
+    min_shingles=12,
+    k=extract.K,
+    progress=True,
+    detail=False,
+    one=index_file,
 ):
-    """index_file() of each of `entries`, in one process pool when many."""
+    """`one` (index_file) of each of `entries`, in one process pool when many."""
     jobs = jobs or runtime.cpu_total()
-    work = [(e, min_shingles, k, detail) for e in entries]
+    work = [(one, e, min_shingles, k, detail) for e in entries]
     opts = {"desc": desc, "unit": "file", "total": len(work), "leave": False}
     opts.update(file=sys.stderr, disable=not progress)
     if jobs > 1 and len(work) >= PARALLEL_MIN_FILES:
         ctx = multiprocessing.get_context("forkserver")
         with ProcessPoolExecutor(jobs, mp_context=ctx) as pool:
             chunk = max(1, len(work) // (4 * jobs))
-            return list(tqdm(pool.map(_index_star, work, chunksize=chunk), **opts))
-    return list(tqdm(map(_index_star, work), **opts))
+            return list(tqdm(pool.map(_star, work, chunksize=chunk), **opts))
+    return list(tqdm(map(_star, work), **opts))
 
 
 def _concat(results):
@@ -152,6 +179,15 @@ def index_files(
 ):
     """Concatenated (functions, constants, Modules) of `entries`."""
     return _concat(index_each(entries, desc, jobs, min_shingles, k, progress, detail))
+
+
+def index_project(entries, **kw):
+    """(functions, constants, facts) of a project's `entries`, each file parsed once:
+    the functions with their detail, and extract.facts() of each entry in order, None
+    where it does not parse. `kw` as index_each's."""
+    each = index_each(entries, "project", detail=True, one=project_file, **kw)
+    funcs, consts, _ = _concat(r[:3] for r in each)
+    return funcs, consts, [r[3] for r in each]
 
 
 def cache_dir():

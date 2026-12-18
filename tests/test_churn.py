@@ -3,8 +3,10 @@
 # pylint: disable=protected-access,unbalanced-tuple-unpacking
 import json
 import math
+import sys
 
 import pytest
+from conftest import launch
 from test_peak import RANKING, RANKING_TESTS, _project, _run
 
 from pysayme import churn, policy
@@ -270,3 +272,13 @@ def test_churn_collect_sets_each_backend_s_variables(tmp_path, monkeypatch):
         "tracemalloc": str(1 << 20), "memray": None, "arrays": "4096",
         "probes": str(1 << 16), "process": None, "copies": None, "gil": None,
     }  # fmt: skip
+
+
+def test_a_header_s_versions_are_read_without_importing_the_libraries():
+    code = (
+        "import sys\nfrom pysayme import churn\ngot = churn.versions()\n"
+        "assert 'scipy' not in sys.modules, sorted(sys.modules)\n"
+        "import numpy, scipy\n"
+        "assert (got['numpy'], got['scipy']) == (numpy.__version__, scipy.__version__)"
+    )
+    launch([sys.executable, "-c", code], check=True)

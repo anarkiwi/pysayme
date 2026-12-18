@@ -50,6 +50,20 @@ def test_dist_files_without_record(tmp_path, monkeypatch):
         ("toplib/toplib/sub/m.pyi", "toplib.sub.m"),
         ("toplib/topmod.py", "topmod"),
     }
+    reads = []
+    read = sources.metadata.packages_distributions
+    monkeypatch.setattr(
+        sources.metadata,
+        "packages_distributions",
+        lambda: reads.append(1) or read(),
+    )
+    assert len(sources.dist_files("toplib")) == len(sources.dist_files("toplib")) == 4
+    assert not reads  # the packages of this import path are known
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.syspath_prepend(str(other))
+    assert len(sources.dist_files("toplib")) == len(sources.dist_files("toplib")) == 4
+    assert reads == [1]  # read again for another import path, once
 
 
 @pytest.mark.usefixtures("site")
@@ -127,6 +141,32 @@ def test_index_files_parallel_equals_serial(monkeypatch):
     monkeypatch.setattr(sources, "PARALLEL_MIN_FILES", 2)
     assert key(sources.index_files(entries, "p", jobs=2)) == key(serial)
     assert len(serial[0]) == 27
+
+
+@pytest.mark.usefixtures("site")
+def test_a_project_s_files_are_indexed_and_their_facts_read_in_one_parse(
+    tmp_path, monkeypatch
+):
+    bad = tmp_path / "bad.py"
+    bad.write_text("def (:\n")
+    entries = sources.dist_files("fakelib") * 2 + [(bad, "bad.py", "bad")]
+    kw = {"min_shingles": 4, "progress": False}
+    funcs, consts, _ = sources.index_files(entries, "s", jobs=1, detail=True, **kw)
+    parses = []
+    parse = extract.parse
+    monkeypatch.setattr(
+        extract, "parse", lambda path: parses.append(path) or parse(path)
+    )
+    got = sources.index_project(entries, jobs=1, **kw)
+    assert parses == [e[0] for e in entries]
+    assert got[:2] == (funcs, consts) and funcs and funcs[0].calls is not None
+    assert got[2] == [extract.facts(parse(e[0])) for e in entries[:-1]] + [None]
+    assert any(defs for _, defs in got[2][:-1])
+    monkeypatch.undo()
+    monkeypatch.setattr(sources, "PARALLEL_MIN_FILES", 2)
+    pooled = sources.index_project(entries, jobs=2, **kw)
+    assert pooled[2] == got[2]
+    assert [f.qualname for f in pooled[0]] == [f.qualname for f in funcs]
 
 
 def test_index_file_unparsable(tmp_path):

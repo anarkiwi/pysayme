@@ -1,7 +1,13 @@
 """pytest plugin: one ``pysayme`` test item on full runs of a project whose
 pyproject.toml has a ``[tool.pysayme]`` table, or whenever ``--pysayme`` is given;
 with ``trace = true`` or ``--pysayme-trace``, the run is also traced and gated on
-computation repeated on identical input."""
+computation repeated on identical input.
+
+pytest imports this module in every run of an environment pysayme is installed in, so it
+imports only what its options and `pytest_configure` need; the gate, the tracer and the
+libraries they import are loaded by the hooks of a run that is gated or traced."""
+
+# pylint: disable=import-outside-toplevel
 
 from __future__ import annotations
 
@@ -15,8 +21,7 @@ import warnings
 
 import pytest
 
-from . import config as _config
-from . import gate, runtime, trace
+from .pyproject import has_section
 
 
 def pytest_addoption(parser):
@@ -88,7 +93,7 @@ def pytest_configure(config):
 def _gated(config, pyproject):
     """Whether this run includes the pysayme gate."""
     want = config.option.pysayme
-    return want is True or (want == "auto" and _config.has_section(pyproject))
+    return want is True or (want == "auto" and has_section(pyproject))
 
 
 def _traced(config):
@@ -103,6 +108,8 @@ def _traced(config):
     only = config.option.pysayme_trace_only
     if not (only or _gated(config, pyproject)):
         return None
+    from . import config as _config
+
     try:
         cfg = _config.load_config(pyproject, discover=False)
     except ValueError as err:
@@ -124,6 +131,8 @@ def _xdist_controller(config):
 def _start_trace(config, pyproject):
     """Trace this process, unless it is an xdist controller, which runs no tests;
     the process that saw every test clears the last run's files and judges."""
+    from . import arrays, backend, trace
+
     trace.use(pyproject)
     output = trace.settings()["output"]
     judge = TraceGate(config, pyproject)
@@ -140,8 +149,6 @@ def _start_trace(config, pyproject):
         if trace.settings()["memory"]:
             say(f"arrays facts beside the trace in {os.path.relpath(memory)}")
     if trace.settings()["memory"] and not _xdist_controller(config):
-        from . import arrays, backend  # pylint: disable=import-outside-toplevel
-
         watch = arrays.Watch(arrays.MIN_BYTES)
         config.pluginmanager.register(
             backend.Plugin(memory, watch, arrays.MIN_BYTES), "pysayme-trace-arrays"
@@ -205,6 +212,9 @@ class TraceGate:
     def pytest_sessionfinish(self, session):
         if self.worker:
             return
+        from . import config as _config
+        from . import gate, trace
+
         running = trace.current()
         if running is not None:
             running.dump()
@@ -234,6 +244,8 @@ class TraceGate:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
     def pytest_unconfigure(self):
+        from . import trace
+
         trace.use("pyproject.toml")
 
     def pytest_terminal_summary(self, terminalreporter):
@@ -261,6 +273,8 @@ def share(cfg, workers):
     """Give `cfg` one xdist worker's share of the machine: unless set, `jobs` is
     the CPUs over `workers` and `child-memory` an even share of the memory between
     every worker's children and parents."""
+    from . import runtime
+
     if workers > 1:
         if not cfg.jobs:
             cfg.jobs = max(1, runtime.cpu_total() // workers)
@@ -295,6 +309,9 @@ class GateItem(pytest.Item):
         self.add_marker("pysayme")
 
     def runtest(self):
+        from . import config as _config
+        from . import gate, runtime, trace
+
         behaviour = self.config.option.pysayme_behaviour
         vec = self.config.option.pysayme_vectorize
         cfg = _config.load_config(self.path, behaviour=behaviour, vectorize=vec)
