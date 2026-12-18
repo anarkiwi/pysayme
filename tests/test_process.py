@@ -2,7 +2,7 @@
 
 import pytest
 
-from conftest import collect, plugin_once
+from conftest import collect
 from pysayme import churn, policy, process, runtime
 from pysayme.cli import main
 
@@ -69,11 +69,11 @@ def test_counters_degrade_to_absent(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "PROC", str(tmp_path / "none"))
     monkeypatch.setattr(process, "_mallinfo2", lambda: None)
     counters = process.Counters()
-    counters.before()
-    record = counters.after("t")
+    counters.begin("t")
+    record = counters.end("t")
     assert record["rss_peak"] == record["rss_start"] == record["rss_end"] == "absent"
     assert record["malloc"] == "absent" and record["minor_faults"] >= 0
-    exact = counters.lines("test")[0]["exactness"]
+    exact = counters.records()[0]["exactness"]
     assert (exact["rss_peak"], exact["arena"], exact["faults"]) == (
         "absent",
         "absent",
@@ -84,9 +84,9 @@ def test_counters_degrade_to_absent(monkeypatch, tmp_path):
 
 def test_the_arena_and_the_mark_are_read_where_they_can_be():
     counters = process.Counters()
-    counters.before()
+    counters.begin("t")
     held = bytearray(1 << 16)
-    record = counters.after("t")
+    record = counters.end("t")
     del held
     if counters.mallinfo is not None:  # glibc
         assert set(record["malloc"]) == {
@@ -109,7 +109,7 @@ def test_a_test_run_twice_keeps_the_larger_counts_and_policy_orders(tmp_path):
                     "releasable": 4, "arena_grown": 50}},
     ]  # fmt: skip
     counters = process.Counters()
-    churn.append(out, counters.lines("test") + rows)
+    churn.append(out, counters.records() + rows)
     facts = churn.load(out)
     got = facts.processes["a"]
     assert (got["minor_faults"], got["rss_start"], got["rss_peak"]) == (9, 100, 400)
@@ -127,17 +127,11 @@ def test_the_report_names_arena_and_absent_counters(tmp_path, capsys):
          "malloc": {"arena": 100, "in_use": 60, "free": 40, "mapped": 0,
                     "releasable": 4, "arena_grown": "absent"}},
     ]  # fmt: skip
-    churn.append(out, process.Counters().lines("test") + rows)
+    churn.append(out, process.Counters().records() + rows)
     assert main(["churn", "report", "--process-by", "minor_faults", str(out)]) == 0
     text = capsys.readouterr().out
     assert "  b: resident 0 kB -> 0 kB, high-water absent; 1 minor and 0 major" in text
     assert "malloc arena 0 kB (40.0% free), grown absent" in text
-
-
-def test_the_plugin_writes_once_per_worker(tmp_path):
-    out = tmp_path / "f.jsonl"
-    facts = plugin_once(process.Plugin(str(out)), out)
-    assert set(facts.processes) == {"t::x"}
 
 
 def test_a_policy_file_names_the_process_settings(tmp_path):

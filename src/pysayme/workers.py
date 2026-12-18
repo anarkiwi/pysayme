@@ -1,7 +1,7 @@
 """Worker processes a test starts, followed by their churn backend (docs/efficiency/memory.md).
 
 While a test runs under the tracemalloc, memray, arrays, copies, process or gil backend, the
-processes it starts are measured too: a ``DataLoader``'s workers, a ``multiprocessing``
+processes it starts are followed too: a ``DataLoader``'s workers, a ``multiprocessing``
 pool, a ``ProcessPoolExecutor``, a ``subprocess`` running Python.
 
 - **Spawned** (a new interpreter: the ``spawn`` and ``forkserver`` start methods, a
@@ -33,7 +33,7 @@ import json
 import os
 import sys
 
-from . import __version__, churn, trace
+from . import churn, trace
 
 ENV = "PYSAYME_CHILD"
 #: ``0`` follows no worker process.
@@ -43,8 +43,9 @@ BACKENDS = {
     "tracemalloc": "peak", "memray": "allocs", "arrays": "arrays", "copies": "copies",
     "process": "process", "gil": "gil",
 }  # fmt: skip
-#: backend -> ``collect(spec, held)``: what the backend's module collects in a child, given
-#: the watch a fork inherited (else None): a callable that stops and gives the records.
+#: backend -> ``collect(spec, held, how)``: what the backend's module collects in a child
+#: that started `how` (``spawn`` or ``fork``), given the watch a fork inherited (else None):
+#: a callable that stops and gives the records, or None when it collects nothing there.
 COLLECTORS: dict = {}
 
 #: In a test's process: (the spec a child is given, the backend's watch) while a test runs.
@@ -122,25 +123,22 @@ class _Child:
         self.spec, self.how = spec, how
         _module(spec["backend"])  # its collector registers as it loads
         self.counters = _module("process").Counters()
-        self.counters.before()
-        # memray cannot start a second tracker in a forked child: it follows the fork.
-        forked_memray = how == "fork" and spec["backend"] == "memray"
-        self.collect = (
-            None if forked_memray else COLLECTORS[spec["backend"]](spec, held)
-        )
+        self.counters.begin(spec["test"])
+        self.collect = COLLECTORS[spec["backend"]](spec, held, how)
         self.done = False
 
     def lines(self) -> list[dict]:
+        """The backend's records and this process's ``process`` record; where the backend
+        collected nothing, the process backend's facts of this process."""
         out = self.collect() if self.collect is not None else []
-        record = self.counters.after(self.spec["test"])
+        record = self.counters.end(self.spec["test"])
         record.update(
             pid=os.getpid(), parent=os.getppid(), start=self.how,
             backend=self.spec["backend"],
         )  # fmt: skip
-        if self.spec["backend"] == "process" or not out:
-            out = self.counters.lines(__version__)
-        else:
-            out.append(record)
+        if not out:
+            return self.counters.records()
+        out.append(record)
         return out
 
     def leave(self) -> None:

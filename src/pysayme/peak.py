@@ -51,7 +51,6 @@ from . import (
     naming,
     policy,
     trace,
-    workers,
 )
 from .arraylike import isa
 from .churn import mb
@@ -540,29 +539,22 @@ class Focus:
 # -- the plugin ------------------------------------------------------------------------------
 
 
-class Plugin(backend.Plugin):
-    """The survey (records by function) or a focus, written at the session's end by a
-    process that ran tests: an xdist controller writes nothing, its workers ran them."""
-
-    def __init__(self, path: str, focus: str | None, min_bytes: int, given=None):
-        watch = Focus(focus, given=given) if focus else Survey(min_bytes)
-        super().__init__(path, watch, min_bytes)
-
-
-def _plugin(path: str, min_bytes: int) -> Plugin:
-    """The survey's plugin, or with `FOCUS` set a focus's (`GIVEN`: the input size)."""
-    given = os.environ.get(GIVEN)
-    return Plugin(path, os.environ.get(FOCUS), min_bytes, int(given) if given else None)
+def _watch(min_bytes: int):
+    """The survey, or with `FOCUS` set a focus (`GIVEN`: the input size)."""
+    focus, given = os.environ.get(FOCUS), os.environ.get(GIVEN)
+    if focus:
+        return Focus(focus, given=int(given) if given else None)
+    return Survey(min_bytes)
 
 
 def pytest_configure(config):
-    plugin = churn.configure(config, ENV, MIN_BYTES, _plugin, "pysayme-peak")
-    if plugin is not None and isinstance(plugin.watch, Survey):
-        # A focus measures this process alone.
-        workers.register(config, churn.BACKEND, plugin.path, plugin.floor, plugin.watch)
+    """The survey (records by function) or a focus, written at the session's end. A focus
+    measures this process alone."""
+    followed = None if os.environ.get(FOCUS) else churn.BACKEND
+    backend.configure(config, ENV, MIN_BYTES, _watch, "pysayme-peak", followed)
 
 
-backend.follow(churn.BACKEND, Survey, Survey)
+backend.follow(churn.BACKEND, lambda spec: Survey(spec["floor"]), Survey)
 
 
 # -- judging ---------------------------------------------------------------------------------

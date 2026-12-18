@@ -388,7 +388,7 @@ class _Tracker:
 
 
 @workers.collector(BACKEND)
-def child(spec: dict, held):  # pylint: disable=unused-argument
+def child(spec: dict, held, how: str):  # pylint: disable=unused-argument
     """A spawned worker's tracker. memray cannot start one in a forked worker: the test's
     tracker follows it (`Plugin.fold_forked`)."""
-    return _Tracker(spec)
+    return None if how == "fork" else _Tracker(spec)

@@ -160,7 +160,7 @@ def test_process_counters_are_absent_not_zero(tmp_path):
     path = tmp_path / "p.jsonl"
     churn.append(
         path,
-        process.Counters().lines("t")
+        process.Counters().records()
         + [{"kind": "process", "test": "t", "minor_faults": 1, "major_faults": 0,
             "rss_start": "absent", "rss_end": "absent", "rss_peak": "absent",
             "malloc": "absent"}],

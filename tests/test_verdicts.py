@@ -404,6 +404,6 @@ def test_verdicts_needs_arrays_or_probes_facts(tmp_path, capsys):
     assert main(["churn", "verdicts", str(none)]) == 2
     assert f"no facts in {none}" in capsys.readouterr().err
     other = tmp_path / "gil.jsonl"
-    churn.append(other, gil.Heartbeat(0.02, 0.001).lines("test")[:1])
+    churn.append(other, gil.Heartbeat(0.02, 0.001).records()[:1])
     assert main(["churn", "verdicts", str(other)]) == 2
     assert "no arrays or probes facts in" in capsys.readouterr().err

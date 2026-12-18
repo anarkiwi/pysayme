@@ -14,9 +14,7 @@ import sysconfig
 import threading
 import time
 
-import pytest
-
-from . import __version__, churn, naming, workers
+from . import __version__, backend, churn, naming
 
 ENV = "PYSAYME_GIL"
 BACKEND = "gil"
@@ -200,7 +198,7 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
         self.stall, self.tick, self.sample = stall, tick, sample
         self.names = naming.Names()
         self.enabled = gil_enabled()
-        self.records: list = []
+        self.rows: list = []
         self.test = ""
         self.failed = False
         self.stop_flag = threading.Event()
@@ -385,7 +383,7 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
             _ACTIVE[os.getpid()] = self
             self._start_thread()
 
-    def end(self) -> dict:
+    def end(self, test: str | None = None) -> dict:  # pylint: disable=unused-argument
         """Stop measuring; the test's ``gil`` record, its ``gil_site`` records kept."""
         self.pause()
         _ACTIVE.pop(os.getpid(), None)
@@ -404,21 +402,38 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
         }  # fmt: skip
         for k in (*METRICS, *COUNTS):
             record[k] = self.held[k] if self.enabled else ABSENT
-        self.records.append(record)
-        self.records.extend(self.sites.values())
-        self.records.extend(self.waits.values())
+        self.rows.append(record)
+        self.rows.extend(self.sites.values())
+        self.rows.extend(self.waits.values())
         return record
 
-    def lines(self, tool: str) -> list[dict]:
+    def start(self) -> bool:
+        return True
+
+    def stop(self) -> None:
+        self.pause()
+
+    def fail(self) -> None:
+        """A failed setup, call or teardown marks the test's record ``failed``."""
+        self.failed = True
+
+    def spec(self) -> dict:
+        return {"stall": self.stall, "tick": self.tick, "sample": self.sample}
+
+    def renew(self, test: str) -> None:
+        self.rows = []
+        self.begin(test)
+
+    def records(self) -> list[dict]:
         state = "sampled" if self.enabled else ABSENT
         head = churn.run_header(
-            tool, BACKEND, 0, {}, churn.exactness(dict.fromkeys(METRICS, state)),
+            __version__, BACKEND, 0, {}, churn.exactness(dict.fromkeys(METRICS, state)),
             METRICS, sampler=SAMPLER, threshold=self.stall, tick=self.tick, sample=self.sample,
             switch_interval=sys.getswitchinterval(), gil_enabled=self.enabled,
             free_threaded=free_threaded(),
             python={"version": platform.python_version(), "executable": sys.executable},
         )  # fmt: skip
-        return [head, *self.records]
+        return [head, *self.rows]
 
 
 def _around_fork(step: str):
@@ -437,63 +452,22 @@ os.register_at_fork(
 )
 
 
-class Plugin:
-    """The heartbeat around each test; the facts appended to `path` when the session
-    ends."""
-
-    def __init__(self, path: str, _floor: int = 0):
-        self.path = path
-        self.heartbeat = Heartbeat(*settings())
-
-    @pytest.hookimpl(hookwrapper=True)
-    def pytest_runtest_protocol(
-        self, item, nextitem
-    ):  # pylint: disable=unused-argument
-        self.heartbeat.begin(item.nodeid)
-        try:
-            yield
-        finally:
-            self.heartbeat.end()
-
-    def pytest_runtest_logreport(self, report):
-        """A failed setup, call or teardown marks the test's record ``failed``."""
-        if report.failed:
-            self.heartbeat.failed = True
-
-    def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
-        if self.heartbeat.records:  # not an xdist controller: its workers ran the tests
-            churn.append(self.path, self.heartbeat.lines(__version__))
-
-
 def pytest_configure(config):
-    made = churn.configure(config, ENV, 0, Plugin, "pysayme-gil")
-    if made is not None:
-        stall, tick, sample = settings()
-        workers.register(
-            config, BACKEND, made.path, stall=stall, tick=tick, sample=sample
-        )
+    backend.configure(
+        config, ENV, 0, lambda _: Heartbeat(*settings()), "pysayme-gil", BACKEND
+    )
 
 
-class Worker:
-    """A worker process's heartbeat over its life: `__call__` stops it and gives its
-    records, its ``gil`` record naming its ``pid`` and ``parent``."""
-
-    def __init__(self, spec: dict):
-        self.heartbeat = Heartbeat(
-            spec["stall"], spec["tick"], spec.get("sample", SAMPLE_MS / 1e3)
-        )
-        self.heartbeat.begin(spec["test"])
-
-    def stop(self) -> None:
-        self.heartbeat.pause()
-
-    def __call__(self) -> list[dict]:
-        record = self.heartbeat.end()
-        record.update(pid=os.getpid(), parent=os.getppid())
-        return self.heartbeat.lines(__version__)
+def _worker(spec: dict) -> Heartbeat:
+    """A worker's heartbeat, started afresh over its life: a fork leaves no thread
+    behind."""
+    return Heartbeat(spec["stall"], spec["tick"], spec.get("sample", SAMPLE_MS / 1e3))
 
 
-@workers.collector(BACKEND)
-def child(spec: dict, held):  # pylint: disable=unused-argument
-    """A worker's heartbeat, started afresh: a fork leaves no thread behind."""
-    return Worker(spec)
+def _worker_records(beat: Heartbeat) -> list[dict]:
+    """A worker's records, its ``gil`` record naming its ``pid`` and ``parent``."""
+    beat.end().update(pid=os.getpid(), parent=os.getppid())
+    return beat.records()
+
+
+backend.follow(BACKEND, _worker, records=_worker_records)

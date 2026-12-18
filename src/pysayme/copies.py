@@ -356,15 +356,8 @@ class Watch(trace.Tool):
         return self.facts.records(__version__) + self.guard.lines()
 
 
-class Plugin(backend.Plugin):
-    """Copies watched from the session's start; the facts written at its end."""
-
-    def __init__(self, path: str, _floor: int = 0):
-        super().__init__(path, Watch())
-
-
 def pytest_configure(config):
     backend.configure(config, ENV, 0, lambda _: Watch(), "pysayme-copies", BACKEND)
 
 
-backend.follow(BACKEND, Watch, lambda _: Watch())
+backend.follow(BACKEND, lambda _: Watch(), Watch)

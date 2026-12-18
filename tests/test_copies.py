@@ -168,26 +168,16 @@ def test_the_watch_holds_its_own_tool_id(here):
     assert len(got) == 7 and watch.tool is None
 
 
-def test_two_processes_merge_and_the_plugin_writes_once(tmp_path):
+def test_two_processes_merge(tmp_path):
     out = tmp_path / "f.jsonl"
-    plugin = copies.Plugin(str(out))
-    plugin.pytest_sessionfinish(None)  # an xdist controller ran no test
-    assert not out.exists()
-
-    class Item:  # pylint: disable=too-few-public-methods
-        """A test, as the plugin's hooks see it."""
-
-        nodeid = "t::x"
-
     for _ in range(2):
-        plugin = copies.Plugin(str(out))
-        plugin.pytest_sessionstart(None)
-        plugin.pytest_runtest_setup(Item())
-        plugin.watch.facts.add(
-            ("p.py:3#ab", "p.py:f", "numpy.copy", "<f8", "<f8"), 4096
-        )
-        plugin.watch.facts.add(("p.py:3#ab", "p.py:f", "numpy.copy", "<f8", "<f8"), 10)
-        plugin.pytest_sessionfinish(None)
+        watch = copies.Watch()
+        assert watch.start()
+        watch.begin("t::x")
+        watch.facts.add(("p.py:3#ab", "p.py:f", "numpy.copy", "<f8", "<f8"), 4096)
+        watch.facts.add(("p.py:3#ab", "p.py:f", "numpy.copy", "<f8", "<f8"), 10)
+        watch.stop()
+        churn.append(out, watch.records())
     assert not tracemalloc.is_tracing()  # the watch stopped what it started
     facts = churn.load(out)
     assert len(facts.copies) == 1

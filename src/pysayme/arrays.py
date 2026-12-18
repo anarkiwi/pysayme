@@ -3,7 +3,7 @@
 ``PYSAYME_ARRAYS=<facts>`` and ``-p pysayme.arrays`` watch each return of a project function
 on the main thread (``sys.monitoring`` ``PY_RETURN``; tests' own functions and generators
 are left out). An array of at least `MIN_BYTES`, returned bare (position -1) or as a tuple
-member (its index), is measured:
+member (its index), is noted:
 
 - its bytes and dtype, and whether its dtype is one of the arrays the call was handed
   (``inherited``: then the width is the caller's, not the function's choice);
@@ -631,15 +631,8 @@ class Watch(trace.Tool):
             return self.facts.lines(__version__)
 
 
-class Plugin(backend.Plugin):
-    """The watch over the session; the facts appended to `path` when it ends."""
-
-    def __init__(self, path: str, floor: int = MIN_BYTES):
-        super().__init__(path, Watch(floor), floor)
-
-
 def pytest_configure(config):
     backend.configure(config, ENV, MIN_BYTES, Watch, "pysayme-arrays", BACKEND)
 
 
-backend.follow(BACKEND, Watch, Watch)
+backend.follow(BACKEND, lambda spec: Watch(spec["floor"]), Watch)
