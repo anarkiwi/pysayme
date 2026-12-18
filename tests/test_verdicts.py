@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from pysayme import arrays, churn, gate, policy, probes
+from pysayme import arrays, churn, gate, gil, policy, probes
 from pysayme.cli import main
 from pysayme.config import Config
 
@@ -308,7 +308,7 @@ def test_the_report_prints_the_findings_and_notes(tmp_path, capsys, rows):
     rules.write_text(f"notes-top = {rows}\nmemory-min-bytes = 4096\n")
     assert main(["churn", "report", "--policy", str(rules), str(out)]) == 0
     text = capsys.readouterr().out
-    assert "pysayme: 1 findings a gate fails on (gate.check_facts;" in text
+    assert "pysayme: 1 findings a gate fails on (pysayme churn verdicts;" in text
     assert "  p.py:levels returns float64 arrays whose values fit float32" in text
     assert "[narrow:p.py:levels -> float64:float32]" in text
     assert "1 narrowings left out" in text
@@ -334,3 +334,76 @@ def test_a_policy_file_names_the_verdict_settings(tmp_path):
     path.write_text("narrow-sizes = 1\n")
     with pytest.raises(ValueError, match="narrow-sizes = 1: at least 2"):
         policy.read_policy(path)
+
+
+LEVELS = "narrow:p.py:levels -> float64:float32"
+
+
+def _verdicts(tmp_path, capsys, allow, *options):
+    """``pysayme churn verdicts`` of an arrays run with one finding (`LEVELS`), under a
+    pyproject whose allowlist is `allow`: (exit code, stdout, stderr)."""
+    rec = _recorder()
+    rec.add("p.py:levels", (np.arange(1 << 14) % 4) * 0.25)
+    rec.add("p.py:grid", np.arange(4096) * 0.5)
+    facts = tmp_path / "f.jsonl"
+    churn.append(facts, rec.lines("test"))
+    config = tmp_path / "pyproject.toml"
+    entries = "".join(f'"{k}" = "{v}"\n' for k, v in allow.items())
+    config.write_text("[tool.pysayme.allow]\n" + entries)
+    code = main(["churn", "verdicts", "--config", str(config), *options, str(facts)])
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+def test_verdicts_fails_on_a_new_finding_with_its_key_and_how_to_allow_it(
+    tmp_path, capsys
+):
+    code, out, _ = _verdicts(tmp_path, capsys, {})
+    assert code == 1
+    assert "p.py:levels returns float64 arrays whose values fit float32" in out
+    assert f"[{LEVELS}]" in out
+    assert "add its key (in brackets) to\n[tool.pysayme.allow]" in out
+    assert "p.py:grid float64:float32: many distinct values" in out
+
+
+def test_verdicts_passes_an_allowlisted_finding_and_lists_it_with_all(tmp_path, capsys):
+    allow = {LEVELS: "levels are the file format"}
+    code, out, _ = _verdicts(tmp_path, capsys, allow)
+    assert code == 0 and LEVELS not in out and "tool.pysayme.allow" not in out
+    code, out, _ = _verdicts(tmp_path, capsys, allow, "--all")
+    assert code == 0 and f"[{LEVELS}]" in out
+
+
+@pytest.mark.parametrize(
+    "allow, says",
+    [
+        (
+            {LEVELS: "the format", "retain:p.py:gone": "old"},
+            "remove from [tool.pysayme.allow], they no longer match:\n"
+            "  retain:p.py:gone",
+        ),
+        ({LEVELS: ""}, f"[tool.pysayme.allow] entries need a reason:\n  {LEVELS}"),
+    ],
+)
+def test_verdicts_fails_on_a_stale_or_unreasoned_entry(tmp_path, capsys, allow, says):
+    code, out, _ = _verdicts(tmp_path, capsys, allow)
+    assert code == 1 and says in out
+
+
+def test_a_policy_file_flips_a_verdict(tmp_path, capsys):
+    rules = tmp_path / "p.toml"
+    rules.write_text(f"alphabet-reuse = {1 << 13}\n")
+    assert _verdicts(tmp_path, capsys, {})[0] == 1
+    code, out, _ = _verdicts(tmp_path, capsys, {}, "--policy", str(rules))
+    assert code == 0 and LEVELS not in out
+
+
+def test_verdicts_needs_arrays_or_probes_facts(tmp_path, capsys):
+    none = tmp_path / "none.jsonl"
+    none.write_text("")
+    assert main(["churn", "verdicts", str(none)]) == 2
+    assert f"no facts in {none}" in capsys.readouterr().err
+    other = tmp_path / "gil.jsonl"
+    churn.append(other, gil.Heartbeat(0.02, 0.001).lines("test")[:1])
+    assert main(["churn", "verdicts", str(other)]) == 2
+    assert "no arrays or probes facts in" in capsys.readouterr().err

@@ -40,6 +40,7 @@ have no reason.
 | `pysayme check` | duplicates (`--vectorize`, `--trace`, `--behaviour` add more) | yes | the gate outside pytest |
 | `pysayme vectorize` | efficiency | yes | loops numpy replaces |
 | `pysayme churn gate A B` | efficiency | yes | memory regression between two runs |
+| `pysayme churn verdicts F` | efficiency | yes | new memory findings against the allowlist |
 | `pysayme rank` | duplicates | no | look-alikes written in another shape |
 | `pysayme advise` | efficiency | no | loops worth vectorizing, parallelizing or JIT-compiling |
 | `pysayme peak` | efficiency | no | calls ranked by peak memory |

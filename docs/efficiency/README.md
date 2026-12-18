@@ -31,7 +31,8 @@ belong in CI and which to run by hand.
   writes facts (memray churn, returned arrays, probes, process counters, copies); the
   policy ranks them. Cost depends on the backend, from low (memray) to a fork per probe.
 - **Verdict keys** (`narrow:`, `replica:`, `broadcast:`, `retain:`, `void:`,
-  `partial:`): `gate.check_facts` fails on new ones against the allowlist, from Python.
+  `partial:`): **`pysayme churn verdicts F`** fails on new ones against the allowlist,
+  and on stale entries.
 - `trace-memory = true` runs the arrays backend in the same pytest run as the trace
   gate, writing facts beside the trace.
 - Detail: [memory.md](memory.md).
