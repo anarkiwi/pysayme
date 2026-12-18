@@ -298,6 +298,8 @@ def _gil_notes(facts, rules):
         if r["source"]:
             print(f"    {r['source']}")
     _gil_wait_notes(facts, rules, [h["sample"] for h in heads if "sample" in h])
+    if facts.gils and facts.gil_free:
+        _gil_cost_notes(facts, rules, heads)
 
 
 def _gil_wait_notes(facts, rules, samples):
@@ -331,6 +333,43 @@ def _gil_wait_notes(facts, rules, samples):
         )
         if r["source"]:
             print(f"    {r['source']}")
+
+
+def _interpreters(heads, free: bool) -> str:
+    """The Pythons (version and executable) of the gil backend's headers of a
+    free-threaded build (`free`) or not."""
+    seen = sorted(
+        {f"{h['python']['version']} at {h['python']['executable']}"
+         for h in heads if "python" in h and bool(h.get("free_threaded")) == free}
+    )  # fmt: skip
+    return ", ".join(seen) or "unrecorded"
+
+
+def _gil_cost_notes(facts, rules, heads):
+    """Each test's wall time with the GIL and on a free-threaded build without it."""
+    rows, apart = policy.gil_cost(facts, rules)
+    print(
+        f"\npysayme: what the GIL costs: the {len(rows)} tests that saved the most wall "
+        f"time without it (with: {_interpreters(heads, False)}; without: "
+        f"{_interpreters(heads, True)}):"
+    )
+    for r in rows:
+        ratio = "-" if r["ratio"] is None else f"{r['ratio']:.2f}x"
+        waiting = ""
+        if churn.number(r["gil_waiting"]) is not None:
+            share = r["serialized"] / r["with_gil"] if r["with_gil"] > 0 else None
+            waiting = (
+                f"; with it, {ms(r['gil_waiting'])} waiting for it, serialized "
+                f"{_share(share)} of the time"
+            )
+        print(
+            f"  {r['test']}: {ms(r['with_gil'])} with the GIL, {ms(r['without'])} "
+            f"without ({ratio}, {ms(r['saved'])} saved){waiting}"
+        )
+    if apart:
+        print(f"\npysayme: {len(apart)} tests not compared:")
+        for r in apart[: rules.gil_top or None]:
+            print(f"  {r['test']}: {r['why']}")
 
 
 def peak_notes(facts, rules):

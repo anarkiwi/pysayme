@@ -446,9 +446,10 @@ class Facts:
     and the process backend's `processes` (node id -> its counters), and `workers` (the
     ``process`` records of the worker processes tests started, any backend), and the copies
     backend's `copies` ((line, function, callable, from, to) -> calls and bytes), the gil
-    backend's `gils` (node id -> its ``gil`` record), `gil_sites` and `gil_waits` ((line,
-    node id) -> its ``gil_site`` or ``gil_wait_site`` record) and `gil_workers` (the
-    worker processes' ``gil`` records), and
+    backend's `gils` (node id -> its ``gil`` record) and `gil_free` (the same, from a
+    free-threaded build), `gil_sites` and `gil_waits` ((line, node id) -> its ``gil_site``
+    or ``gil_wait_site`` record) and `gil_workers` (the worker processes' ``gil``
+    records), and
     what ``churn collect --repeat`` measured of run-to-run noise: `noise` ((key, metric)
     -> its spread) and `noise_runs` (the most runs it was measured over; 0: never).
     """
@@ -472,6 +473,7 @@ class Facts:
         self.copies: dict = {}
         self.kernels: dict = {}
         self.gils: dict = {}
+        self.gil_free: dict = {}
         self.gil_sites: dict = {}
         self.gil_waits: dict = {}
         self.gil_workers: list = []
@@ -641,12 +643,17 @@ class Facts:
         _per_test(record, self.processes, self.workers, PROCESS_COUNTS)
 
     def _gil(self, record: dict) -> None:
-        """The same test in two runs keeps the larger of each count, its ``parallelism``
-        the merged ``cpu`` over the merged ``wall``; a worker process's record (it names
-        its `parent`) is kept apart, in `gil_workers`."""
-        _per_test(record, self.gils, self.gil_workers, GIL_COUNTS)
-        got = self.gils.get(record["test"])
-        if got is not None and number(got.get("cpu")) is not None and got["wall"] > 0:
+        """The same test in two runs keeps the larger of each count, ``failed`` if either
+        failed, ``parallelism`` from the merged ``cpu`` and ``wall``. A free-threaded
+        build's record goes in `gil_free`, a worker process's (it names its `parent`) in
+        `gil_workers`."""
+        tests = self.gil_free if record.get("free_threaded") else self.gils
+        _per_test(record, tests, self.gil_workers, GIL_COUNTS)
+        got = tests.get(record["test"])
+        if got is None or "parent" in record:
+            return
+        got["failed"] = bool(got.get("failed") or record.get("failed"))
+        if number(got.get("cpu")) is not None and got["wall"] > 0:
             got["parallelism"] = got["cpu"] / got["wall"]
 
     def _gil_site(self, record: dict) -> None:

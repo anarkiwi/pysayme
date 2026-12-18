@@ -135,14 +135,16 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   `--append` it starts the file afresh. `--native` records native stacks (memray);
   `--keep-captures DIR` keeps memray's capture files. The worker processes tests start
   write facts too ([Worker processes](#worker-processes)); `--no-children` (or
-  `PYSAYME_CHILDREN=0`) measures the test processes alone.
+  `PYSAYME_CHILDREN=0`) measures the test processes alone. `--python` runs the gil
+  backend's tests under another interpreter ([What the GIL costs](#what-the-gil-costs)).
 - **`churn report`** applies the policy to facts files, merged. It prints the peak
   sections if `tracemalloc` facts are present, the churn sections if memray facts are,
   the returned-array sections if `arrays` facts are, the probe sections if `probes`
   facts are, the tests' process counters if `process` facts are (joined by test id with
   memray's `test` records where both were loaded), the copy sections if `copies`
   facts are (joined by line key with memray's `site` records), and the GIL stall
-  and wait sections if `gil` facts are.
+  and wait sections if `gil` facts are, with what the GIL costs where a free-threaded
+  run's `gil` facts are loaded beside a GIL run's.
 
 - **`churn collect --repeat N`** runs the tests N times. It keeps the first run's facts and
   adds the spread of every measure over all N: a noise estimate for `churn diff`.
@@ -163,7 +165,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 
 | Record | Backend | Holds |
 |---|---|---|
-| `run` | both | schema version, tool version, Python, numpy and SciPy versions, backend, recording floor, caps, and each metric's exactness |
+| `run` | both | schema version, tool version, Python, numpy and SciPy versions, backend, recording floor, caps, and each metric's exactness; the gil backend's adds `threshold`, `tick`, `sample`, `switch_interval`, `gil_enabled`, `free_threaded` and `python` (`version`, `executable`) |
 | `function` | `tracemalloc` | one function in one process: calls over the floor, call records dropped by the caps, and per input-size bucket (powers of two) a histogram of `excess`, `over`, `kept`, `input` and `result` |
 | `call` | `tracemalloc` | one call over the floor: `test`, `excess`, `over`, `given`, `made`, `kept`, `within`, `imported`, `first_at_size`, and for a first call `later` |
 | `totals` | `tracemalloc` | one function in one process, over every call: calls, input bytes, excess |
@@ -179,7 +181,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
 | `process` (worker) | `tracemalloc`, memray, `arrays`, `copies`, `process`, `gil` | one worker process a test started: the test's id (`test`), its `pid`, its `parent` pid, how it started (`start`: `spawn` or `fork`), the `backend`, and the counters above over its life |
 | `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), the eight tests with the most bytes, `direction` (`same`, `h2d`, `d2h` or `d2d`) and, for torch's calls, `bytes_from: "shape"` |
-| `gil` | `gil` | one test: its `wall` time, the process's CPU over it (`cpu`, native threads included) and `parallelism` (`cpu / wall`), the heartbeat's `ticks`, the most other `threads` alive at once, the holds (`stalls`), their total (`stalled`) and longest (`max_stall`), the stalls two or more threads ran through (`contended`, `contended_stalled`), the thread `samples`, the Python threads' CPU (`python_cpu`), their thread-seconds `running`, `queued` for a CPU, `parked` and `gil_waiting`, the wall time of samples that ran one thread at a time while two or more wanted to (`serialized`), times in seconds, `switch_interval`, `gil_enabled` and `free_threaded`; with the GIL disabled every count but `wall`, `cpu` and `parallelism` is `absent`. A worker process's adds its `pid` and `parent` |
+| `gil` | `gil` | one test: its `wall` time, the process's CPU over it (`cpu`, native threads included) and `parallelism` (`cpu / wall`), the heartbeat's `ticks`, the most other `threads` alive at once, the holds (`stalls`), their total (`stalled`) and longest (`max_stall`), the stalls two or more threads ran through (`contended`, `contended_stalled`), the thread `samples`, the Python threads' CPU (`python_cpu`), their thread-seconds `running`, `queued` for a CPU, `parked` and `gil_waiting`, the wall time of samples that ran one thread at a time while two or more wanted to (`serialized`), times in seconds, `switch_interval`, `gil_enabled`, `free_threaded`, and whether a phase `failed`; with the GIL disabled every count but `wall`, `cpu` and `parallelism` is `absent`. A worker process's adds its `pid` and `parent` |
 | `gil_site` | `gil` | one line key (as `site` names it) and test a hold was charged to: its `source` line, whether it is `project` code, the holds (`count`), their total (`stalled`) and longest (`max_stall`) |
 | `gil_wait_site` | `gil` | one line key and test threads waited for the GIL on: its `source` line, whether it is `project` code, the `samples` that found a thread waiting there, and the thread-seconds they waited (`waited`) |
 | `retain` | `arrays` | one function and the place in its return (`where`) of views of a larger buffer: calls, the largest buffer (`root`) and its view's bytes (`view`), the checks that found only such views holding it (`held`), the bytes they kept alive for nothing (`drag`), the largest buffer-to-views ratio confirmed, and the test of the last |
@@ -532,9 +534,60 @@ Limits of the samples:
   outside the standard library's waits, a C library's mutex) look the same: both are
   counted as waiting. A thread in a C call that releases the GIL and blocks is parked only
   when its syscall or frame says so.
-- A thread that ended between two samples loses its last part-sample.
+- A thread that ended between two samples loses its last part-sample. Under heavy
+  contention samples are long, so short-lived threads' `running` and `gil_waiting` are
+  lower bounds: compare `running` with `python_cpu` to see how much was lost.
 - An unbiased sampler that reads each thread's state from outside the process (`py-spy
   --gil --idle`, which needs `ptrace`) is not built.
+
+### What the GIL costs
+
+Run the same tests twice with the gil backend: once with the GIL, once on a free-threaded
+build without it. `churn report` given both files, in either order, prints each test's
+wall time in each.
+
+```bash
+pysayme churn collect --backend gil --python 3.14 --facts gil.jsonl -- tests
+pysayme churn collect --backend gil --python 3.14t --facts nogil.jsonl -- tests
+pysayme churn report gil.jsonl nogil.jsonl
+```
+
+`--python` takes a version or a path:
+- **A version** uv provides (`3.14t`, `3.14`; uv must be on `PATH`, or the run stops and
+  says how to install it). Its environment is `.pysayme/venv-<version>` under the
+  directory of the project's `pyproject.toml` (keep `.pysayme/` out of version control),
+  made with `uv venv --python <version>`. Into it go the project, editable, with every
+  extra its `[project]` table names (`uv pip install -e '.[a,b]'`; nothing when it has no
+  `[project]` table, so the tests import it from the working directory), and pysayme's
+  own requirements. pysayme runs from its own source, put first on `PYTHONPATH`. A
+  marker written after a complete install lets later runs reuse the environment; delete
+  the directory to rebuild it. uv's own output shows the progress of each step.
+- **A path** to an interpreter is used as it is; nothing is installed.
+
+The comparison is the same Python version, with and without a GIL, when both sides are
+given `--python` (`3.14` and `3.14t`). Each file's header names its Python (`python`:
+`version` and `executable`) and whether it is a free-threaded build (`free_threaded`).
+
+The GIL is not forced off: a free-threaded build runs without it until an extension module
+that does not declare free-threaded support is imported, which turns it back on. Each
+`gil` record reads `gil_enabled` at its test's start and end, so a test that ran with the
+GIL turned back on says so. To force it off whatever is imported, at your own risk, set
+`PYTHON_GIL=0` in the environment of `churn collect`; the run inherits it.
+
+The loader keeps a free-threaded build's `gil` records apart (`Facts.gil_free`), so the
+two runs' records of one test are not merged; `policy.gil_cost(facts, rules)` joins them
+by test id. The report's section ("what the GIL costs") ranks the `gil-top` tests by wall
+time saved without the GIL: each with its time in both, their ratio, and, from the GIL
+run, the thread time spent waiting for it and the serialized share. Tests that ran in one
+run only, failed in either, or ran with the GIL turned back on are listed apart with why.
+The stall and wait sections read the GIL run's records alone. It is advice: no gate reads
+it.
+
+Limits:
+- Wall time includes everything a test does; a test that waits on I/O or sleeps saves
+  nothing, and one that runs a single thread can run slower without the GIL.
+- Each side is one run. Run-to-run noise (`--repeat`) is not used by this comparison.
+- A free-threaded build needs every compiled dependency built for it (`cp314t` wheels).
 
 ### How the copies backend sees a copy
 
@@ -795,6 +848,9 @@ Each is printed with memray's volume and peak for the same test, where loaded.
 The copies rule names the `copies-top` project lines whose copies and conversions left
 the most bytes held over the run, at least `copies-min-bytes`, each with its three largest
 callable and dtype pairs and memray's volume at the line where loaded.
+
+The cost of the GIL (`gil_cost`, [What the GIL costs](#what-the-gil-costs)) ranks the
+`gil-top` tests by wall time saved without the GIL.
 
 The GIL rules name the `gil-top` tests and the `gil-top` lines with the most time held,
 at least `gil-min-ms`, longest first. A line is ranked over every test, with the test that

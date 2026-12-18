@@ -52,6 +52,9 @@ The rules:
   time stalled on a held GIL, at least `gil-min-ms` of it; and the `gil-top` tests and
   lines with the most thread time waiting for the GIL, at least `gil-min-ms` of it.
   Advice only.
+- **What the GIL costs** (`gil_cost`, the gil backend's facts of a GIL run and a
+  free-threaded run of the same tests): the `gil-top` tests by wall time saved without
+  the GIL. Advice only.
 - **Regressions** (`regressions`, over `churn.diff`'s ``delta`` rows): a measure that grew,
   outside the run-to-run noise (where the facts record one) by at least `gate-ratio` times
   (a measure new in the later run, or 0 before, counts as grown by any ratio) and by at
@@ -477,6 +480,44 @@ def gil_wait_sites(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
     """The lines threads waited for the GIL on most, at least `policy.gil_min_ms` over
     every test, the longest first, as `churn.Facts.gil_wait_lines` gives them."""
     return _longest(facts.gil_wait_lines(), "line", "waited", policy)
+
+
+def gil_cost(facts: churn.Facts, policy: Policy = Policy()) -> tuple:
+    """``(rows, apart)``: per test run with the GIL (`churn.Facts.gils`) and without it
+    (`churn.Facts.gil_free`), its wall time in each, their ``ratio`` and the time
+    ``saved``, most saved first, `policy.gil_top` of them; the tests left out, and why.
+    """
+    rows, apart = [], []
+    for test in sorted(set(facts.gils) | set(facts.gil_free)):
+        held, free = facts.gils.get(test), facts.gil_free.get(test)
+        why = _not_compared(held, free)
+        if why:
+            apart.append({"test": test, "why": why})
+            continue
+        rows.append(
+            {"test": test, "with_gil": held["wall"], "without": free["wall"],
+             "ratio": held["wall"] / free["wall"] if free["wall"] > 0 else None,
+             "saved": held["wall"] - free["wall"], "gil_waiting": held.get("gil_waiting"),
+             "serialized": held.get("serialized"), "parallelism": held.get("parallelism"),
+             "parallelism_free": free.get("parallelism")}
+        )  # fmt: skip
+    rows.sort(key=lambda r: (-r["saved"], r["test"]))
+    return _top(rows, policy.gil_top), apart
+
+
+def _not_compared(held, free) -> str:
+    """Why a test's ``gil`` records with the GIL (`held`) and from a free-threaded build
+    (`free`) cannot be compared; ``""`` when they can."""
+    if held is None:
+        return "ran without the GIL only"
+    if free is None:
+        return "ran with the GIL only"
+    failed = [w for w, one in (("with", held), ("without", free)) if one.get("failed")]
+    if failed:
+        return f"failed {' and '.join(failed)} the GIL"
+    if free.get("gil_enabled"):
+        return "the GIL was enabled on the free-threaded build (an extension without support)"
+    return ""
 
 
 def _measured(facts: churn.Facts, metric: str) -> list[dict]:

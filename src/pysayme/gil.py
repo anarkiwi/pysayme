@@ -139,6 +139,7 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
         self.enabled = gil_enabled()
         self.records: list = []
         self.test = ""
+        self.failed = False
         self.stop_flag = threading.Event()
         self.thread: threading.Thread | None = None
         self.start_time = self.start_cpu = 0.0
@@ -321,7 +322,7 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
 
     def begin(self, test: str) -> None:
         """Measure for `test` from now on."""
-        self.test = test
+        self.test, self.failed = test, False
         self.sites, self.waits, self.sched, self.first, self.last = {}, {}, {}, {}, {}
         self.held = {
             "ticks": 0,
@@ -354,6 +355,7 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
             "parallelism": cpu / wall if wall > 0 else 0.0,
             "switch_interval": sys.getswitchinterval(),
             "gil_enabled": self.enabled or gil_enabled(), "free_threaded": free_threaded(),
+            "failed": self.failed,
         }  # fmt: skip
         for k in (*METRICS, *COUNTS):
             record[k] = self.held[k] if self.enabled else ABSENT
@@ -368,6 +370,8 @@ class Heartbeat:  # pylint: disable=too-many-instance-attributes
             tool, BACKEND, 0, {}, churn.exactness(dict.fromkeys(METRICS, state)),
             METRICS, threshold=self.stall, tick=self.tick, sample=self.sample,
             switch_interval=sys.getswitchinterval(), gil_enabled=self.enabled,
+            free_threaded=free_threaded(),
+            python={"version": platform.python_version(), "executable": sys.executable},
         )  # fmt: skip
         return [head, *self.records]
 
@@ -405,6 +409,11 @@ class Plugin:
             yield
         finally:
             self.heartbeat.end()
+
+    def pytest_runtest_logreport(self, report):
+        """A failed setup, call or teardown marks the test's record ``failed``."""
+        if report.failed:
+            self.heartbeat.failed = True
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         if self.heartbeat.records:  # not an xdist controller: its workers ran the tests
