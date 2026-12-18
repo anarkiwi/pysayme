@@ -14,8 +14,8 @@ they find.
 - **Peak** is the most a call held at once, above what was held when it started. It
   decides whether the work fits.
 - **Churn** is what a call allocated and freed on its way, the peak included. It decides
-  allocator and page-fault traffic. A line that peaks at 58 MB can allocate 381 MB over a
-  run.
+  allocator and page-fault traffic. A line that holds little at once can allocate many
+  times that over a run.
 
 Each has its own backend, and both write to the same facts file. A third backend,
 `arrays`, measures what project functions return: how wide their arrays are for the values
@@ -32,7 +32,9 @@ dtypes they converted between, by the project line that made them.
 | `lifetime` | absent | exact (frees are matched by address) |
 | `outlived`, `mapped` | absent | exact |
 | per test | yes | yes |
-| overhead | about +80% | +30% on two test files; within noise on 1 563 tests |
+| overhead | about 2x | low |
+
+Measured overheads are in [validation.md](validation.md#memory-instruments).
 
 Each file's header says, for every metric, whether its backend measures it (`exact`),
 measures part of it (`sampled`, `bounded`, `per test`), or cannot see it (`absent`).
@@ -44,14 +46,14 @@ fails a build: the policy (`churn report`, `churn gate`) and the trace gate judg
 
 | Instrument | Entry point | Records | Overhead | Where it is described |
 |---|---|---|---|---|
-| peak survey (`tracemalloc`) | `pysayme peak`; `churn collect --backend tracemalloc` | `function`, `call`, `totals`, `tracemalloc` | about +80%; 6.1x on a suite whose accessors run per attribute lookup | [How the `tracemalloc` survey measures](#how-the-tracemalloc-survey-measures) |
+| peak survey (`tracemalloc`) | `pysayme peak`; `churn collect --backend tracemalloc` | `function`, `call`, `totals`, `tracemalloc` | about 2x; grows with project calls and the arrays they are handed | [How the `tracemalloc` survey measures](#how-the-tracemalloc-survey-measures) |
 | peak focus | `pysayme peak` (one rerun per ranked call; `--no-focus` skips) | the lines live at the call's peak, printed | one test rerun per ranked call, a snapshot at each new high | [Commands](#commands) |
-| memray | `churn collect --backend memray` (`pysayme[churn]`) | `site`, `volume`, `test` | +30% to within noise | [How the memray backend attributes](#how-the-memray-backend-attributes) |
-| arrays | `churn collect --backend arrays`; `trace-memory = true` | `array`, `replica`, `retain`, `kernel` | 1.6x on tactira-torchsig's datasets tests | [How the arrays backend measures](#how-the-arrays-backend-measures), [Arrays beside a trace](#arrays-beside-a-trace-trace-memory) |
+| memray | `churn collect --backend memray` (`pysayme[churn]`) | `site`, `volume`, `test` | low | [How the memray backend attributes](#how-the-memray-backend-attributes) |
+| arrays | `churn collect --backend arrays`; `trace-memory = true` | `array`, `replica`, `retain`, `kernel` | about 2x | [How the arrays backend measures](#how-the-arrays-backend-measures), [Arrays beside a trace](#arrays-beside-a-trace-trace-memory) |
 | probes | `churn collect --backend probes` | `probe`, `probe_skip` | each test forked once observed and once per change; 120 s alarm a child | [How the probes backend changes arrays](#how-the-probes-backend-changes-arrays) |
-| process counters | `churn collect --backend process` | `process` (with `children_*`) | 1.7x on tactira-torchsig's datasets tests | [How the process backend counts](#how-the-process-backend-counts) |
-| copies | `churn collect --backend copies` | `copy`, `tracemalloc` | 2.7x on tactira-torchsig's `test_lora.py` | [How the copies backend sees a copy](#how-the-copies-backend-sees-a-copy) |
-| worker processes | every backend above but probes; `--no-children` turns it off | each worker's records and a `process` record with its `parent` | about 1 s of imports per spawned interpreter, then its backend's | [Worker processes](#worker-processes) |
+| process counters | `churn collect --backend process` | `process` (with `children_*`) | about 2x | [How the process backend counts](#how-the-process-backend-counts) |
+| copies | `churn collect --backend copies` | `copy`, `tracemalloc` | 2x to 3x | [How the copies backend sees a copy](#how-the-copies-backend-sees-a-copy) |
+| worker processes | every backend above but probes; `--no-children` turns it off | each worker's records and a `process` record with its `parent` | pysayme's imports per spawned interpreter, then its backend's | [Worker processes](#worker-processes) |
 | run-to-run noise | `churn collect --repeat N` | `noise`, `noise_run` | N runs | [Comparing runs](#comparing-runs) |
 | deltas | `churn diff A B` | one JSON line per changed measure | none: reads two files | [Comparing runs](#comparing-runs) |
 | XLA coverage check | `pysayme peak --floor` | printed under each ranked call | imports the ranked functions' modules; runs none of them | [The XLA coverage check](#the-xla-coverage-check-peak---floor) |
@@ -506,8 +508,9 @@ Limits:
   `os._exit` itself writes nothing.
 - A persistent worker (`persistent_workers=True`, a pool kept by a fixture) is scoped to
   the test that started it, though it works for later tests too.
-- Every spawned Python interpreter imports pysayme and its backend first, which adds about
-  a second to each. A worker whose interpreter cannot import pysayme runs unmeasured.
+- Every spawned Python interpreter imports pysayme and its backend first, which adds
+  their import time to each. A worker whose interpreter cannot import pysayme runs
+  unmeasured.
 - The arrays, copies and survey watches see the worker's main thread only, as in the test
   process.
 - memray prints `Invalid record type` for a forked child's capture cut off by the end of
@@ -699,9 +702,8 @@ These are advice: `churn report` exits 0 whatever they find.
 ### Verdicts: findings a gate fails on
 
 `policy.verdict(facts, rules)` turns the arrays and probes backends' facts into findings
-keyed for `[tool.pysayme.allow]`, as `pysayme memory` and `sensitivity` judged them in the
-prototype. It returns `(found, occurred, notes)`: key to message, every key that held at
-any size, and the advice. `gate.check_facts(cfg, facts)` judges them against the
+keyed for `[tool.pysayme.allow]`. It returns `(found, occurred, notes)`: key to message,
+every key that held at any size, and the advice. `gate.check_facts(cfg, facts)` judges them against the
 allowlist: a new key fails, and an entry is stale when its key held nowhere in the facts.
 Only the keys of the backends loaded are judged, so a `void:` entry is not stale in a run
 that had no probes. `churn report` prints them after the advice.
@@ -719,87 +721,30 @@ The notes name the narrowings left unproved, and why; constant arrays; a functio
 replicas of its own live returns; views of a large buffer never found alone; the
 `precision:` advice; and the tests two observed runs disagreed on.
 
-An integer narrowing (to bool too) is a finding when its range is fixed, as the prototype
-judged it: the largest magnitude at the largest element count in `ranges` is no larger
-than at the smallest, over at least `narrow-sizes` counts (at least 2). An index or a
-count, which grows with its input, stays a note ("range grows with size"). When
-`ranges_dropped` is not 0, the largest magnitude of the overall `min` and `max` must
-also be no larger than some kept count's, or a return past the cap grew it ("range grows
-past the sizes kept"). Facts
+An integer narrowing (to bool too) is a finding when its range is fixed: the largest
+magnitude at the largest element count in `ranges` is no larger than at the smallest,
+over at least `narrow-sizes` counts (at least 2). An index or a count, which grows with
+its input, stays a note ("range grows with size"). When `ranges_dropped` is not 0, the
+largest magnitude of the overall `min` and `max` must also be no larger than some kept
+count's, or a return past the cap grew it ("range grows past the sizes kept"). Facts
 without `ranges` keep the integer narrowing a note ("no range per size in the facts"),
-and so do those of one count ("seen at one size"). Recurrence in a float
-alphabet is bounded below by the fewest elements a return held (at most the distinct
-sample) over the most distinct values any return held, so it is proved more rarely than
-the prototype, which counted each return's.
-
-## On a real suite
-
-sigmfalyzer: 40 test files, 1 563 tests, `-n 4`.
-
-| Pass | Wall time | Facts |
-|---|---|---|
-| plain pytest | 3 min 30 s | |
-| memray | 3 min 30 s | 20.2 MB: 14 610 sites, 1 316 functions |
-| `tracemalloc`, appended | 4 min 15 s | +5.2 MB, 564 functions |
-
-The tests allocated 372 GB of heap, 328 GB of it at project lines; 5.0 GB outlived its
-test.
-
-| Line | Volume | Allocations | Median lifetime |
-|---|---|---|---|
-| `transforms.py:92 -> scipy/fft/_duccfft/basic.py:31` | 39.9 GB | 1 367 331 | 3 kB |
-| `boxer/level.py:78` | 19.2 GB | 38 511 | 93 kB |
-| `matched.py:131` | 11.6 GB | 6 170 | 46 kB |
-
-The ratios separate two kinds of high volume:
-- **Called often, at its input's size.** `transforms._run` allocated 44.5 GB over 67 110
-  calls, 1.2x its inputs and 1.7x its peaks summed.
-- **Rebuilding its peak per call.** `row_levels` allocated 22 GB at 89.7x its inputs and
-  14.3x its peaks summed. That looks like a loop rebuilding a buffer it could keep, and no
-  peak ranking shows it.
-
-Ranked by `outlived`, `matched.py:103` left 1.8 GB alive past its tests, none of it freed,
-which reads as a cache with no bound.
-
-### tactira-torchsig
-
-A torch and numba suite: 7 984 tests, `-n 4 --dist loadfile`, plain pytest 577 s, CPU only.
-
-| Pass | Wall time | Facts |
-|---|---|---|
-| `peak`, the survey | 58 min 36 s (6.1x) | 17 MB; the same 25 environment failures as plain pytest |
-| `peak`, each focus rerun | 10 to 40 min | the lines live at the peak; 5 reruns took the next hour |
-| `copies`, `tests/test_lora.py` | 54 s (plain 20 s) | 85 copy sites; numpy's and torch's calls |
-| `probes`, the two resident test files | 561 s (plain 334 s) | 117 probes of 66 functions; the 26 CUDA tests skipped, none died |
-| `arrays`, `tests/datasets` | 182 s (plain 114 s) | 97 array records; 56 worker processes (48 spawned, 8 forked) |
-| `process`, `tests/datasets` | 193 s (plain 114 s) | 55 worker processes; the largest child 1 GB resident |
-
-The survey's cost is its input count at each project call: a metadata accessor that runs
-on every attribute lookup walks its object's fields each time. A focus rerun of a test
-that calls the focused function thousands of times takes a `tracemalloc` snapshot in each
-call; `--no-focus` skips the reruns.
+and so do those of one count ("seen at one size"). Recurrence in a float alphabet is
+bounded below by the fewest elements a return held (at most the distinct sample) over the
+most distinct values any return held, so the smallest return must repeat each value
+`alphabet-reuse` times.
 
 ## Not built yet
 
-- **`--backend ops` (step 1):** a `TorchDispatchMode` that records, per project line, the
-  aten ops run; each host/device crossing, with a content hash of what crossed (so a tensor
-  sent twice shows); the syncs a line forces (`aten::_local_scalar_dense`: `.item()`,
-  `bool(t)`, printing); `float64` on a device; and device outputs never read.
-- **`--backend cuda` (step 2):** `torch.profiler` (CUPTI) per test and line: kernel counts
-  and times, memcpy in each direction, the time spent waiting on syncs, idle gaps between
-  kernels, and cuFFT's plan cache (hits, misses, size).
-- **JAX and XLA (step 3):** compile events and their causes, `jax.transfer_guard` logs of
-  implicit transfers, `memory_analysis()` and `cost_analysis()` of each compiled
-  function, and torch dynamo's graph breaks and recompiles.
+- **`--backend ops`:** per project line, the aten ops run, host/device crossings with a
+  content hash, the syncs a line forces, `float64` on a device, device outputs never read.
+- **`--backend cuda`:** `torch.profiler` per test and line: kernels, memcpy, sync waits,
+  idle gaps, cuFFT's plan cache.
+- **JAX and XLA:** compile events, implicit transfers, `memory_analysis()` and
+  `cost_analysis()`, torch dynamo's graph breaks and recompiles.
 - **The XLA floor itself:** `peak --floor` checks which functions would lower; nothing
   lowers them or reads XLA's temporary bytes.
-- **`churn export`:** pprof, with `alloc_space`, `alloc_objects`, `peak_space` and
-  `kept_space` sample types, for `pprof`, speedscope or Pyroscope.
-- **Device memory:** CuPy and JAX arrays, torch's CUDA caching allocator, and the memory
-  pools they keep.
-
-Judgements built on the prototype branch and not in this release, as they decide rather
-than measure: the static memory checks (`pysayme memory`: `COPY`, `FRESH`, `ROUNDTRIP`,
-`CHAIN`, `WIDEN`), `pysayme sensitivity` (the probes backend as a gate), the report notes
-of `peak` and `churn report`, the trace gate judging `trace-memory` facts with
-`trace-retain-ratio`, and the policy's structural and alphabet narrowing verdicts.
+- **`churn export`:** pprof sample types for `pprof`, speedscope or Pyroscope.
+- **Device memory:** CuPy and JAX arrays, torch's CUDA caching allocator, their pools.
+- **Judgements:** static memory checks (`COPY`, `FRESH`, `ROUNDTRIP`, `CHAIN`, `WIDEN`);
+  a command that fails on the verdicts (`gate.check_facts` judges them from Python only);
+  the trace gate judging `trace-memory` facts.

@@ -48,10 +48,6 @@ Four further matches are judgement calls, kept with reasons in the allowlist:
 | `test_ghidra_ref._image` | `cgen.mlir.have_docker_image` |
 | `irflow.ENTRY` | `cgen.traps.ENTRY` |
 
-On both commits, the function and constant findings are identical to those of the
-original prototype. The only differences are the public import names and the private
-`RASTER` constant.
-
 `pysayme rank` places these candidates first, each a different-shape duplicate:
 
 | Project | Library |
@@ -68,7 +64,7 @@ extras: 19 distributions, including numpy, scipy, scikit-image, numba, pandas,
 matplotlib, scikit-learn and pymavlink. The index holds 40,746 library functions and
 49,554 constants, compared against 330 project files.
 
-The prototype's rules report 8 function matches and 3 constant matches. All of the
+Shape matching reports 8 function matches and 3 constant matches. All of the
 function matches are false positives or private-API look-alikes:
 
 - **Generic forwarding wrappers.** For example, the 2-statement `fm._refined` matches
@@ -154,9 +150,9 @@ backend wrappers, `bits.popcount` and the `frames.py` oracles above, which behav
 identically and are allowlist material. `reductions.running` and `reductions.moving`
 are not reported.
 
-The value-dependence and pass-through rules were added after an earlier run. That run
-also reported these, each a coincidence on the probe domain:
-- `hops.readings` as `numpy:divide`, before probes held a zero;
+The value-dependence and pass-through rules drop these, each a coincidence on the probe
+domain:
+- `hops.readings` as `numpy:divide`, on probes without a zero;
 - `preamble._runs_of` as `scipy.signal:unique_roots`, which passes its input through;
 - `preamble.side_gate` as `scipy.special:entr` up to scale, a normalisation bug with
   infinities;

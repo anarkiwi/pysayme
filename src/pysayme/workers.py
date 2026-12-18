@@ -1,4 +1,4 @@
-"""Worker processes a test starts, followed by the churn backend that runs it (docs/efficiency/memory.md).
+"""Worker processes a test starts, followed by their churn backend (docs/efficiency/memory.md).
 
 While a test runs under the tracemalloc, memray, arrays, copies or process backend, the
 processes it starts are measured too: a ``DataLoader``'s workers, a ``multiprocessing``
