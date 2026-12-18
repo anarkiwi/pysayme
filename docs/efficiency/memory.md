@@ -535,7 +535,8 @@ Limits:
   wakes is classed as contention too, and a blocking hold followed by one is charged to
   that other thread.
 - An overloaded host that does not schedule the thread holding the GIL looks like a hold
-  by that thread.
+  by that thread, so on such a host busy Python threads can show a short stall as a hold:
+  a small share of their time, against the whole of a real hold.
 - Each tick wakes a thread that takes the GIL: a CPU-bound test hands it to the heartbeat
   once a switch interval, and every test has a thread wake per tick.
 
@@ -599,9 +600,10 @@ needs `pip install 'pysayme[gil]'` (py-spy) and ptrace.
 
 Use the heartbeat for holds (`gil_site`), xdist, worker processes, or where ptrace is not
 allowed. Use py-spy for how long threads wait for the GIL under heavy contention, where the
-heartbeat's waits are a lower bound. `churn report` names each sampler of the facts it
-reads. `churn diff` and `churn gate` exit 2 for two files from different samplers: the
-deltas would be the samplers' difference, not a change.
+heartbeat samples late and classes each long sample by where threads stood at its end.
+`churn report` names each sampler of the facts it reads. `churn diff` and `churn gate`
+exit 2 for two files from different samplers: the deltas would be the samplers'
+difference, not a change.
 
 ### What the GIL costs
 

@@ -35,7 +35,7 @@ INSTALL = "pip install 'pysayme[gil]'"
 SPANS, STATES, TRACE = "spans.jsonl", "states.npy", "trace.json"
 #: The clock mark's function, and its length: sample intervals, at least seconds.
 MARK = "pysayme_pyspy_mark"
-MARK_INTERVALS, MARK_MIN = 5, 0.05
+MARK_INTERVALS, MARK_MIN = 20, 0.2
 #: A thread's ``/proc`` sample: time, native id, CPU and runnable ns, syscall or a code.
 STATE = np.dtype(
     [("t", "f8"), ("tid", "i8"), ("run", "i8"), ("wait", "i8"), ("call", "i4")]

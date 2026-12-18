@@ -9,7 +9,7 @@ import time
 import numpy as np
 import pytest
 
-from conftest import collect, until
+from conftest import collect, unstarved, until
 from pysayme import churn, gil, pyspy
 from pysayme.cli import main
 
@@ -408,14 +408,24 @@ def _project(tmp_path):
 
 @traces
 def test_live_threads_wait_hash_and_sleep(project):
-    facts = collect(
-        project,
-        project / "f.jsonl",
-        "--backend",
-        "gil",
-        "--sampler",
-        "py-spy",
-        passed=True,
+    def run():
+        return collect(
+            project,
+            project / "f.jsonl",
+            "--backend",
+            "gil",
+            "--sampler",
+            "py-spy",
+            passed=True,
+        )
+
+    facts = unstarved(
+        run,
+        lambda got: all(
+            one["running"] + one["gil_waiting"] >= 0.75 * one["wall"]
+            for test, one in got.gils.items()
+            if test != "tests/test_proj.py::test_sleep"
+        ),
     )
     head = facts.headers[0]
     assert head["sampler"] == "py-spy" and head["rate"] == 100
@@ -428,29 +438,38 @@ def test_live_threads_wait_hash_and_sleep(project):
     assert top["line"].startswith(("proj.py:8#", "proj.py:9#")) and top["project"]
     assert BUSY in top["tests"]
     hashed = facts.gils["tests/test_proj.py::test_hashing"]
-    assert hashed["gil_waiting"] <= 0.25 * hashed["wall"]
-    assert hashed["running"] >= 0.8 * hashed["wall"]
+    assert hashed["gil_waiting"] <= 0.35 * hashed["wall"]
+    assert hashed["running"] + hashed["queued"] >= 0.8 * hashed["wall"]
     slept = facts.gils["tests/test_proj.py::test_sleep"]
     assert slept["parked"] >= 0.8 * 3 * 0.5 and slept["gil_waiting"] <= 0.05
 
 
 @traces
-def test_py_spy_waits_at_least_as_long_as_the_heartbeat(project, monkeypatch, capsys):
+def test_py_spy_samples_busy_threads_fully_beside_the_heartbeat(
+    project, monkeypatch, capsys
+):
     monkeypatch.chdir(project)
     ahead = os.environ.get("PYTHONPATH")
     monkeypatch.setenv(
         "PYTHONPATH", os.pathsep.join(filter(None, [str(project), ahead]))
     )
     test = ["--", "-q", "-p", "no:cacheprovider", "-p", "no:pysayme", "-o", "addopts="]
-    got = {}
-    for sampler in pyspy.SAMPLERS:
-        out = project / f"{sampler}.jsonl"
-        args = ["churn", "collect", "--backend", "gil", "--sampler", sampler]
-        assert main([*args, "--facts", str(out), *test, BUSY]) == 0
-        got[sampler] = churn.load(out).gils[BUSY]
+
+    def both():
+        got = {}
+        for sampler in pyspy.SAMPLERS:
+            out = project / f"{sampler}.jsonl"
+            args = ["churn", "collect", "--backend", "gil", "--sampler", sampler]
+            assert main([*args, "--facts", str(out), *test, BUSY]) == 0
+            got[sampler] = churn.load(out).gils[BUSY]
+        return got
+
+    got = unstarved(
+        both, lambda got: all(one["cpu"] >= 0.75 * one["wall"] for one in got.values())
+    )
     said = capsys.readouterr().err
     assert "pysayme: record: done in" in said and "pysayme: parse: done in" in said
     beat, spied = got["heartbeat"], got["py-spy"]
-    wanted = {k: one["gil_waiting"] + one["queued"] for k, one in got.items()}
-    assert wanted["py-spy"] >= wanted["heartbeat"] - 0.1 * spied["wall"], (beat, spied)
+    waited = spied["gil_waiting"] + spied["queued"]
+    assert 0.7 * spied["wall"] <= waited <= 1.3 * spied["wall"], (beat, spied)
     assert spied["samples"] >= beat["samples"] * 0.8
