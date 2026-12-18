@@ -41,7 +41,7 @@ value."""
 
 FACTS_HOW = """\
 Each line above is an array a project function returned that held memory it need not, as
-the memory facts showed it (pysayme churn collect; docs/churn.md). Its key names the
+the memory facts showed it (pysayme churn collect; docs/efficiency/memory.md). Its key names the
 function and what was found. Only if it is deliberate, add its key (in brackets) to
 [tool.pysayme.allow] in pyproject.toml with the reason as the value."""
 

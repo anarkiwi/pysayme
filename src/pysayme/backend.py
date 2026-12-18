@@ -1,4 +1,4 @@
-"""The pytest life of a facts backend that watches a whole session (docs/churn.md).
+"""The pytest life of a facts backend that watches a whole session (docs/efficiency/memory.md).
 
 The tracemalloc survey and focus (`pysayme.peak`), the arrays backend and the copies backend
 each run a *watch* over the session and supply only what it measures:

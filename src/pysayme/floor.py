@@ -1,6 +1,6 @@
 """Whether a project function could be lowered through XLA: a coverage check, no floor.
 
-A memory floor (not built: docs/churn.md, "Not built yet") would run a numpy-only function as
+A memory floor (not built: docs/efficiency/memory.md, "Not built yet") would run a numpy-only function as
 ``jax.numpy`` under ``jit`` and read XLA's temporary bytes. This is the check that would
 gate it: which functions translate at all, by rebinding numpy's names to ``jax.numpy`` with
 nothing else changed. A function translates when every call its body makes is a numpy (or

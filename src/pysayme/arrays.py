@@ -1,4 +1,4 @@
-"""The arrays backend of the memory facts (docs/churn.md): what project functions return.
+"""The arrays backend of the memory facts (docs/efficiency/memory.md): what project functions return.
 
 ``PYSAYME_ARRAYS=<facts>`` and ``-p pysayme.arrays`` watch each return of a project function
 on the main thread (``sys.monitoring`` ``PY_RETURN``; tests' own functions and generators

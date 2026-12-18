@@ -1,6 +1,6 @@
 """Vectorize mode: pure-Python loops over numpy arrays that numpy would do faster.
 
-Three static steps per function (see docs/vectorize.md):
+Three static steps per function (see docs/efficiency/vectorize.md):
 
 1. *Provenance*: which local names hold ndarrays, which hold one of their elements.
 2. *Legality*: a loop over an array is matched to an idiom only if its body is a pure

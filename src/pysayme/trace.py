@@ -41,7 +41,7 @@ independently.
 
 Settings: the ``trace-*`` keys of ``[tool.pysayme]`` in ``pyproject.toml``, each overridden
 by the environment variable ``PYSAYME_TRACE_<KEY>`` (``trace-pure``: ``PYSAYME_TRACE_PURE``).
-See ``docs/trace.md``.
+See ``docs/efficiency/trace.md``.
 
 | key | meaning |
 |---|---|

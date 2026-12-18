@@ -1,4 +1,4 @@
-"""The memray backend of the memory facts (docs/churn.md): every allocation, by line.
+"""The memray backend of the memory facts (docs/efficiency/memory.md): every allocation, by line.
 
 ``PYSAYME_CHURN=<facts>`` and ``-p pysayme.allocs`` run each test under its own
 ``memray.Tracker``. When the test ends, the capture is read in the same process, folded into

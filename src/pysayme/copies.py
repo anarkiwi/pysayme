@@ -1,4 +1,4 @@
-"""The copies backend of the memory facts (docs/churn.md): copies and dtype conversions,
+"""The copies backend of the memory facts (docs/efficiency/memory.md): copies and dtype conversions,
 by the project line that asked for them.
 
 ``PYSAYME_COPIES=<facts>`` and ``-p pysayme.copies`` watch calls made at project lines (not

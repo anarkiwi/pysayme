@@ -55,7 +55,7 @@ fails a build: the policy (`churn report`, `churn gate`) and the trace gate judg
 | run-to-run noise | `churn collect --repeat N` | `noise`, `noise_run` | N runs | [Comparing runs](#comparing-runs) |
 | deltas | `churn diff A B` | one JSON line per changed measure | none: reads two files | [Comparing runs](#comparing-runs) |
 | XLA coverage check | `pysayme peak --floor` | printed under each ranked call | imports the ranked functions' modules; runs none of them | [The XLA coverage check](#the-xla-coverage-check-peak---floor) |
-| repeated computation | `trace = true`, `pytest --pysayme-trace`, `check --trace` | the trace file | digests every traced array; see docs/trace.md | [docs/trace.md](trace.md) |
+| repeated computation | `trace = true`, `pytest --pysayme-trace`, `check --trace` | the trace file | digests every traced array; see trace.md | [trace.md](trace.md) |
 
 What every backend can and cannot see:
 - **torch and other array libraries**: tensors and array-API arrays are recognised by type,
@@ -360,7 +360,7 @@ caller called (`kernel`). What happens inside a kernel is invisible.
 ### Arrays beside a trace (`trace-memory`)
 
 `trace-memory = true` in `[tool.pysayme]` (or `PYSAYME_TRACE_MEMORY=1`) runs the arrays
-backend in the same pytest run as the trace gate ([docs/trace.md](trace.md)), so one run
+backend in the same pytest run as the trace gate ([trace.md](trace.md)), so one run
 gives both. Its facts go to `<trace-output>.arrays.jsonl` (`.pysayme/trace.jsonl.arrays.jsonl`
 by default), which every xdist worker appends to and the process that saw every test
 clears at the start; `pysayme churn report` reads them as it reads `churn collect`'s.
