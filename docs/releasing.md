@@ -4,7 +4,7 @@
 
 `.github/workflows/ci.yml` runs on pushes to `main` and on pull requests:
 
-- **lint**: `black --check` and `pylint` over `src` and `tests`.
+- **lint**: `black --check` and `pylint` over `src`, `tests` and `tools`, on Python 3.13.
 - **test**: `pytest`, with xdist and coverage of at least 85%, on Python 3.12–3.14.
   pysayme's own `[tool.pysayme]` table makes the suite gate pysayme against its
   own dependencies.

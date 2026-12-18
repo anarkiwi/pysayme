@@ -46,8 +46,9 @@ pytest -n auto
 ```
 
 The item runs once under pytest-xdist, with one worker's share of CPUs and memory.
-Dependency indexes are cached in `$PYSAYME_CACHE`, or else `~/.cache/pysayme`. Keep that
-directory between CI runs so that only changed dependencies are reindexed.
+Dependency indexes are cached in `$PYSAYME_CACHE`, else `$XDG_CACHE_HOME/pysayme`, else
+`~/.cache/pysayme`. Keep that directory between CI runs so that only changed dependencies
+are reindexed.
 
 ### A trace job
 

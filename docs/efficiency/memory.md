@@ -6,8 +6,10 @@ default policy ships with pysayme. A consumer with other limits, such as a 2 GB 
 latency budget or a GPU port, can tune it with a TOML file, or read the facts directly and
 write their own.
 
-Nothing here fails a build. `peak` and `churn report` are advice, and exit 0 whatever
-they find.
+`peak` and `churn report` are advice, and exit 0 whatever they find. Two commands judge
+saved facts and fail a build: `churn gate` on a regression between two runs
+([A regression gate](#a-regression-gate)), and `churn verdicts` on a new memory finding
+against the allowlist ([Verdicts](#verdicts-findings-a-gate-fails-on)).
 
 ## Two kinds of memory use
 
@@ -45,7 +47,8 @@ measures part of it (`sampled`, `bounded`, `per test`), or cannot see it (`absen
 ## Instruments
 
 Every instrument here measures and writes facts, or prints what it found. None of them
-fails a build: the policy (`churn report`, `churn gate`) and the trace gate judge.
+fails a build: the policy (`churn report`, `churn gate`, `churn verdicts`) and the trace
+gate judge.
 
 | Instrument | Entry point | Records | Overhead | Where it is described |
 |---|---|---|---|---|
@@ -57,6 +60,8 @@ fails a build: the policy (`churn report`, `churn gate`) and the trace gate judg
 | process counters | `churn collect --backend process` | `process` (with `children_*`) | about 2x | [How the process backend counts](#how-the-process-backend-counts) |
 | copies | `churn collect --backend copies` | `copy`, `tracemalloc` | 2x to 3x | [How the copies backend sees a copy](#how-the-copies-backend-sees-a-copy) |
 | GIL stalls and waits | `churn collect --backend gil` | `gil`, `gil_site`, `gil_wait_site` | a thread wake per tick (1 ms); two `/proc` reads per thread per sample (10 ms) | [How the gil backend counts](#how-the-gil-backend-counts) |
+| GIL waits from outside | `churn collect --backend gil --sampler py-spy` (`pysayme[gil]`) | `gil`, `gil_wait_site` | py-spy reading the process's memory and two `/proc` reads per thread per sample (10 ms); ptrace; no xdist | [The py-spy sampler](#the-py-spy-sampler) |
+| GIL cost | `churn collect --backend gil --python 3.14t`, then `churn report A B` | `gil` records of a free-threaded run | an environment uv makes once, then a second run of the tests | [What the GIL costs](#what-the-gil-costs) |
 | worker processes | every backend above but probes; `--no-children` turns it off | each worker's records and a `process` record with its `parent` | pysayme's imports per spawned interpreter, then its backend's | [Worker processes](#worker-processes) |
 | run-to-run noise | `churn collect --repeat N` | `noise`, `noise_run` | N runs | [Comparing runs](#comparing-runs) |
 | deltas | `churn diff A B` | one JSON line per changed measure | none: reads two files | [Comparing runs](#comparing-runs) |
@@ -155,7 +160,8 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   run's `gil` facts are loaded beside a GIL run's.
 - **`churn verdicts`** judges the arrays and probes facts' findings against
   `[tool.pysayme.allow]` (`--config`, default `pyproject.toml`) with the policy
-  (`--policy`). See [Verdicts](#verdicts-findings-a-gate-fails-on).
+  (`--policy`); `--all` prints allowlisted findings too. See
+  [Verdicts](#verdicts-findings-a-gate-fails-on).
 
 - **`churn collect --repeat N`** runs the tests N times. It keeps the first run's facts and
   adds the spread of every measure over all N: a noise estimate for `churn diff`.
@@ -165,6 +171,16 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
 - **`churn gate A B`** (or `--deltas D`, a `churn diff` output) applies the policy's
   regression limits to the same deltas. It exits 1 on a regression, 2 without facts. See
   [A regression gate](#a-regression-gate).
+
+`peak` and `churn report` take `--policy FILE` and override its settings for one run:
+`--top N` (`top`), `--min-bytes N` (`min-bytes`), `--by ratio|bytes` (`by`); `churn
+report` also takes `--churn-by` (`churn-by`), `--churn-functions-by`
+(`churn-functions-by`), `--churn-top N` (`churn-top`) and `--process-by` (`process-by`).
+`churn collect --min-bytes` sets the recording floor instead: the tracemalloc survey's
+smallest excess kept (default 1048576), the arrays backend's smallest array measured
+(4096) and the probes backend's smallest array probed (65536). `churn gate` takes
+`--ratio`, `--min-bytes`, `--min-count` and `--min-seconds` ([A regression
+gate](#a-regression-gate)).
 
 memray is an optional dependency: `pip install 'pysayme[churn]'` (Linux and macOS); py-spy,
 for the gil backend's `--sampler py-spy`, is another: `pip install 'pysayme[gil]'`.
@@ -387,11 +403,11 @@ caller called (`kernel`). What happens inside a kernel is invisible.
 ### Arrays beside a trace (`trace-memory`)
 
 `trace-memory = true` in `[tool.pysayme]` (or `PYSAYME_TRACE_MEMORY=1`) runs the arrays
-backend in the same pytest run as the trace gate ([trace.md](trace.md)), so one run
-gives both. Its facts go to `<trace-output>.arrays.jsonl` (`.pysayme/trace.jsonl.arrays.jsonl`
+backend in the same pytest run as the trace gate ([trace.md](trace.md)), so one run gives
+both. Its facts go to `<trace-output>.arrays.jsonl` (`.pysayme/trace.jsonl.arrays.jsonl`
 by default), which every xdist worker appends to and the process that saw every test
-clears at the start; `pysayme churn report` reads them as it reads `churn collect`'s.
-They are facts only: the trace gate judges the trace alone.
+clears at the start; `pysayme churn report` reads them as it reads `churn collect`'s. They
+are facts only: the trace gate judges the trace alone.
 
 The watch's measuring (reading values, comparing replicas, writing its records) runs with
 the trace paused (`trace.paused()`), so the numpy calls it makes are never recorded as the
@@ -407,9 +423,9 @@ every value project code returns, in order. A float is digested twice: in full, 
 `decisions` digest that keeps only its dtype and shape, so a change to floats alone shows
 apart from a change to an index, a count, a mask or a shape. The arrays of at least 64 kB
 (`--min-bytes`) that a project function returned, as its own memory, to a project caller
-are candidates. A test whose observed run failed, or skipped, is not probed. A tensor or another
-library's array on the CPU is probed through an ndarray over its memory; one on a device
-is digested by its dtype, shape and device only, and never probed.
+are candidates. A test whose observed run failed, or skipped, is not probed. A tensor or
+another library's array on the CPU is probed through an ndarray over its memory; one on a
+device is digested by its dtype, shape and device only, and never probed.
 
 A fork copies only the thread that forks. A thread pool another thread held a lock of
 (torch's intra-op pool, OpenMP's, a DataLoader's) deadlocks the child the first time it is

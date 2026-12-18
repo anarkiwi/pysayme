@@ -186,7 +186,7 @@ With both kinds of entry, gate with `vectorize = true` (or `check --vectorize`).
 
 | Command | Flags |
 |---|---|
-| `pysayme vectorize` | `--likely`, `--min-trip N`, `--all` (print allowlisted findings too), and the common `--config`, `--dist`, `--jobs`, `--no-introspect`, roots |
+| `pysayme vectorize` | `--likely`, `--min-trip N`, `--all` (print allowlisted findings too), `--config` and roots (`--dist`, `--jobs` and `--no-introspect` are accepted and ignored) |
 | `pysayme check` | `--vectorize` |
 | `pytest` | `--pysayme-vectorize` |
 
@@ -263,8 +263,9 @@ Cost is a static proxy:
 The algorithmic kinds cost the enclosing loops' trip counts times 100. Each kind has a
 gain: how much of the cost a refactor could remove (`VECTORIZE` 3, `JIT` 2, `SERIAL` 0.3,
 `PARALLEL`, `CONCURRENT`, `GIL_THREADS` and `NOGIL_MISSING` 1, `MEMBERSHIP` and
-`PAIRWISE` 4, `LIST_HEAD` and `REPEATED` 2, `STRCAT` 1). The score is `10 * log10(1 + cost * gain / 1000)`: 10 is about a thousand
-operations of wasted work, and every 10 more is a factor of ten.
+`PAIRWISE` 4, `LIST_HEAD` and `REPEATED` 2, `STRCAT` 1). The score is
+`10 * log10(1 + cost * gain / 1000)`: 10 is about a thousand operations of wasted work,
+and every 10 more is a factor of ten.
 
 Limits the output states or the numbers carry: independence assumes callees are pure (a
 callee that writes a global or a file is invisible); "unknown means 100" overstates
@@ -278,17 +279,17 @@ python -m cProfile -o out.prof -m pytest tests/test_hot_path.py
 pysayme advise --profile out.prof
 ```
 
-A pstats file records time per function. `advise` matches each function by file (equal,
-or a path ending in it), name, and a definition line between its first decorator and its
+A pstats file records time per function. `advise` matches each function by file (equal, or
+a path ending in it), name, and a definition line between its first decorator and its
 `def`; the module body is matched as `<module>` at line 1. The function's time is shared
-among its advised loops by their static cost, and the score is
-`10 * log10(1 + seconds * share * 1e6 * gain / 1000)`. Which time depends on the kind:
-`PARALLEL`, `CONCURRENT`, `SERIAL`, `GIL_THREADS` and `NOGIL_MISSING` advice uses
-cumulative time, since running iterations side by side also saves the callees' time. Every other kind removes only
+among its advised loops by their static cost, and the score is `10 * log10(1 + seconds *
+share * 1e6 * gain / 1000)`. Which time depends on the kind: `PARALLEL`, `CONCURRENT`,
+`SERIAL`, `GIL_THREADS` and `NOGIL_MISSING` advice uses cumulative time, since running
+iterations side by side also saves the callees' time. Every other kind removes only
 interpreter overhead and leaves the callees as slow as before, so it uses the function's
 own time, and its note says which. Functions the profile never saw run are dropped;
-`--include-unprofiled` lists them at score 0. Per-loop times need a line profiler;
-Scalene output is not read. An unreadable profile exits 2.
+`--include-unprofiled` lists them at score 0. Per-loop times need a line profiler; Scalene
+output is not read. An unreadable profile exits 2.
 
 ### Flags
 
@@ -301,4 +302,5 @@ Scalene output is not read. An unreadable profile exits 2.
 | `--include-unprofiled` | off | with `--profile`, also list functions it never saw run |
 | `--min-trip N` | `vectorize-min-trip` | smallest trip count considered |
 
-The common `--config`, `--dist`, `--jobs`, `--no-introspect` and roots apply too.
+`--config` and roots apply too; `--dist`, `--jobs` and `--no-introspect` are accepted and
+ignored.

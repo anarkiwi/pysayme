@@ -26,7 +26,7 @@ belong in CI and which to run by hand.
 
 - **`pysayme peak`**: dynamic; advice. Ranks calls by memory held above their inputs,
   then reruns the top ones to name the lines live at the peak. About 2x, plus a rerun
-  per ranked call.
+  per ranked call. `--floor` adds whether each ranked function would lower through XLA.
 - **`pysayme churn collect` / `churn report`**: dynamic; advice. One backend per run
   writes facts (memray churn, returned arrays, probes, process counters, copies); the
   policy ranks them. Cost depends on the backend, from low (memray) to a fork per probe.
@@ -70,7 +70,8 @@ belong in CI and which to run by hand.
   with `PYTHON_GIL=0` so no import turns the GIL back on, and compares each test's wall
   time with a GIL run's: ranks tests by time saved. Costs an environment (made once, then
   reused) and a second run of the tests.
-- `advise` finds, statically, threaded work the GIL serializes (`GIL_THREADS`, `NOGIL_MISSING`).
+- `advise` finds, statically, threaded work the GIL serializes (`GIL_THREADS`,
+  `NOGIL_MISSING`).
 - Detail: [memory.md, What the GIL costs](memory.md#what-the-gil-costs).
 
 ## Did memory regress between two runs?

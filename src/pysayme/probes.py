@@ -610,5 +610,5 @@ class Plugin:
 
 def pytest_configure(config):
     if os.environ.get(ENV) and not hasattr(os, "fork"):
-        raise pytest.UsageError("pysayme churn --backend probes needs os.fork")
+        raise pytest.UsageError("pysayme churn collect --backend probes needs os.fork")
     churn.configure(config, ENV, MIN_BYTES, Plugin, "pysayme-probes")

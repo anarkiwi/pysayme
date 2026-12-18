@@ -19,8 +19,8 @@ override them for one run. [workflow.md](workflow.md) says which checks to turn 
 | `strict-roots` | `false` | fail on tracked `.py` files no root covers and no `exclude` names |
 | `allow` | `{}` | `"path:qualname -> module:qualname"` (or `-> path:qualname`) keys mapped to a reason, or to `{reason, claim, until}` |
 | `jobs` | the CPUs this process may use: affinity, capped by a cgroup quota (under xdist, CPUs / workers) | worker processes and join threads |
-| `child-memory` | an even share of memory (under xdist, of one worker's share) | peak resident bytes a behaviour task may reach, on a fresh child, before it is ended and its call skipped |
-| `cache` | `true` | cache dependency indexes (`$PYSAYME_CACHE`, else `~/.cache/pysayme`) |
+| `child-memory` | an even share, between the children and the parent, of the memory this process may use: the machine's, capped by a cgroup limit (under xdist, of one worker's share) | peak resident bytes a behaviour task may reach, on a fresh child, before it is ended and its call skipped |
+| `cache` | `true` | cache dependency indexes (`$PYSAYME_CACHE`, else `$XDG_CACHE_HOME/pysayme`, else `~/.cache/pysayme`) |
 | `introspect` | `true` | import dependencies' public modules in a child process to find their public names (`--no-introspect`) |
 
 When `dists` and `requirements` are both unset, pysayme uses the installed
@@ -28,7 +28,8 @@ When `dists` and `requirements` are both unset, pysayme uses the installed
 code is then matched only against runtime dependencies and the extras it imports;
 code under `test-paths` against all of them. pysayme itself, and installed
 distributions that require the project, are never indexed. See
-[duplicates/matching.md](duplicates/matching.md#dependency-scope) for scope and allowlist claims.
+[duplicates/matching.md](duplicates/matching.md#dependency-scope) for scope and allowlist
+claims.
 
 ## Duplicates
 
@@ -37,6 +38,7 @@ distributions that require the project, are never indexed. See
 | `copy` | `0.45` | shingle Jaccard for a copy |
 | `inlined` | `0.70` | share of a library function found inside a project one |
 | `min-shingles`, `min-inlined` | `12`, `30` | smallest function compared, and smallest one inlined |
+| `shingle` | `4` | tokens per shingle |
 | `tests` | copy `0.6`, inlined `0.8`, min-shingles `16`, min-inlined `40` | `[tool.pysayme.tests]`: the four thresholds above for code under `test-paths` |
 | `private` | `false` | also match private library code |
 | `ambiguous` | `false` | also report matches that fit several functions |
@@ -70,6 +72,32 @@ The memory commands (`peak`, `churn`) take their settings from a policy TOML fil
 with `--policy`, not from `[tool.pysayme]`. See
 [efficiency/memory.md](efficiency/memory.md#the-default-policy).
 
+## Command-line flags
+
+`check`, `vectorize`, `advise` and `rank` take `--config PATH` (default `pyproject.toml`),
+project roots as arguments (default `roots`), and these overrides:
+
+| Flag | Overrides | Commands |
+|---|---|---|
+| `--dist D ...` | `dists` | `check`, `rank` |
+| `--jobs N` | `jobs` | `check` |
+| `--no-introspect` | `introspect = false` | `check`, `rank` |
+| `--copy X`, `--inlined X` | `copy`, `inlined` | `check` |
+| `--private` | `private = true` | `check` |
+| `--no-cache` | `cache = false` | `check` |
+| `--no-self` | `self = false` | `check` |
+| `--behaviour`, `--vectorize`, `--trace` | `behaviour`, `vectorize`, `trace` | `check` |
+| `--likely` | `vectorize-confidence = "likely"` | `vectorize` |
+| `--min-trip N` | `vectorize-min-trip` | `vectorize`, `advise` |
+| `--all` | prints allowlisted findings too | `check`, `vectorize` |
+
+`vectorize` and `advise` read no dependency, so they accept `--dist`, `--jobs` and
+`--no-introspect` and ignore them; `rank` ignores `--jobs`.
+
+`advise`'s own flags are in [efficiency/vectorize.md](efficiency/vectorize.md#flags),
+`rank`'s in [duplicates/matching.md](duplicates/matching.md#semantic-ranking-pysayme-rank),
+and `peak`'s and `churn`'s in [efficiency/memory.md](efficiency/memory.md#commands).
+
 ## pytest flags
 
 | Flag | Effect |
@@ -82,3 +110,18 @@ with `--policy`, not from `[tool.pysayme]`. See
 | `--pysayme-trace` | also trace the run and gate on repeated computation (`trace`) |
 | `--pysayme-trace-only` | trace and judge without the static gate (what `check --trace` runs) |
 | `--pysayme-trace-result PATH` | with `--pysayme-trace-only`, write the judgement as JSON |
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `PYSAYME_CACHE` | the dependency index cache directory (default `$XDG_CACHE_HOME/pysayme`, else `~/.cache/pysayme`) |
+| `PYSAYME_TRACE_<KEY>` | overrides `trace-<key>` for `pure`, `primitives`, `forwarders`, `ignore`, `output`, `children` and `memory` ([efficiency/trace.md](efficiency/trace.md#settings)) |
+| `PYSAYME_TRACE_NO_JIT=1` | run numba kernels as Python under a trace ([efficiency/trace.md](efficiency/trace.md#numba-kernels)) |
+| `PYSAYME_TRACE_DEBUG` | say why a spawned interpreter is not traced, or a worker's facts not written |
+| `PYSAYME_ROOTS`, `PYSAYME_EXCLUDE` | override `roots` and `exclude` for which code the memory backends count as the project's, each joined by `os.pathsep` |
+| `PYSAYME_CHILDREN=0` | `churn collect --no-children` |
+| `PYSAYME_GIL_STALL_MS`, `PYSAYME_GIL_SAMPLE_MS`, `PYSAYME_GIL_TICK_MS` | the gil backend's stall threshold (20), sample interval (10) and heartbeat tick (1), in milliseconds ([efficiency/memory.md](efficiency/memory.md#how-the-gil-backend-counts)) |
+
+`churn collect --python` runs a free-threaded build with `PYTHON_GIL=0`, over any value in
+the caller's environment ([efficiency/memory.md](efficiency/memory.md#what-the-gil-costs)).

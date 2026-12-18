@@ -323,7 +323,7 @@ item writes a line to stderr when it starts (roots, distributions, `jobs`,
 `docker --cpuset-cpus`), or its cgroup's CPU quota (`docker --cpus`, a Kubernetes CPU
 limit) rounded up where that is lower, not every CPU the machine has.
 
-`jobs` (default: all CPUs) bounds every parallel stage:
+`jobs` (default: those CPUs) bounds every parallel stage:
 - **Parsing:** one process pool parses the uncached files of all distributions, and
   the project's files, so small distributions do not run serially.
 - **Introspection:** a distribution's public modules are grouped by top-level
@@ -352,6 +352,10 @@ through `d` unambiguous calls, so a thin entry point that delegates to private
 helpers is compared by what the helpers do.
 
 Scores are cosine similarities from chunked sparse products.
+
+For each project function, `rank` prints the `--top N` (default 3) best library functions
+that score at least `--min-score S` (default 0.3), at call depths up to `--depth D`
+(default 2). It takes `--config`, `--dist`, `--no-introspect` and roots as `check` does.
 
 ## Behavioural fingerprinting (`behaviour = true`)
 

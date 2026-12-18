@@ -25,5 +25,8 @@ narrowing the check ([narrowings](matching.md#narrowings-and-unchecked-code)), a
 how work is split across CPUs and xdist workers
 ([parallelism](matching.md#parallelism)).
 
+`tools/explain_pair.py` and `tools/explain_behaviour.py` explain why one pair is kept or
+dropped ([workflow.md](../workflow.md#explaining-a-finding)).
+
 [validation.md](validation.md) records findings and run times on real projects, for
 shape matching and for [behaviour mode](validation.md#behavioural-fingerprinting).
