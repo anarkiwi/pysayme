@@ -142,6 +142,9 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   to the line that made the call. `--no-focus` skips the reruns. `--floor` adds, for each
   ranked function, whether it would lower through XLA
   ([The XLA coverage check](#the-xla-coverage-check-peak---floor)).
+  Focus snapshots are taken at geometrically spaced memory increases. Each focus rerun
+  shows progress and stops after 1800 seconds by default; `--focus-timeout SECONDS`
+  changes that bound. The survey ranking is still printed when a focus times out.
 - **`churn collect`** runs the tests with one backend and writes facts only. Without
   `--append` it starts the file afresh. `--native` records native stacks (memray);
   `--keep-captures DIR` keeps memray's capture files. The worker processes tests start
