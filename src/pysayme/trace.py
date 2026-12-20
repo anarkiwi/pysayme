@@ -16,7 +16,7 @@ It wraps numpy and scipy primitives that cost something (``PRIMITIVES``) and the
 the settings name, and records for each call its op, its arguments' keys, the nearest
 project frames that made it, each project frame's invocation (numbered through
 ``sys.monitoring``, so a repeat is keyed at the function both calls share), the process
-and the wall time. An argument's key is its name and value: a scalar by value, an array
+and elapsed duration. An argument's key is its name and value: a scalar by value, an array
 by a digest of its dtype, shape and bytes, a list, tuple, dict or dataclass by what it
 holds. An argument
 that cannot be keyed (an object with no value to read, a device tensor, an object array)
@@ -57,7 +57,7 @@ See ``docs/efficiency/trace.md``.
 kernels as Python and records each as one op. Kernels then run at interpreter speed, so counts are
 meaningful in that mode and times are not.
 
-Arrays are digested in full, so a trace is a measurement run and never a default. This
+Arrays are digested in full, so a trace is opt-in. This
 module imports numpy and not pytest, as every interpreter a traced run spawns imports it.
 """
 
@@ -70,6 +70,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import collections
+import concurrent.futures
 import contextlib
 import dataclasses
 import decimal
@@ -629,9 +630,8 @@ class Tool:  # pylint: disable=too-few-public-methods
 
 def sole_counts() -> tuple[int, int]:
     """The reference counts a reader of a frame's ``f_locals`` sees for an array only that
-    frame's locals hold, and for the buffer only such a view holds. Measured, with the loop
-    the readers use (`pysayme.peak`), since they differ by version: ``f_locals`` caches a
-    dict on the frame before 3.13 (PEP 667), and 3.14 borrows references on the stack.
+    frame holds, and for a buffer held by that view. Probe with the same loop as
+    the readers because frame caching and borrowed references vary by interpreter.
     """
 
     def probe():
@@ -658,7 +658,7 @@ PASSING = 0
 
 def holders(value) -> int:
     """How many references hold `value`, less those passing it here made. Pass the result
-    of an expression (an attribute, an item), as the measurement does, not a bare local
+    of an expression (an attribute, an item). Avoid a bare local
     name, which 3.14 may lend without a reference."""
     return sys.getrefcount(value) - PASSING
 
@@ -804,7 +804,7 @@ class Trace:
 
     @property
     def scope(self) -> str:
-        return self._scope
+        return getattr(self._local, "consumer", (self._scope, self._tag))[0]
 
     @scope.setter
     def scope(self, value: str) -> None:
@@ -813,7 +813,7 @@ class Trace:
 
     @property
     def tag(self) -> str:
-        return self._tag
+        return getattr(self._local, "consumer", (self._scope, self._tag))[1]
 
     @tag.setter
     def tag(self, value: str) -> None:
@@ -842,9 +842,9 @@ class Trace:
                 site,
                 os.getpid(),
                 seconds,
-                self._scope,
+                self.scope,
                 size,
-                self._tag,
+                self.tag,
                 unkeyable,
                 func,
                 stack,
@@ -874,6 +874,8 @@ class Trace:
 
     def __enter__(self) -> Trace:
         with _LOCK:
+            if not _STACK:
+                _follow_tasks()
             _STACK.append(self)
             if _HOOK not in sys.meta_path:
                 sys.meta_path.insert(0, _HOOK)
@@ -914,6 +916,45 @@ class Trace:
 def _top() -> Trace | None:
     """The trace recording now."""
     return _STACK[-1] if _STACK else None
+
+
+def _task(consumer, function, args, kwargs):
+    """Restore the submitting consumer for one job in a reused executor."""
+    trace = _top()
+    if trace is None:
+        return function(*args, **kwargs)
+    local = trace._local
+    before = getattr(local, "consumer", None)
+    local.consumer = consumer
+    try:
+        return function(*args, **kwargs)
+    finally:
+        if before is None:
+            del local.consumer
+        else:
+            local.consumer = before
+
+
+def _submission(submit, process):
+    @functools.wraps(submit)
+    def submitted(executor, fn, /, *args, **kwargs):
+        trace = _top()
+        if trace is None or (process and not trace.children):
+            return submit(executor, fn, *args, **kwargs)
+        return submit(executor, _task, (trace.scope, trace.tag), fn, args, kwargs)
+
+    return submitted
+
+
+def _follow_tasks():
+    for cls in (
+        concurrent.futures.ThreadPoolExecutor,
+        concurrent.futures.ProcessPoolExecutor,
+    ):
+        _PATCHED.append((cls, "submit", cls.submit))
+        cls.submit = _submission(
+            cls.submit, cls is concurrent.futures.ProcessPoolExecutor
+        )
 
 
 def _recorded(op: str, function):
@@ -1251,8 +1292,8 @@ def start_child() -> None:
     """Trace this interpreter, which a traced process spawned, into its own file.
 
     ``sitecustomize.py`` calls this when ``PYSAYME_TRACE_CHILD_OUTPUT`` is set. The scope and tag
-    are those the parent had when it spawned the interpreter, so a pool created once keeps
-    them for its life. A process forked from it (a ``forkserver``'s workers, the default
+    default to those the parent had when it spawned the interpreter. Executor jobs carry
+    their submitting consumer. A process forked from it (a ``forkserver``'s workers, the default
     start method on Linux from 3.14) traces on into a file of its own, without the calls
     the interpreter it forked from held.
     """
