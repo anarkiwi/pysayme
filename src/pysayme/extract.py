@@ -351,6 +351,18 @@ def import_aliases(tree):
     }
 
 
+def shapes(tree, min_shingles):
+    """Indexable function bodies, retaining the full normalized token order."""
+    for name, node, _ in walk_defs(tree):
+        if isinstance(node, _FUNCS) and not boilerplate(node):
+            tokens = _tokens(node).out
+            if (
+                len(tokens) >= min_shingles + K - 1
+                and len(shingle_hashes(tokens)) >= min_shingles
+            ):
+                yield tuple(tokens), name, node.lineno
+
+
 def functions(tree, display, module="", min_shingles=12, k=K, detail=False):
     """Funcs of `tree`'s defs with `min_shingles` or more shingles, except
     boilerplate ones; with `detail`, each records the shingles its calls hold."""
