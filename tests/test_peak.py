@@ -520,6 +520,148 @@ def test_a_focus_in_process_names_the_line_and_the_c_call(here):
     assert (convolved.best or {}).get("c_peaks")
 
 
+ARRAYS = """
+import numpy as np
+
+def narrow():
+    unsigned = np.arange(1 << 16, dtype=np.int64)
+    signed = np.arange(-(1 << 15), 1 << 15, dtype=np.int64)
+    wide = np.arange(1 << 16, dtype=np.int64) + (1 << 40)
+    empty = np.array([], dtype=np.int64)
+    unsupported = np.linspace(0, 1, 1 << 16)
+    return 0
+
+def packed():
+    pc = np.arange(1 << 16, dtype=np.uint16)
+    store = (np.arange(1 << 16) & 1).astype(np.uint8)
+    addr = np.arange(1 << 16, dtype=np.uint16)
+    key = pc.astype(np.uint64) | (store.astype(np.uint64) << 16) | (addr.astype(np.uint64) << 32)
+    return 0
+
+def unrelated():
+    first = np.arange(1 << 16, dtype=np.int64)
+    second = np.arange(1 << 16, dtype=np.int64) * 3 + 7
+    third = np.arange(1 << 16, dtype=np.int64) * 5 + 13
+    return 0
+
+def owner():
+    counts = np.full(1 << 16, 2, dtype=np.int64)
+    starts = np.cumsum(counts) - counts
+    owners = np.repeat(np.arange(counts.size), counts)
+    return 0
+"""
+
+ARRAY_TESTS = """
+from proj import narrow, packed, unrelated, owner
+
+def test_narrow():
+    assert narrow() == 0
+
+def test_packed():
+    assert packed() == 0
+
+def test_unrelated():
+    assert unrelated() == 0
+
+def test_owner():
+    assert owner() == 0
+"""
+
+
+def _array_focus(tmp_path, name):
+    project = tmp_path / name
+    project.mkdir()
+    project = _project(project, ARRAYS, ARRAY_TESTS)
+    [focus] = _run(
+        project,
+        project / f"{name}.jsonl",
+        f"proj.py:{name}",
+        f"tests/test_proj.py::test_{name}",
+    )
+    return focus
+
+
+def test_a_focus_reports_smaller_fitting_integer_dtypes(tmp_path):
+    focus = _array_focus(tmp_path, "narrow")
+    fits = {
+        (fact["dtype"], fact["fits"], tuple(fact["range"])) for fact in focus["narrow"]
+    }
+    assert ("int64", "uint16", (0, (1 << 16) - 1)) in fits
+    assert ("int64", "int16", (-(1 << 15), (1 << 15) - 1)) in fits
+    missing = {fact["why"] for fact in focus["array_unavailable"]}
+    assert "empty array" in missing and "unsupported dtype" in missing
+    row = {
+        "func": focus["func"],
+        "excess": focus["excess"],
+        "over": 0,
+        "given": 0,
+        "made": 0,
+        "ratio": 0,
+        "calls": 1,
+        "test": "test",
+    }
+    report = peak.report(row, focus)
+    assert any("narrowable live array" in line for line in report)
+    assert any("range unavailable (empty array)" in line for line in report)
+
+
+def test_a_focus_flags_packed_fields_and_repeat_owner_sites(tmp_path):
+    packed = _array_focus(tmp_path, "packed")
+    assert len(packed["packed_candidates"]) >= 2, packed
+    assert all(
+        "proj.py:" in line
+        for candidate in packed["packed_candidates"]
+        for line in (candidate["packed"], candidate["field"])
+    )
+    owner = _array_focus(tmp_path, "owner")
+    assert owner["repeat_candidates"], owner
+    report = peak.report(
+        {
+            "func": owner["func"],
+            "excess": owner["excess"],
+            "over": 0,
+            "given": 0,
+            "made": 0,
+            "ratio": 0,
+            "calls": 1,
+            "test": "test",
+        },
+        owner,
+    )
+    assert any("candidate" in line and "searchsorted" in line for line in report)
+
+
+def test_a_focus_ignores_unrelated_equal_length_integer_arrays(tmp_path):
+    focus = _array_focus(tmp_path, "unrelated")
+    assert not focus["packed_candidates"], focus
+
+
+def test_a_focus_excludes_arrays_allocated_before_the_call(tmp_path):
+    source = """
+import numpy as np
+
+held = np.ones(1 << 16)
+
+def uses_existing():
+    return float(held.sum())
+"""
+    tests = """
+from proj import uses_existing
+
+def test_uses_existing():
+    assert uses_existing() > 0
+"""
+    project = _project(tmp_path, source, tests)
+    [focus] = _run(
+        project,
+        project / "existing.jsonl",
+        "proj.py:uses_existing",
+        "tests/test_proj.py::test_uses_existing",
+    )
+    assert not focus["live"], focus
+    assert not focus["narrow"], focus
+
+
 def test_a_frame_s_own_arrays_and_a_view_s_buffer_are_counted_as_dying():
     def frame():
         own = np.ones(1000)

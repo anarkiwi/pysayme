@@ -149,6 +149,11 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   an untracked estimate, with a sampled call site when available. This residual can
   include runtime and measurement overhead; it does not identify an allocator. It is
   absent when Linux cannot reset or read the process high-water mark.
+  At the peak, focus inspects large arrays held by the active call stack and reports
+  narrower fitting integer dtypes, ranges, and allocation sites. It also flags candidate
+  packed/split arrays and arrays built by `repeat(arange(...), counts)`; those matches
+  are suggestions to inspect, not proof of wasted storage. Unsupported dtypes and empty
+  arrays have no reported range.
 - **`churn collect`** runs the tests with one backend and writes facts only. Without
   `--append` it starts the file afresh. `--native` records native stacks (memray);
   `--keep-captures DIR` keeps memray's capture files. The worker processes tests start
