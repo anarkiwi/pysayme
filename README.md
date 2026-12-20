@@ -41,6 +41,7 @@ have no reason.
 | `pysayme vectorize` | efficiency | yes | loops numpy replaces |
 | `pysayme churn gate A B` | efficiency | yes | a memory or GIL regression between two runs |
 | `pysayme churn verdicts F` | efficiency | yes | new memory findings against the allowlist |
+| [`pysayme org OWNER`](docs/duplicates/organization.md) | duplicates | no | shared Python bodies across GitHub repositories |
 | `pysayme rank` | duplicates | no | look-alikes written in another shape |
 | `pysayme advise` | efficiency | no | loops worth vectorizing, parallelizing or JIT-compiling; GIL-bound thread pools |
 | `pysayme peak` | efficiency | no | calls ranked by peak memory |

@@ -25,6 +25,7 @@ from . import (
     gil,
     interpreter,
     notes,
+    org,
     peak,
     policy,
     probes,
@@ -37,7 +38,7 @@ from . import (
 )
 from .config import load_config
 
-COMMANDS = ("check", "rank", "vectorize", "advise", "peak", "churn")
+COMMANDS = ("check", "org", "rank", "vectorize", "advise", "peak", "churn")
 NO_NOISE = " (no noise estimate: churn collect --repeat 2 makes one)"
 FOCUS_TIMEOUT = 30 * 60
 
@@ -259,6 +260,7 @@ def parser():
     )
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="command", required=True)
+    org.arguments(sub)
     c = sub.add_parser("check", help="report duplicates; exit 1 if any are new")
     _common(c)
     c.add_argument("--copy", type=float, help="Jaccard threshold for a copy")
@@ -926,6 +928,8 @@ def main(argv=None):
     if not argv or argv[0] not in COMMANDS + ("-h", "--help", "--version"):
         argv.insert(0, "check")
     a = parser().parse_args(argv)
+    if a.command == "org":
+        return org.run(a)
     over = {k: getattr(a, k, None) for k in ("dists", "jobs", "copy", "inlined")}
     flags = ("private", "cache", "self_join", "behaviour", "vectorize")
     over.update({k: getattr(a, k, None) for k in flags})
