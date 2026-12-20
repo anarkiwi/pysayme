@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 
+from tqdm import tqdm
+
 from . import (
     __version__,
     advise,
@@ -37,6 +39,7 @@ from .config import load_config
 
 COMMANDS = ("check", "rank", "vectorize", "advise", "peak", "churn")
 NO_NOISE = " (no noise estimate: churn collect --repeat 2 makes one)"
+FOCUS_TIMEOUT = 30 * 60
 
 
 def _common(p):
@@ -234,6 +237,13 @@ def _runners(sub):
     )
     k.add_argument("--no-focus", action="store_true", help="rank only, run no focus")
     k.add_argument(
+        "--focus-timeout",
+        type=float,
+        default=FOCUS_TIMEOUT,
+        metavar="SECONDS",
+        help=f"maximum time for each focus rerun (default {FOCUS_TIMEOUT:g})",
+    )
+    k.add_argument(
         "--floor",
         action="store_true",
         help="also say whether each ranked function would lower through XLA (jax.numpy): "
@@ -402,12 +412,29 @@ def _peak(a):
                     peak.FOCUS: row["func"],
                     peak.GIVEN: str(row["given"]),
                 }
-                _pytest(
-                    peak.__name__, [*flags, "-q", row["test"]], run_env,
-                    capture_output=True,
-                )  # fmt: skip
+                _, timed_out = _focus(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        "-p",
+                        peak.__name__,
+                        *flags,
+                        "-q",
+                        row["test"],
+                    ],
+                    run_env,
+                    a.focus_timeout,
+                    f"pysayme: focus {row['func']}",
+                )
                 got = churn.read_records(out)
                 focus = got[0] if got else None
+                if timed_out:
+                    print(
+                        f"pysayme: focus timed out after {a.focus_timeout:g}s; "
+                        "showing the survey result without focus details",
+                        file=sys.stderr,
+                    )
             print("\n".join(peak.report(row, focus)))
             if row["func"] in lowers:
                 why = lowers[row["func"]]
@@ -457,6 +484,44 @@ def _pytest(plugin: str, args, env: dict, python: str = sys.executable, **kwargs
         env=env,
         check=False,
         **kwargs,
+    )
+
+
+def _focus(command, env: dict, timeout: float, desc: str):
+    """Run one focus with live progress and a bound; return its process and timeout flag."""
+    started = time.monotonic()
+    with tempfile.TemporaryFile(mode="w+t") as output:
+        with subprocess.Popen(
+            command, env=env, stdout=output, stderr=subprocess.STDOUT, text=True
+        ) as child:
+            with tqdm(
+                total=timeout, desc=desc, unit="s", file=sys.stderr, leave=True
+            ) as progress:
+                timed_out = False
+                while child.poll() is None:
+                    elapsed = time.monotonic() - started
+                    if elapsed >= timeout:
+                        timed_out = True
+                        child.kill()
+                        break
+                    try:
+                        child.wait(timeout=min(1.0, timeout - elapsed))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    progress.update(
+                        min(
+                            1.0,
+                            timeout - progress.n,
+                            max(0.0, time.monotonic() - started - progress.n),
+                        )
+                    )
+                if timed_out:
+                    child.wait()
+            output.seek(0)
+            stdout = output.read()
+    return (
+        subprocess.CompletedProcess(command, child.returncode, stdout, ""),
+        timed_out,
     )
 
 

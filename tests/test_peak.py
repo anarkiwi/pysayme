@@ -12,6 +12,7 @@ import numpy as np
 from conftest import launch
 from pysayme import churn, peak, policy, trace
 from pysayme.policy import Policy
+from pysayme import cli
 from pysayme.cli import _flags
 
 PROJECT = """
@@ -114,6 +115,48 @@ def test_a_focus_charges_a_peak_inside_a_c_call_to_the_line_that_made_it(project
 def test_flags_keep_options_and_drop_paths_and_spreading():
     args = ["-q", "-n", "4", "-m", "not slow", "-p", "no:x", "--no-pysayme", "tests"]
     assert _flags(args) == ["-q", "-p", "no:x", "--no-pysayme"]
+
+
+def test_focus_timeout_is_bounded_and_shows_progress(capsys):
+    done, timed_out = cli._focus(
+        [sys.executable, "-c", "import time; time.sleep(2)"],
+        os.environ,
+        0.1,
+        "focus fixture",
+    )
+    assert timed_out
+    assert done.returncode != 0
+    assert "focus fixture" in capsys.readouterr().err
+
+
+def test_focus_returns_successful_child_output():
+    done, timed_out = cli._focus(
+        [sys.executable, "-c", "print('complete')"], os.environ, 2, "focus fixture"
+    )
+    assert not timed_out
+    assert done.returncode == 0
+    assert done.stdout.strip() == "complete"
+
+
+def test_focus_snapshot_checkpoints_grow_geometrically(monkeypatch):
+    focus = peak.Focus("proj.py:focused")
+    focus.entry = 0
+    focus.next = peak.BLOCK
+    current = peak.BLOCK
+    snapshots = []
+    monkeypatch.setattr(peak, "_traced", lambda: (current, current))
+    monkeypatch.setattr(
+        peak.tracemalloc, "take_snapshot", lambda: snapshots.append(None)
+    )
+    focus._watch()
+    assert focus.next == 2 * peak.BLOCK
+    current = 2 * peak.BLOCK - 1
+    focus._watch()
+    assert len(snapshots) == 1
+    current = 2 * peak.BLOCK
+    focus._watch()
+    assert focus.next == 4 * peak.BLOCK
+    assert len(snapshots) == 2
 
 
 def test_an_exception_through_library_code_leaves_the_survey_running(tmp_path):

@@ -18,11 +18,12 @@ Two passes over the test suite, both with ``tracemalloc`` (numpy reports its buf
    A test that starts, stops, clears or resets ``tracemalloc`` itself is survived where
    it can be (`Guard`) and named.
 2. **Focus** (``PYSAYME_PEAK_FOCUS=<func>``), one test at a time: while the function runs,
-   every call is watched. At each new high-water mark a snapshot (25 frames) is taken; the
-   last one, near the peak, gives the live blocks the call made, by the project line and
-   the line inside the dependency that allocated them. The peak inside each C call
-   (memory a numpy or LAPACK routine allocates and frees before it returns) is charged to
-   the Python line that made the call, the dependency's own line when a library made it.
+   every call is watched. At geometrically spaced increases in traced memory, a snapshot
+   (25 frames) is taken; the last one, near the peak, gives the live blocks the call made,
+   by the project line and the line inside the dependency that allocated them. The peak
+   inside each C call (memory a numpy or LAPACK routine allocates and frees before it
+   returns) is charged to the Python line that made the call, the dependency's own line
+   when a library made it.
    With ``PYSAYME_PEAK_GIVEN``, the survey's input size, a call of that size that repeats
    one already made in the test is reported before a first call.
 
@@ -386,7 +387,7 @@ class Focus(guard.Traced):
             self.snapshot = None
             self.snapshot = tracemalloc.take_snapshot()
             self.high = _traced()[0]
-            self.next = self.high + max(BLOCK, (self.high - self.entry) // 4)
+            self.next = self.high + max(BLOCK, self.high - self.entry)
 
     def _caller(self):
         frame = _frame(2)
