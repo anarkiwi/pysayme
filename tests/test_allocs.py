@@ -216,7 +216,7 @@ def test_xdist_workers_each_write_and_the_controller_does_not(project):
 def test_qualnames_follow_classes_nesting_and_generator_frames(tmp_path):
     path = tmp_path / "m.py"
     path.write_text(
-        "class A:\n"
+        "\nclass A:\n"
         "    def f(self):\n"
         "        def g():\n"
         "            return 1\n"
