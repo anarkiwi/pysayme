@@ -22,6 +22,41 @@ Setup and teardown are charged to the test running them. Nested timings
 overlap, and the survey excludes work in other threads and child processes.
 Run separately from other profilers that need cProfile's monitoring slot.
 
+## Targeted replay
+
+With pytest 8.2 or newer, replay selected test cases under one elapsed deadline.
+
+```python
+from pysayme.target import targeted_trace
+
+report = targeted_trace(
+    ["tests/test_draw.py::test_left[8]", "tests/test_draw.py::test_right[8]"],
+    cwd=".",
+    seconds=120,
+)
+if report["complete"]:
+    print(report["cross_tests"])
+else:
+    print(report["diagnostics"])
+```
+
+The first serial pytest run discovers shared test helpers and resource calls.
+The second traces ordinary synchronous module functions called by several
+selected tests and the standard primitives. Review the JSON-compatible
+`discovery`, `helpers` and `cross_tests` fields together. Matching arguments
+alone cannot establish that a helper is pure. Decorated fixtures, local
+functions, methods and generators are outside automatic helper selection.
+
+Pass root-relative pytest node IDs for individual cases. Both runs execute
+the tests, including setup, teardown and any external side effects.
+Each subprocess uses a temporary output directory under `cwd`, sets
+`PYTEASTRAINER_CHILD=1`, and disables the static gate, pytest-cov and xdist.
+Project addopts and PYTEST_ADDOPTS are cleared. Use `pytest_args` for project
+options and `-o` overrides. Omit options for the disabled plugins and any
+additional selectors. Skips, failures and timeouts produce an incomplete
+report. A timeout kills the replay process group. Any successful discovery
+results remain available if the second stage fails.
+
 ## Use
 
 Turn it on in `pyproject.toml`, or per run:
