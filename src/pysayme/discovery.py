@@ -6,6 +6,7 @@ import json
 import subprocess
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
+from os import environ
 
 import pytest
 
@@ -91,6 +92,10 @@ def pytest_sessionfinish(session):
     if hasattr(config, "workeroutput"):
         config.workeroutput["discovery"] = rows
         return
-    path = config.rootpath / ".pysayme" / "discovery.json"
+    path = Path(
+        environ.get(
+            "PYSAYME_DISCOVERY_OUTPUT", config.rootpath / ".pysayme" / "discovery.json"
+        )
+    )
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps(ranked(rows), indent=2) + "\n", encoding="utf-8")
