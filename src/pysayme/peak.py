@@ -50,6 +50,7 @@ from . import (
     guard,
     naming,
     policy,
+    runtime,
     trace,
 )
 from .arraylike import isa
@@ -74,6 +75,9 @@ FRAMES = 25
 NESTED = 0.9
 #: Lines reported per focus.
 LINES = 6
+#: C returns between RSS reads during a focus.
+RSS_INTERVAL = 256
+RSS_ABSENT = "absent"
 _MAIN = naming.MAIN
 #: Bound now: at interpreter exit a module's globals are cleared before its callbacks.
 _ident = threading.get_ident
@@ -323,6 +327,12 @@ class Focus(guard.Traced):
         self.snapshot = None
         self.calls: list = []  # [entry, inner peak, line, name, nested peak]
         self.c_peaks: dict = {}
+        self.rss_start = None
+        self.rss_high = None
+        self.rss_line = None
+        self.rss_candidate = None
+        self.rss_calls = 0
+        self.rss_enabled = False
         self.valid = True
         self.key = (False, False)
 
@@ -354,6 +364,11 @@ class Focus(guard.Traced):
             self.valid = _is_tracing()
             self.entry, _ = _traced()
             self.guard.reset()
+            self.rss_start = runtime.status().get("VmRSS")
+            self.rss_enabled = self.rss_start is not None and runtime.reset_peak()
+            if self.rss_enabled and runtime.status().get("VmHWM") is None:
+                self.rss_enabled = False
+            self.rss_high = self.rss_start
             self.high = self.entry
             self.next = self.entry + BLOCK
             events = sys.monitoring.events
@@ -393,6 +408,16 @@ class Focus(guard.Traced):
         frame = _frame(2)
         return self.names.line(frame.f_code.co_filename, frame.f_lineno)
 
+    def _sample_rss(self, line=None):
+        if not self.rss_enabled:
+            return
+        high = runtime.status().get("VmHWM")
+        if high is None:
+            self.rss_enabled = False
+        elif high > self.rss_high:
+            self.rss_high = high
+            self.rss_line = line
+
     def called(self, _code, _offset, function, _arg):
         if _ident() != _MAIN:
             return None
@@ -412,6 +437,7 @@ class Focus(guard.Traced):
         if _python(function):
             return None
         entry, inner_peak, line, name, nested = self.calls.pop()
+        self.rss_candidate = line
         peak = max(inner_peak, _traced()[1])
         self.peak = max(self.peak, peak)
         transient = peak - entry
@@ -424,6 +450,9 @@ class Focus(guard.Traced):
         if transient >= self.min_bytes and nested < NESTED * transient:
             key = (line, name)
             self.c_peaks[key] = max(self.c_peaks.get(key, 0), transient)
+        self.rss_calls += 1
+        if self.rss_calls % RSS_INTERVAL == 0:
+            self._sample_rss(line)
         self._watch()
         return None
 
@@ -444,6 +473,17 @@ class Focus(guard.Traced):
         if not self.valid or not _is_tracing():
             self.snapshot = None
             return
+        self._sample_rss(self.rss_line or self.rss_candidate)
+        untracked = RSS_ABSENT
+        if self.rss_enabled:
+            try:
+                page = os.sysconf("SC_PAGE_SIZE")
+            except (OSError, ValueError):
+                self.rss_enabled = False
+            else:
+                rss_growth = max(0, self.rss_high - self.rss_start)
+                traced_growth = max(0, excess)
+                untracked = max(0, rss_growth - traced_growth - page)
         if held is not None and excess <= held["excess"]:
             return
         live: dict = {}
@@ -474,6 +514,10 @@ class Focus(guard.Traced):
             "repeat": self.key[1],
             "touched": sorted(self.guard.touched.get(self.scope, ())),
             "high": self.high - self.entry,
+            "untracked": untracked,
+            "untracked_at": (
+                self.rss_line if isinstance(untracked, int) and untracked else None
+            ),
             "live": sorted(([*k, v] for k, v in live.items()), key=lambda t: -t[2])[
                 :LINES
             ],
@@ -600,4 +644,17 @@ def report(row: dict, focus: dict | None) -> list[str]:
             out.append(f"    live at the peak: {place}{via}: {mb(size)}")
         for line, name, size in focus["c_peaks"]:
             out.append(f"    peak inside {name}, called at {line}: +{mb(size)}")
+        gap = focus.get("untracked", RSS_ABSENT)
+        if gap == RSS_ABSENT:
+            out.append("    RSS beyond tracemalloc (untracked estimate): unavailable")
+        elif gap:
+            place = focus.get("untracked_at")
+            via = f" near {place}" if place else ""
+            out.append(
+                f"    RSS beyond tracemalloc (untracked estimate): about {mb(gap)}{via}"
+            )
+        else:
+            out.append(
+                "    RSS beyond tracemalloc (untracked estimate): no positive gap"
+            )
     return out

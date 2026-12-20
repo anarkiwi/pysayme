@@ -320,6 +320,86 @@ def test_a_focus_reports_a_repeat_at_the_size_over_the_first_call(tmp_path):
     assert focus["repeat"] and focus["excess"] < 1 << 20, focus
 
 
+NATIVE = """
+import ctypes
+
+libc = ctypes.CDLL(None)
+libc.malloc.argtypes = [ctypes.c_size_t]
+libc.malloc.restype = ctypes.c_void_p
+held = None
+
+def native(n):
+    global held
+    held = libc.malloc(n)
+    ctypes.memset(held, 1, n)
+    return n
+
+def python(n):
+    global held
+    held = bytearray(n)
+    return n
+"""
+
+NATIVE_TESTS = """
+from proj import native, python
+
+def test_native():
+    assert native(32 << 20) == 32 << 20
+
+def test_python():
+    assert python(32 << 20) == 32 << 20
+"""
+
+
+def test_a_focus_reports_rss_beyond_tracemalloc_for_native_allocations(tmp_path):
+    project = _project(tmp_path, NATIVE, NATIVE_TESTS)
+    [focus] = _run(
+        project,
+        project / "native.jsonl",
+        "proj.py:native",
+        "tests/test_proj.py::test_native",
+    )
+    assert focus["untracked"] > 24 << 20, focus
+    assert focus["untracked_at"].startswith("proj.py:"), focus
+
+
+def test_a_focus_does_not_report_traced_python_allocation_as_native(tmp_path):
+    project = _project(tmp_path, NATIVE, NATIVE_TESTS)
+    [focus] = _run(
+        project,
+        project / "python.jsonl",
+        "proj.py:python",
+        "tests/test_proj.py::test_python",
+    )
+    row = {
+        "func": focus["func"],
+        "excess": focus["excess"],
+        "over": 0,
+        "given": 0,
+        "made": 0,
+        "ratio": 0,
+        "calls": 1,
+        "test": "test",
+    }
+    lines = peak.report(row, focus)
+    assert any("untracked estimate" in line for line in lines)
+    assert not any("native" in line for line in lines)
+
+
+def test_a_focus_marks_unavailable_rss_as_absent(monkeypatch):
+    focus = peak.Focus("proj.py:native")
+    focus.valid = True
+    focus.key = (False, False)
+    focus.entry = 0
+    focus.peak = 1 << 20
+    focus.rss_enabled = False
+    monkeypatch.setattr(peak, "_is_tracing", lambda: True)
+    focus._close()
+    best = focus.best
+    assert best is not None
+    assert best["untracked"] == peak.RSS_ABSENT
+
+
 GUARDED = """
 import tracemalloc
 import numpy as np
