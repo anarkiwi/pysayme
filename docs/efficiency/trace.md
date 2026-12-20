@@ -369,6 +369,9 @@ dependencies before sharing. Related groups have a null scope suggestion.
 hex digest or `None` when unsupported. Skip comparisons involving `None`.
 Supported values include Python scalars, paths, lists, tuples, sets, dictionaries,
 enums, dataclasses and simple NumPy arrays and scalars. Array order follows
-logical indices. Dictionary insertion order and set order are ignored.
+logical indices. Dictionary insertion order is preserved. Set order is ignored.
+Python functions include bytecode, constants, defaults and closure values.
+External globals and runtime state are outside the key. Compare functions
+only in matching interpreter versions and environments.
 The function does not fall back to object representations. Use it for
 advisory comparisons within a version, never as proof of equivalent behavior.

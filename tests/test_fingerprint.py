@@ -49,11 +49,12 @@ def test_type_and_value():
     assert len(keys) == len(values)
 
 
-def test_unordered_maps_and_array_layout():
+def test_dict_order_and_array_layout():
     data = np.arange(6).reshape(2, 3)
     result = key({"x": data, "y": Plan(3)})
     assert result is not None
-    assert result == key({"y": Plan(3), "x": np.asfortranarray(data)})
+    assert result == key({"x": np.asfortranarray(data), "y": Plan(3)})
+    assert result != key({"y": Plan(3), "x": data})
     for other in (data.ravel(), data.astype(float), data + 1):
         assert result != key({"x": other, "y": Plan(3)})
 
@@ -88,3 +89,20 @@ def test_shared_fixture(other, scope):
         [{**call, "scope": name} for name in ("a.py::C::t[0]", other)]
     )
     assert group["fixture_scope"] == scope
+
+
+def test_function_captures_defaults_and_code():
+    def factory(scale, offset=1, start=0):
+        def transform(data, base=offset, *, initial=start):
+            return [value * scale + base for value in data[initial:]]
+
+        return transform
+
+    digest = key(factory(2))
+    assert digest is not None
+    assert digest == key(factory(2))
+    assert digest != key(factory(3))
+    assert digest != key(factory(2, 3))
+    assert digest != key(factory(2, start=1))
+    assert key(factory(object())) is None
+    assert key(lambda x: x + 1) != key(lambda x: x + 2)
