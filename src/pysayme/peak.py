@@ -35,11 +35,15 @@ from __future__ import annotations
 
 # pylint: disable=too-many-instance-attributes
 
+import ast
+import functools
+import linecache
 import os
 import sys
 import threading
 import tracemalloc
 import types
+import weakref
 
 import numpy as np
 
@@ -85,6 +89,115 @@ _ident = threading.get_ident
 
 #: Members of a container or fields of an object counted, and how deep.
 MEMBERS, DEPTH = 64, 2
+ARRAY_SAMPLE = 64
+
+
+def _held_arrays(value, found, seen, depth=0):
+    """Append distinct arrays reachable through the same bounded members as `_arrays`."""
+    ident = id(value)
+    if ident in seen:
+        return
+    seen.add(ident)
+    if isa(value, np.ndarray):
+        found.append(value)
+        return
+    if depth >= DEPTH or value is None or isa(value, (str, bytes, int, float)):
+        return
+    if type(value) in (tuple, list):  # pylint: disable=unidiomatic-typecheck
+        members = value[:MEMBERS]
+    elif type(value) is dict:  # pylint: disable=unidiomatic-typecheck
+        members = list(value.values())[:MEMBERS]
+    else:
+        fields = arraylike.fields(value)
+        if fields is None:
+            return
+        members = list(fields.values())[:MEMBERS]
+    for member in members:
+        _held_arrays(member, found, seen, depth + 1)
+
+
+@functools.lru_cache(maxsize=128)
+def _repeat_sites(filename):
+    """Source lines that build owners with ``repeat(arange(...), counts)``."""
+    try:
+        tree = ast.parse("".join(linecache.getlines(filename)), filename)
+    except (OSError, SyntaxError, ValueError):
+        return frozenset()
+
+    def call_name(node, name):
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == name
+        )
+
+    return frozenset(
+        node.lineno
+        for node in ast.walk(tree)
+        if call_name(node, "repeat") and node.args and call_name(node.args[0], "arange")
+    )
+
+
+def _smallest_dtype(lo, hi, dtype):
+    """The smallest narrower integer dtype that contains the observed range."""
+    for kind in (
+        np.uint8,
+        np.int8,
+        np.uint16,
+        np.int16,
+        np.uint32,
+        np.int32,
+        np.uint64,
+        np.int64,
+    ):
+        candidate = np.dtype(kind)
+        if candidate.itemsize >= dtype.itemsize:
+            continue
+        limits = np.iinfo(candidate)
+        if limits.min <= lo <= hi <= limits.max:
+            return candidate.name
+    return None
+
+
+def _packed_fields(arrays):
+    """Likely bit fields beside a packed integer array, checked on bounded samples."""
+    found = set()
+    for packed in arrays:
+        packed_range = packed.get("range")
+        if not packed_range or packed_range[0] < 0 or not packed.get("sample"):
+            continue
+        packed_bits = np.dtype(packed["dtype"]).itemsize * 8
+        related = []
+        for field in arrays:
+            field_range = field.get("range")
+            samples = field.get("sample")
+            same_size = field.get("shape") == packed.get("shape")
+            usable = field_range and field_range[0] >= 0 and samples
+            same_samples = len(samples or ()) == len(packed["sample"])
+            if (
+                field is packed
+                or not same_size
+                or not usable
+                or not same_samples
+                or field_range[0] == field_range[1]
+            ):
+                continue
+            width = max(1, field_range[1].bit_length())
+            if width >= packed_bits:
+                continue
+            mask = (1 << width) - 1
+            if any(
+                all(
+                    ((value >> shift) & mask) == target
+                    for value, target in zip(packed["sample"], samples)
+                )
+                for shift in range(packed_bits - width + 1)
+            ):
+                related.append(field)
+        if len(related) >= 2:
+            for field in related:
+                found.add((packed.get("site"), field.get("site"), packed["bytes"]))
+    return sorted(found, key=lambda item: -item[2])
 
 
 def _arrays(value, depth=0, seen=None) -> int:
@@ -314,6 +427,7 @@ class Focus(guard.Traced):
         self.pools: dict = {}
         self.outer = self.inner = None
         self.scope = "-"
+        self.array_cache: dict = {}
         self._reset()
 
     @property
@@ -333,6 +447,9 @@ class Focus(guard.Traced):
         self.rss_candidate = None
         self.rss_calls = 0
         self.rss_enabled = False
+        self.arrays: list = []
+        self.packed_candidates: list = []
+        self.repeat_candidates: list = []
         self.valid = True
         self.key = (False, False)
 
@@ -407,6 +524,107 @@ class Focus(guard.Traced):
     def _caller(self):
         frame = _frame(2)
         return self.names.line(frame.f_code.co_filename, frame.f_lineno)
+
+    def _array_facts(self, array):
+        ident = id(array)
+        cached = self.array_cache.get(ident)
+        if cached is not None and cached[0]() is array:
+            return cached[1]
+        dtype = array.dtype
+        lo = hi = fits = None
+        why = "unsupported dtype"
+        sample = ()
+        if dtype.kind in "iub":
+            if array.size:
+                lo, hi = int(array.min()), int(array.max())
+                if dtype.kind in "iu":
+                    fits = _smallest_dtype(lo, hi, dtype)
+                    why = "no narrower integer dtype fits" if fits is None else None
+                else:
+                    why = None
+                count = min(ARRAY_SAMPLE, array.size)
+                if count == 1:
+                    indices = [0]
+                else:
+                    indices = [
+                        i * (array.size - 1) // (count - 1) for i in range(count)
+                    ]
+                sample = tuple(map(int, array.flat[indices]))
+            else:
+                why = "empty array"
+        allocation = tracemalloc.get_object_traceback(array)
+        site = filename = line = None
+        repeat_site = None
+        if allocation:
+            numpy_root = os.path.dirname(np.__file__) + os.sep
+            visible = [
+                frame
+                for frame in allocation
+                if not os.path.realpath(frame.filename).startswith(numpy_root)
+            ]
+            location = visible[-1] if visible else allocation[-1]
+            filename, line = (
+                location.filename,
+                location.lineno,
+            )  # pylint: disable=no-member
+            site = self.names.line(filename, line)
+            for frame in allocation:
+                if frame.lineno in _repeat_sites(
+                    frame.filename
+                ):  # pylint: disable=no-member
+                    repeat_site = self.names.line(
+                        frame.filename, frame.lineno
+                    )  # pylint: disable=no-member
+        fact = {
+            "site": site,
+            "filename": filename,
+            "line": line,
+            "repeat_site": repeat_site,
+            "dtype": dtype.name,
+            "bytes": array.nbytes,
+            "shape": array.shape,
+            "range": [lo, hi] if lo is not None else None,
+            "fits": fits,
+            "why": why,
+            "sample": sample,
+        }
+
+        try:
+            ref = weakref.ref(array)
+        except TypeError:
+            return fact
+        self.array_cache[ident] = (ref, fact)
+        return fact
+
+    def _inspect_arrays(self):
+        frame = _frame(1)
+        arrays = []
+        seen = set()
+        inside = False
+        while frame is not None:
+            for value in frame.f_locals.values():
+                _held_arrays(value, arrays, seen)
+            if frame.f_code is self.code:
+                inside = True
+                break
+            frame = frame.f_back
+        if not inside:
+            return []
+        facts = [
+            self._array_facts(array)
+            for array in arrays
+            if array.nbytes >= self.min_bytes or array.size == 0
+        ]
+        active = {id(array) for array in arrays}
+        for ident in self.array_cache.keys() - active:
+            self.array_cache.pop(ident, None)
+        self.packed_candidates = _packed_fields(facts)
+        self.repeat_candidates = [
+            (fact["repeat_site"], fact["bytes"])
+            for fact in facts
+            if fact["repeat_site"] is not None
+        ]
+        return facts
 
     def _sample_rss(self, line=None):
         if not self.rss_enabled:
@@ -484,6 +702,7 @@ class Focus(guard.Traced):
                 rss_growth = max(0, self.rss_high - self.rss_start)
                 traced_growth = max(0, excess)
                 untracked = max(0, rss_growth - traced_growth - page)
+        self.arrays = self._inspect_arrays()
         if held is not None and excess <= held["excess"]:
             return
         live: dict = {}
@@ -518,6 +737,38 @@ class Focus(guard.Traced):
             "untracked_at": (
                 self.rss_line if isinstance(untracked, int) and untracked else None
             ),
+            "narrow": sorted(
+                (
+                    {
+                        "site": fact["site"],
+                        "dtype": fact["dtype"],
+                        "fits": fact["fits"],
+                        "range": fact["range"],
+                        "bytes": fact["bytes"],
+                    }
+                    for fact in self.arrays
+                    if fact["fits"] is not None
+                ),
+                key=lambda fact: -fact["bytes"],
+            )[:LINES],
+            "array_unavailable": [
+                {
+                    "site": fact["site"],
+                    "dtype": fact["dtype"],
+                    "bytes": fact["bytes"],
+                    "why": fact["why"],
+                }
+                for fact in self.arrays
+                if fact["range"] is None and fact["why"] is not None
+            ][:LINES],
+            "packed_candidates": [
+                {"packed": packed, "field": field, "bytes": size}
+                for packed, field, size in self.packed_candidates[:LINES]
+            ],
+            "repeat_candidates": [
+                {"site": site, "bytes": size}
+                for site, size in self.repeat_candidates[:LINES]
+            ],
             "live": sorted(([*k, v] for k, v in live.items()), key=lambda t: -t[2])[
                 :LINES
             ],
@@ -607,6 +858,57 @@ def _python(function) -> bool:
     )
 
 
+def _focus_lines(focus: dict) -> list[str]:
+    """The additional details collected during one focus run."""
+    out = []
+    if not focus.get("repeat", True):
+        out.append(
+            "    focus: the test made no second call at this size; one-time costs may be in it"
+        )
+    if focus.get("touched"):
+        out.append(f"    focus test touched tracemalloc: {', '.join(focus['touched'])}")
+    for place, deep, size in focus["live"]:
+        via = f" -> {deep}" if deep else ""
+        out.append(f"    live at the peak: {place}{via}: {mb(size)}")
+    for line, name, size in focus["c_peaks"]:
+        out.append(f"    peak inside {name}, called at {line}: +{mb(size)}")
+    gap = focus.get("untracked", RSS_ABSENT)
+    if gap == RSS_ABSENT:
+        out.append("    RSS beyond tracemalloc (untracked estimate): unavailable")
+    elif gap:
+        place = focus.get("untracked_at")
+        via = f" near {place}" if place else ""
+        out.append(
+            f"    RSS beyond tracemalloc (untracked estimate): about {mb(gap)}{via}"
+        )
+    else:
+        out.append("    RSS beyond tracemalloc (untracked estimate): no positive gap")
+    for array in focus.get("narrow", ()):
+        site = array["site"] or "allocation site unavailable"
+        lo, hi = array["range"]
+        out.append(
+            f"    narrowable live array at {site}: {array['dtype']} -> "
+            f"{array['fits']} ({lo}..{hi}), {mb(array['bytes'])}"
+        )
+    for array in focus.get("array_unavailable", ()):
+        site = array["site"] or "allocation site unavailable"
+        out.append(
+            f"    live array at {site}: {array['dtype']}, {mb(array['bytes'])}; "
+            f"range unavailable ({array['why']})"
+        )
+    for candidate in focus.get("packed_candidates", ()):
+        out.append(
+            f"    candidate packed/split arrays: {candidate['packed']} and "
+            f"{candidate['field']} ({mb(candidate['bytes'])})"
+        )
+    for candidate in focus.get("repeat_candidates", ()):
+        out.append(
+            f"    candidate repeat owner at {candidate['site']}: "
+            f"{mb(candidate['bytes'])}; consider searchsorted on starts/counts"
+        )
+    return out
+
+
 def report(row: dict, focus: dict | None) -> list[str]:
     """The lines of one ranked call, with its focus if it ran."""
     within = f", reached inside {row['within']}" if row.get("within") else ""
@@ -630,31 +932,5 @@ def report(row: dict, focus: dict | None) -> list[str]:
             f"    also the peak of: {names}" + (f" (+{more})" if more > 0 else "")
         )
     if focus:
-        if not focus.get("repeat", True):
-            out.append(
-                "    focus: the test made no second call at this size; one-time costs "
-                "may be in it"
-            )
-        if focus.get("touched"):
-            out.append(
-                f"    focus test touched tracemalloc: {', '.join(focus['touched'])}"
-            )
-        for place, deep, size in focus["live"]:
-            via = f" -> {deep}" if deep else ""
-            out.append(f"    live at the peak: {place}{via}: {mb(size)}")
-        for line, name, size in focus["c_peaks"]:
-            out.append(f"    peak inside {name}, called at {line}: +{mb(size)}")
-        gap = focus.get("untracked", RSS_ABSENT)
-        if gap == RSS_ABSENT:
-            out.append("    RSS beyond tracemalloc (untracked estimate): unavailable")
-        elif gap:
-            place = focus.get("untracked_at")
-            via = f" near {place}" if place else ""
-            out.append(
-                f"    RSS beyond tracemalloc (untracked estimate): about {mb(gap)}{via}"
-            )
-        else:
-            out.append(
-                "    RSS beyond tracemalloc (untracked estimate): no positive gap"
-            )
+        out.extend(_focus_lines(focus))
     return out
