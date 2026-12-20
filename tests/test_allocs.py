@@ -3,7 +3,6 @@
 # pylint: disable=unbalanced-tuple-unpacking
 import os
 import sys
-import textwrap
 
 import pytest
 
@@ -217,19 +216,14 @@ def test_xdist_workers_each_write_and_the_controller_does_not(project):
 def test_qualnames_follow_classes_nesting_and_generator_frames(tmp_path):
     path = tmp_path / "m.py"
     path.write_text(
-        textwrap.dedent(
-            """
-        class A:
-            def f(self):
-                def g():
-                    return 1
-                return g()
-
-        def h():
-            return sum(x for x in range(3))
-        x = 1
-        """
-        )
+        "class A:\n"
+        "    def f(self):\n"
+        "        def g():\n"
+        "            return 1\n"
+        "        return g()\n\n"
+        "def h():\n"
+        "    return sum(x for x in range(3))\n"
+        "x = 1\n"
     )
     defs = allocs._Defs()  # pylint: disable=protected-access
     assert defs.qualname(str(path), 3, "f") == "A.f"
