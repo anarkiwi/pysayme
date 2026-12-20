@@ -922,6 +922,12 @@ The churn rules:
   - by `amplification`, the drivers handed a path that read their own data come first.
 
   Each function is printed with both ratios where both backends were loaded.
+- **Temporary allocation candidates** compare a function's own memray allocation volume with
+  its maximum observed tracemalloc excess. A high ratio means much memory was allocated
+  relative to the function's largest observed excess and can indicate repeated temporary
+  allocations. It is a per-function signal, not proof that every allocation was temporary;
+  the largest memray site is shown for investigation. This section requires both memray
+  and tracemalloc facts. Functions without a positive comparable peak are omitted.
 - **Untracked tests** are named.
 
 The returned-array rules, each over arrays of at least `arrays-min-bytes`, largest first:

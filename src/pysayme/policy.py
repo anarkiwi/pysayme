@@ -52,9 +52,8 @@ The rules:
   time stalled on a held GIL, at least `gil-min-ms` of it; and the `gil-top` tests and
   lines with the most thread time waiting for the GIL, at least `gil-min-ms` of it.
   Advice only.
-- **What the GIL costs** (`gil_cost`, the gil backend's facts of a GIL run and a
-  free-threaded run of the same tests): the `gil-top` tests by wall time saved without
-  the GIL. Advice only.
+- **What the GIL costs** (`gil_cost`, the gil backend's facts of GIL and free-threaded
+  runs): the tests with the largest wall-time change. Advice only.
 - **Regressions** (`regressions`, over `churn.diff`'s ``delta`` rows): a measure that grew,
   outside the run-to-run noise (where the facts record one) by at least `gate-ratio` times
   (a measure new in the later run, or 0 before, counts as grown by any ratio) and by at
@@ -352,6 +351,42 @@ def churn_functions(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]
     by = {"self": "self_volume", "inclusive": "volume", "amplification": "amplified"}
     key = by[policy.churn_functions_by]
     rows.sort(key=lambda r: (-(r[key] or 0), -r["volume"], r["func"]))
+    return _top(rows, policy.churn_top)
+
+
+def temporary_churn(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
+    """Functions with high allocation volume relative to their observed peak excess.
+
+    This is a candidate signal for repeatedly created, short-lived temporaries; the
+    available peak is per function, so a site is shown as context rather than attribution.
+    """
+    rows = []
+    for row in facts.functions(metric="excess"):
+        peak, volume = row["max"], row["self_volume"]
+        if (
+            peak is None
+            or peak <= 0
+            or volume is None
+            or volume < policy.churn_min_bytes
+        ):
+            continue
+        sites = [
+            site
+            for site in facts.sites.values()
+            if site["func"] == row["func"]
+            and site["volume"]
+            and (policy.include_test_lines or site["line"] not in NOT_PROJECT)
+        ]
+        site = max(sites, key=lambda item: (item["volume"], item["line"]), default=None)
+        rows.append(
+            {
+                **row,
+                "temporary_ratio": volume / peak,
+                "site": site["line"] if site else None,
+                "site_volume": site["volume"] if site else None,
+            }
+        )
+    rows.sort(key=lambda row: (-row["temporary_ratio"], -row["volume"], row["func"]))
     return _top(rows, policy.churn_top)
 
 

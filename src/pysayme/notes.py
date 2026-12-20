@@ -92,6 +92,23 @@ def _churn_notes(facts, rules):
             f"  {r['func']}: {churn.mb(r['self_volume'])} its own, {churn.mb(r['volume'])} "
             f"with callees, in {r['allocations']} allocations{extra}"
         )
+    print("\npysayme: allocation volume relative to per-function peak excess:")
+    if "tracemalloc" not in facts.backends():
+        print("  unavailable: load tracemalloc facts alongside memray facts")
+    else:
+        temporary = policy.temporary_churn(facts, rules)
+        if not temporary:
+            print("  no comparable functions met the allocation volume threshold")
+        for r in temporary:
+            at = (
+                f"; largest site {r['site']} ({churn.mb(r['site_volume'])})"
+                if r["site"]
+                else ""
+            )
+            print(
+                f"  {r['func']}: {r['temporary_ratio']:.1f}x volume over peak excess "
+                f"({churn.mb(r['self_volume'])} / {churn.mb(r['max'])}){at}; candidate signal"
+            )
     untracked = [t for t in facts.tests.values() if not t.get("tracked")]
     if untracked:
         print(f"\npysayme: {len(untracked)} tests could not be tracked:")

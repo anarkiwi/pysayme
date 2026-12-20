@@ -3,7 +3,6 @@
 # pylint: disable=unbalanced-tuple-unpacking
 import os
 import sys
-import textwrap
 
 import pytest
 
@@ -144,6 +143,10 @@ def test_both_backends_join_on_the_function(project):
     assert [r["amplified"] for r in ranked] == sorted(
         (r["amplified"] or 0 for r in ranked), reverse=True
     )
+    temporary = policy.temporary_churn(facts, rules)
+    assert temporary[0]["func"] == "proj.py:churny"
+    assert temporary[0]["temporary_ratio"] > 1
+    assert temporary[0]["site"].startswith("proj.py:9#")
 
 
 def test_the_default_policy_ranks_lines_and_functions_by_churn(project, capsys):
@@ -171,6 +174,7 @@ def test_the_default_policy_ranks_lines_and_functions_by_churn(project, capsys):
     assert "-> numpy/_core/numeric.py:" in printed and "outlived it" in printed
     assert "held" not in printed  # no tracemalloc facts: no peak ranking
     assert "functions that allocated the most themselves" in printed
+    assert "unavailable: load tracemalloc facts alongside memray facts" in printed
 
 
 def test_a_policy_file_names_churn_settings(tmp_path):
@@ -211,17 +215,16 @@ def test_xdist_workers_each_write_and_the_controller_does_not(project):
 
 def test_qualnames_follow_classes_nesting_and_generator_frames(tmp_path):
     path = tmp_path / "m.py"
-    path.write_text(textwrap.dedent("""
-        class A:
-            def f(self):
-                def g():
-                    return 1
-                return g()
-
-        def h():
-            return sum(x for x in range(3))
-        x = 1
-        """))
+    path.write_text(
+        "\nclass A:\n"
+        "    def f(self):\n"
+        "        def g():\n"
+        "            return 1\n"
+        "        return g()\n\n"
+        "def h():\n"
+        "    return sum(x for x in range(3))\n"
+        "x = 1\n"
+    )
     defs = allocs._Defs()  # pylint: disable=protected-access
     assert defs.qualname(str(path), 3, "f") == "A.f"
     assert defs.qualname(str(path), 5, "g") == "A.f.<locals>.g"
