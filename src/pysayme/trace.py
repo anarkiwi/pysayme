@@ -16,7 +16,7 @@ It wraps numpy and scipy primitives that cost something (``PRIMITIVES``) and the
 the settings name, and records for each call its op, its arguments' keys, the nearest
 project frames that made it, each project frame's invocation (numbered through
 ``sys.monitoring``, so a repeat is keyed at the function both calls share), the process
-and the wall time. An argument's key is its name and value: a scalar by value, an array
+and elapsed duration. An argument's key is its name and value: a scalar by value, an array
 by a digest of its dtype, shape and bytes, a list, tuple, dict or dataclass by what it
 holds. An argument
 that cannot be keyed (an object with no value to read, a device tensor, an object array)
@@ -57,7 +57,7 @@ See ``docs/efficiency/trace.md``.
 kernels as Python and records each as one op. Kernels then run at interpreter speed, so counts are
 meaningful in that mode and times are not.
 
-Arrays are digested in full, so a trace is a measurement run and never a default. This
+Arrays are digested in full, so a trace is opt-in. This
 module imports numpy and not pytest, as every interpreter a traced run spawns imports it.
 """
 
@@ -348,6 +348,7 @@ class Call:
     stack: list = field(default_factory=list)
     #: Whether the serials name invocations exactly (``sys.monitoring`` was available).
     exact: bool = False
+    arguments: tuple = ()
 
 
 # -- keying ---------------------------------------------------------------------------------
@@ -495,24 +496,27 @@ def _named(bind, args: tuple, kwargs: dict) -> list[tuple[str, object]]:
     return [(f"#{at}", one) for at, one in enumerate(args)] + sorted(kwargs.items())
 
 
-def _key(bind, args: tuple, kwargs: dict) -> tuple[str, tuple, int, bool]:
-    """`(params, inputs, nbytes, unkeyable)` of a call, read before it runs.
+def _key(bind, args: tuple, kwargs: dict) -> tuple[str, tuple, int, bool, tuple]:
+    """`(params, inputs, nbytes, unkeyable, arguments)` of a call, read before it runs.
 
     An ``out`` argument is where the result goes, and ``overwrite_*``, ``workers`` and
     ``check_finite`` are how it is computed, not what from, so none is part of the key
     (the ``ignore`` setting adds more).
     """
     left = IGNORED + settings()["ignore"]
+    arguments = []
     scalars: list = []
     arrays: list = []
     size = 0
     try:
         for name, value in _named(bind, args, kwargs):
             if name not in left and not name.startswith("overwrite_"):
+                start = len(scalars)
                 size += _walk(value, name, scalars, arrays)
+                arguments.append((name, tuple(scalars[start:])))
     except _Unkeyable:
-        return "", (), 0, True
-    return ",".join(scalars), tuple(arrays), size, False
+        return "", (), 0, True, ()
+    return ",".join(scalars), tuple(arrays), size, False, tuple(arguments)
 
 
 # -- the trace --------------------------------------------------------------------------------
@@ -629,9 +633,8 @@ class Tool:  # pylint: disable=too-few-public-methods
 
 def sole_counts() -> tuple[int, int]:
     """The reference counts a reader of a frame's ``f_locals`` sees for an array only that
-    frame's locals hold, and for the buffer only such a view holds. Measured, with the loop
-    the readers use (`pysayme.peak`), since they differ by version: ``f_locals`` caches a
-    dict on the frame before 3.13 (PEP 667), and 3.14 borrows references on the stack.
+    frame holds, and for a buffer held by that view. Probe with the same loop as
+    the readers because frame caching and borrowed references vary by interpreter.
     """
 
     def probe():
@@ -658,7 +661,7 @@ PASSING = 0
 
 def holders(value) -> int:
     """How many references hold `value`, less those passing it here made. Pass the result
-    of an expression (an attribute, an item), as the measurement does, not a bare local
+    of an expression (an attribute, an item). Avoid a bare local
     name, which 3.14 may lend without a reference."""
     return sys.getrefcount(value) - PASSING
 
@@ -833,7 +836,7 @@ class Trace:
         """Append a call made at `where` (`_where`), whatever goes wrong: a trace is
         never the reason a run fails."""
         try:
-            params, inputs, size, unkeyable = key
+            params, inputs, size, unkeyable, arguments = key
             site, func, stack, exact = where
             call = Call(
                 op,
@@ -849,6 +852,7 @@ class Trace:
                 func,
                 stack,
                 exact,
+                arguments,
             )
             with self._lock:
                 self.calls.append(call)
@@ -936,7 +940,13 @@ def _recorded(op: str, function):
             try:
                 key = _key(bind, args, kwargs)
             except Exception:  # pylint: disable=broad-exception-caught
-                key = ("", (), 0, True)  # an argument that fails to key is unkeyable
+                key = (
+                    "",
+                    (),
+                    0,
+                    True,
+                    (),
+                )  # an argument that fails to key is unkeyable
             begin = time.perf_counter()
             try:
                 return function(*args, **kwargs)
@@ -1865,6 +1875,67 @@ def pytest_unconfigure(config) -> None:
         _TRACE = None
 
 
+def _projections(arguments, edges):
+    """Intern prefixes and suffixes to omit each parameter in linear space."""
+    fields = [(name, tuple(values)) for name, values in arguments]
+    suffix = [0]
+    for one in reversed(fields):
+        suffix.append(edges.setdefault((suffix[-1], one), len(edges) + 1))
+    prefix = 0
+    for (name, values), right in zip(fields, reversed(suffix[:-1])):
+        if values:
+            yield (name, prefix, right), values
+        prefix = edges.setdefault((prefix, (name, values)), len(edges) + 1)
+
+
+def cross_tests(calls) -> list[dict]:
+    """Index calls across scopes, retaining the differing parameter for related work."""
+    groups = collections.defaultdict(list)
+    edges = {}
+    for call in calls:
+        inputs = tuple(call["inputs"])
+        if (
+            call.get("unkeyable")
+            or call["scope"].startswith("collect:")
+            or (inputs and all(value.startswith("C:") for value in inputs))
+        ):
+            continue
+        base = call["op"], inputs
+        arguments = call.get("arguments", ())
+        exact = tuple((name, tuple(values)) for name, values in arguments)
+        groups[base, None, exact or call["params"]].append((call, ()))
+        if inputs or len(arguments) > 1:
+            for (name, left, right), variant in _projections(arguments, edges):
+                groups[base, name, (left, right)].append((call, variant))
+    rows = []
+    for ((op, _), argument, _), members in groups.items():
+        if len(members) < 2:
+            continue
+        scopes = collections.defaultdict(float)
+        variants = set()
+        for call, variant in members:
+            scopes[call["scope"]] += call["seconds"]
+            if argument:
+                variants.add(variant)
+        if len(scopes) < 2 or (argument and len(variants) < 2):
+            continue
+        seconds = sum(scopes.values())
+        rows.append(
+            {
+                "op": op,
+                "scopes": sorted(scopes),
+                "seconds": seconds,
+                "saving_s": 0.0 if argument else seconds - max(scopes.values()),
+                "count": len(members),
+                "argument": argument,
+                "variants": sorted(",".join(v) for v in variants),
+                "sites": sorted({c["site"] for c, _ in members}),
+                "nbytes": members[0][0]["nbytes"],
+            }
+        )
+    return sorted(rows, key=lambda row: (-row["seconds"], row["op"], row["scopes"]))
+
+
 def main(argv=None) -> int:
     """``report TRACE [TRACE ...] [--top N] [--json]``."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -1874,8 +1945,26 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--top", type=int, default=25)
     parser.add_argument("--json", action="store_true", help="the analysed rows as JSON")
+    parser.add_argument(
+        "--cross-tests", action="store_true", help="rank shared work across scopes"
+    )
     args = parser.parse_args(argv)
-    if args.json:
+    if args.cross_tests:
+        rows = cross_tests(one for path in args.trace for one in read(path))
+        if args.json:
+            print(json.dumps({"cross_tests": rows}, indent=2))
+        else:
+            for row in rows[: args.top]:
+                kind = (
+                    f"vary {row['argument']} {row['variants']}"
+                    if row["argument"]
+                    else "same inputs"
+                )
+                print(
+                    f"{row['seconds']*1000:.2f} ms total  {row['op']}  "
+                    f"{kind}  {', '.join(row['scopes'])}"
+                )
+    elif args.json:
         print(json.dumps(analysis(args.trace, args.top), indent=2))
     else:
         print(report(args.trace, args.top))

@@ -2003,3 +2003,35 @@ def test_swap_and_export_restore_what_they_found(monkeypatch):
     assert child[1:] == ["elsewhere"] and child[0].endswith("_child")
     tr.restore(saved)
     assert os.environ["PYTHONPATH"] == "elsewhere" and "PYSAYME_T_NEW" not in os.environ
+
+
+def test_cross_scope_report_keeps_the_differing_argument(tmp_path, capsys):
+    x = signal()
+    with tr.Trace() as trace:
+        for scope, n in (("first", 64), ("second", 64), ("third", 128)):
+            trace.scope = scope
+            np.fft.fft(x, n)
+    path = str(tmp_path / "calls")
+    trace.dump(path)
+    argv = ["report", path, "--cross-tests"]
+    assert tr.main(argv + ["--json"]) == 0
+    groups = json.loads(capsys.readouterr().out)["cross_tests"]
+    exact, related = sorted(groups, key=lambda row: row["count"])
+    assert exact["scopes"] == ["first", "second"]
+    assert exact["argument"] is None
+    assert related["variants"] == ["n=128", "n=64"]
+    assert related["saving_s"] == 0
+    assert tr.main(argv) == 0
+    assert "vary n " in capsys.readouterr().out
+
+
+def test_cross_scope_excludes_collection_and_distinguishes_two_changes():
+    with tr.Trace() as trace:
+        for scope, n, axis in (
+            ("collect:mod", 64, 0),
+            ("first", 64, 0),
+            ("second", 128, -1),
+        ):
+            trace.scope = scope
+            np.fft.fft(signal(), n, axis)
+    assert not tr.cross_tests(calls_of(trace))
