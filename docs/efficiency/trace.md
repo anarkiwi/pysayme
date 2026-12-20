@@ -6,6 +6,22 @@ of it is copied. The trace gate finds that by running the project's tests and re
 what they compute. It is opt-in: a trace digests every traced array in full and slows the
 run it measures.
 
+## Discover test helpers and resource costs
+
+Run `pytest -p pysayme.discovery` on representative tests. This separate advisory
+pass uses cProfile in the pytest thread of each worker. The controller writes
+`.pysayme/discovery.json`, sorted by inclusive seconds, with call counts and
+the test IDs active during those calls. It profiles test helpers and fixtures,
+Path text and byte reads, AST parsing, subprocess creation and executor setup
+and shutdown. The report includes repeated operations, even within one test.
+
+Use the most expensive helpers as candidates for `trace-pure` after checking
+that their results depend only on their arguments. The survey never reads
+argument values. Calls to the same resource API may operate on unrelated data.
+Setup and teardown are charged to the test running them. Nested timings
+overlap, and the survey excludes work in other threads and child processes.
+Run separately from other profilers that need cProfile's monitoring slot.
+
 ## Use
 
 Turn it on in `pyproject.toml`, or per run:
@@ -267,7 +283,10 @@ names functions relative to the parent's project.
 Tracing never makes another program fail. A child that cannot trace (no numpy, a fault)
 runs untraced and prints nothing, unless `PYSAYME_TRACE_DEBUG` is set. Set
 `trace-children = false` to leave every subprocess alone. A child takes the scope and tag
-the parent had when it was started, so a pool created once keeps them for its life. A
+the parent had when it was started. For jobs submitted to a `ThreadPoolExecutor`
+or a traced `ProcessPoolExecutor`, each submission carries its own scope and tag.
+This includes jobs submitted by `map`. The worker restores its context even when
+the job raises. Other pools and worker initializers keep their startup context. A
 `sitecustomize` the tracer shadows still runs.
 
 Under xdist each worker writes `output.gw<N>` and writes everything it holds in

@@ -833,8 +833,11 @@ if __name__ == '__main__':
     with tr.Trace(output='t.jsonl', children=True) as trace:
         trace.scope = 'the test'
         context = multiprocessing.get_context(START)
-        with ProcessPoolExecutor(2, mp_context=context) as pool:
-            print(list(pool.map(worker.job, [1, 2])))
+        with ProcessPoolExecutor(1, mp_context=context) as pool:
+            print(list(pool.map(worker.job, [1])))
+            trace.scope = 'another test'
+            trace.tag = 'second'
+            print(pool.submit(worker.job, 2).result())
 """
 
 
@@ -850,10 +853,13 @@ def test_a_spawned_pool_worker_is_traced(tmp_path, start):
     data = tr.analysis([str(tmp_path / "t.jsonl")])
     assert data["processes"] >= 1
     assert {one["op"] for one in data["duplicates"]} == {"numpy:convolve"}
-    assert all(one["scopes"] == ["the test"] for one in data["duplicates"])
+    assert all(
+        one["scopes"] == ["another test", "the test"] for one in data["duplicates"]
+    )
+    assert all(one["tags"] == ["second"] for one in data["duplicates"])
     assert (
         sum(one["extra"] for one in data["duplicates"]) == 2
-    )  # one repeat in each worker
+    )  # one repeat in each test
 
 
 def test_a_sitecustomize_the_tool_shadows_still_runs_and_does_nothing_untraced(

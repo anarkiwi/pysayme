@@ -70,6 +70,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import collections
+import concurrent.futures
 import contextlib
 import dataclasses
 import decimal
@@ -805,9 +806,12 @@ class Trace:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _flushed: float = field(default_factory=time.monotonic)
 
+    def _consumer(self) -> tuple[str, str]:
+        return getattr(self._local, "consumer", (self._scope, self._tag))
+
     @property
     def scope(self) -> str:
-        return self._scope
+        return self._consumer()[0]
 
     @scope.setter
     def scope(self, value: str) -> None:
@@ -816,7 +820,7 @@ class Trace:
 
     @property
     def tag(self) -> str:
-        return self._tag
+        return self._consumer()[1]
 
     @tag.setter
     def tag(self, value: str) -> None:
@@ -845,9 +849,9 @@ class Trace:
                 site,
                 os.getpid(),
                 seconds,
-                self._scope,
+                self.scope,
                 size,
-                self._tag,
+                self.tag,
                 unkeyable,
                 func,
                 stack,
@@ -878,6 +882,8 @@ class Trace:
 
     def __enter__(self) -> Trace:
         with _LOCK:
+            if not _STACK:
+                _follow_tasks()
             _STACK.append(self)
             if _HOOK not in sys.meta_path:
                 sys.meta_path.insert(0, _HOOK)
@@ -918,6 +924,45 @@ class Trace:
 def _top() -> Trace | None:
     """The trace recording now."""
     return _STACK[-1] if _STACK else None
+
+
+def _task(consumer, function, args, kwargs):
+    """Restore the submitting consumer for one job in a reused executor."""
+    trace = _top()
+    if trace is None:
+        return function(*args, **kwargs)
+    local = trace._local
+    before = getattr(local, "consumer", None)
+    local.consumer = consumer
+    try:
+        return function(*args, **kwargs)
+    finally:
+        if before is None:
+            del local.consumer
+        else:
+            local.consumer = before
+
+
+def _submission(submit, process):
+    @functools.wraps(submit)
+    def submitted(executor, fn, /, *args, **kwargs):
+        trace = _top()
+        if trace is None or (process and not trace.children):
+            return submit(executor, fn, *args, **kwargs)
+        return submit(executor, _task, (trace.scope, trace.tag), fn, args, kwargs)
+
+    return submitted
+
+
+def _follow_tasks():
+    for cls in (
+        concurrent.futures.ThreadPoolExecutor,
+        concurrent.futures.ProcessPoolExecutor,
+    ):
+        _PATCHED.append((cls, "submit", cls.submit))
+        cls.submit = _submission(
+            cls.submit, cls is concurrent.futures.ProcessPoolExecutor
+        )
 
 
 def _recorded(op: str, function):
@@ -1261,8 +1306,8 @@ def start_child() -> None:
     """Trace this interpreter, which a traced process spawned, into its own file.
 
     ``sitecustomize.py`` calls this when ``PYSAYME_TRACE_CHILD_OUTPUT`` is set. The scope and tag
-    are those the parent had when it spawned the interpreter, so a pool created once keeps
-    them for its life. A process forked from it (a ``forkserver``'s workers, the default
+    default to those the parent had when it spawned the interpreter. Executor jobs carry
+    their submitting consumer. A process forked from it (a ``forkserver``'s workers, the default
     start method on Linux from 3.14) traces on into a file of its own, without the calls
     the interpreter it forked from held.
     """
