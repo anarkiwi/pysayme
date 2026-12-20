@@ -11,6 +11,7 @@ from .about import __version__
 if TYPE_CHECKING:
     from .config import Config, load_config
     from .extract import Const, Func
+    from .fingerprint import fingerprint_value
     from .gate import Result, check, report
     from .match import Match, find, find_constants
 
@@ -22,6 +23,7 @@ __all__ = [
     "Result",
     "check",
     "find",
+    "fingerprint_value",
     "find_constants",
     "load_config",
     "report",
@@ -36,6 +38,7 @@ _HOME = {
     "Result": "gate",
     "check": "gate",
     "find": "match",
+    "fingerprint_value": "fingerprint",
     "find_constants": "match",
     "load_config": "config",
     "report": "gate",

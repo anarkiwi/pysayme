@@ -1933,6 +1933,18 @@ def _projections(arguments, edges):
         prefix = edges.setdefault((prefix, (name, values)), len(edges) + 1)
 
 
+def _suggest_scope(scopes):
+    """Narrowest common pytest class or module for the consumers."""
+    nodes = [
+        scope.removeprefix("fixture:").split("[", 1)[0].split("::") for scope in scopes
+    ]
+    if len({node[0] for node in nodes}) > 1 or not nodes[0][0].endswith(".py"):
+        return "session"
+    if all(len(node) > 2 and node[1] == nodes[0][1] for node in nodes):
+        return "class"
+    return "module"
+
+
 def cross_tests(calls) -> list[dict]:
     """Index calls across scopes, retaining the differing parameter for related work."""
     groups = collections.defaultdict(list)
@@ -1973,6 +1985,7 @@ def cross_tests(calls) -> list[dict]:
                 "saving_s": 0.0 if argument else seconds - max(scopes.values()),
                 "count": len(members),
                 "argument": argument,
+                "fixture_scope": None if argument else _suggest_scope(scopes),
                 "variants": sorted(",".join(v) for v in variants),
                 "sites": sorted({c["site"] for c, _ in members}),
                 "nbytes": members[0][0]["nbytes"],
@@ -2003,7 +2016,7 @@ def main(argv=None) -> int:
                 kind = (
                     f"vary {row['argument']} {row['variants']}"
                     if row["argument"]
-                    else "same inputs"
+                    else f"same inputs ({row['fixture_scope']} fixture)"
                 )
                 print(
                     f"{row['seconds']*1000:.2f} ms total  {row['op']}  "

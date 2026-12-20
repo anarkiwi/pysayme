@@ -16,8 +16,11 @@ Path text and byte reads, AST parsing, subprocess creation and executor setup
 and shutdown. The report includes repeated operations, even within one test.
 
 Use the most expensive helpers as candidates for `trace-pure` after checking
-that their results depend only on their arguments. The survey never reads
-argument values. Calls to the same resource API may operate on unrelated data.
+that their results depend only on their arguments. The survey fingerprints
+arguments to Path.read_text, Path.read_bytes and ast.parse. Each repeated
+argument group has its own `fingerprint` in JSON. Unsupported arguments are
+skipped. Files at the same absolute path can change between calls. For other
+operations `fingerprint` is null and calls are grouped by name.
 Setup and teardown are charged to the test running them. Nested timings
 overlap, and the survey excludes work in other threads and child processes.
 Run separately from other profilers that need cProfile's monitoring slot.
@@ -389,3 +392,21 @@ scalar fields. These groups have zero estimated saving. For instance, two
 different seeds may be essential to independent statistical checks. Groups
 can overlap, so avoid summing their durations. Older traces support only
 exact grouping. Analyze them separately from new traces.
+
+For exact matches, `fixture_scope` suggests class, module or session based
+on the consumers' pytest node IDs. Check worker boundaries and fixture
+dependencies before sharing. Related groups have a null scope suggestion.
+
+## Comparing test parameters
+
+`from pysayme.fingerprint import fingerprint` exposes the same function as
+`from pysayme import fingerprint_value`. Pass a value to obtain a type-aware
+hex digest or `None` when unsupported. Skip comparisons involving `None`.
+Supported values include Python scalars, paths, lists, tuples, sets, dictionaries,
+enums, dataclasses and simple NumPy arrays and scalars. Array order follows
+logical indices. Dictionary insertion order is preserved. Set order is ignored.
+Python functions include bytecode, constants, defaults and closure values.
+External globals and runtime state are outside the key. Compare functions
+only in matching interpreter versions and environments.
+The function does not fall back to object representations. Use it for
+advisory comparisons within a version, never as proof of equivalent behavior.
