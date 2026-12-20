@@ -32,9 +32,10 @@ _ROWS = pytest.StashKey[list]()
 _CURRENT = ContextVar("discovery_item", default=None)
 
 
-def _instrument(function):
+def _instrument(owner, method):
+    function = getattr(owner, method)
     signature = inspect.signature(function)
-    name = f"{function.__module__}:{function.__qualname__}"
+    name = "ast:parse" if owner is ast else f"pathlib:Path.{method}"
 
     @functools.wraps(function)
     def measured(*args, **kwargs):
@@ -62,7 +63,7 @@ def pytest_configure(config):
     patch = pytest.MonkeyPatch()
     config.add_cleanup(patch.undo)
     for owner, name in ((ast, "parse"), (Path, "read_text"), (Path, "read_bytes")):
-        patch.setattr(owner, name, _instrument(getattr(owner, name)))
+        patch.setattr(owner, name, _instrument(owner, name))
 
 
 def _name(code, root):
