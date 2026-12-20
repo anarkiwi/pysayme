@@ -145,6 +145,10 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   Focus snapshots are taken at geometrically spaced memory increases. Each focus rerun
   shows progress and stops after 1800 seconds by default; `--focus-timeout SECONDS`
   changes that bound. The survey ranking is still printed when a focus times out.
+  Focus also reports the positive process RSS high-water growth beyond traced growth as
+  an untracked estimate, with a sampled call site when available. This residual can
+  include runtime and measurement overhead; it does not identify an allocator. It is
+  absent when Linux cannot reset or read the process high-water mark.
 - **`churn collect`** runs the tests with one backend and writes facts only. Without
   `--append` it starts the file afresh. `--native` records native stacks (memray);
   `--keep-captures DIR` keeps memray's capture files. The worker processes tests start
