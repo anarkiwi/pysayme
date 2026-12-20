@@ -802,9 +802,12 @@ class Trace:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _flushed: float = field(default_factory=time.monotonic)
 
+    def _consumer(self) -> tuple[str, str]:
+        return getattr(self._local, "consumer", (self._scope, self._tag))
+
     @property
     def scope(self) -> str:
-        return getattr(self._local, "consumer", (self._scope, self._tag))[0]
+        return self._consumer()[0]
 
     @scope.setter
     def scope(self, value: str) -> None:
@@ -813,7 +816,7 @@ class Trace:
 
     @property
     def tag(self) -> str:
-        return getattr(self._local, "consumer", (self._scope, self._tag))[1]
+        return self._consumer()[1]
 
     @tag.setter
     def tag(self, value: str) -> None:
