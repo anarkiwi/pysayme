@@ -311,3 +311,27 @@ kernel's share of the traced time is not its jitted cost, least of all for
   type-keyed provider lookup falls back to its default). `importlib.resources`,
   `pkgutil.get_data` and `__loader__.get_source` still work, and the real loader is back on
   `__loader__` and `__spec__.loader` once the module has loaded.
+
+## Comparing work across tests
+
+```
+python -m pysayme.trace report .pysayme/trace.jsonl --cross-tests --top 25
+python -m pysayme.trace report .pysayme/trace.jsonl --cross-tests --json > groups.json
+```
+
+Run on traces from one suite execution. Add expensive pure test helpers to
+`trace-pure` to include work such as seeded data generation. The advisory
+report compares calls across test and fixture scopes, excluding collection,
+unkeyable calls and constant arrays. The pytest gate still operates within each
+scope. Each row names its consumers and ranks by total recorded time. Inspect
+their call paths and fixture lifetimes before sharing mutable data.
+
+JSON includes all rows in `cross_tests`. Each row carries `op`, `scopes`,
+`sites`, `count`, input `nbytes`, total `seconds`, `saving_s`, `argument` and
+`variants`. An exact group has a null argument. Its estimated saving retains
+the most expensive scope's work, excluding any savings within that scope.
+Related calls have identical array inputs and differ in a single argument's
+scalar fields. These groups have zero estimated saving. For instance, two
+different seeds may be essential to independent statistical checks. Groups
+can overlap, so avoid summing their durations. Older traces support only
+exact grouping. Analyze them separately from new traces.
