@@ -45,8 +45,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync --group dev
-      - run: uv run pytest --dist=load --durations=10 ${{ matrix.python != '3.14' && '--no-cov' || '' }}
-      - run: uv run pytest --dist=worksteal --durations=10 ${{ matrix.python != '3.14' && '--no-cov' || '' }}
+      - run: uv run pytest --durations=10 ${{ matrix.python != '3.14' && '--no-cov' || '' }}
 
   arrays:
     runs-on: ubuntu-latest
@@ -59,8 +58,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --group dev --group arrays
-      - run: uv run pytest --dist=load --durations=10 --cov-report=json
-      - run: uv run pytest --dist=worksteal --durations=10 --cov-report=json
+      - run: uv run pytest --durations=10 --cov-report=json
       - run: uv run python tools/coverage_floor.py
 
   build:

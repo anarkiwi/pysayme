@@ -81,7 +81,7 @@ source = "vcs"
 packages = ["src/pysayme"]
 
 [tool.pytest.ini_options]
-addopts = "-p no:pysayme -n auto --cov=pysayme --cov-report=term-missing --cov-fail-under=85"
+addopts = "-p no:pysayme -n auto --dist=worksteal --cov=pysayme --cov-report=term-missing --cov-fail-under=85"
 testpaths = ["tests"]
 
 [tool.coverage.run]
