@@ -1184,8 +1184,9 @@ class _Loader:
         finally:
             if spec is not None and spec.loader is self:
                 spec.loader = self.inner
-            if getattr(module, "__loader__", None) is self:
-                module.__loader__ = self.inner
+            names = vars(module)  # past a class that refuses attributes
+            if names.get("__loader__") is self:
+                names["__loader__"] = self.inner
         if _STACK:
             _loaded(module.__name__)
 
