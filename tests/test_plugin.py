@@ -51,7 +51,14 @@ def test_gate_stale_and_unreasoned(proj):
     res = proj.runpytest()
     res.assert_outcomes(passed=1, failed=1)
     res.stdout.fnmatch_lines(
-        ["*no longer match:*", "*gone.py:f -> x:y*", "*need a reason*"]
+        [
+            "*no longer match:*",
+            "*gone.py:f -> x:y*",
+            "*need a reason*",
+            "summary:",
+            "  1 stale allowlist entry",
+            "  1 allowlist entry without a reason",
+        ]
     )
 
 

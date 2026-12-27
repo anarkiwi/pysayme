@@ -17,6 +17,9 @@ from pysayme import (
 )
 from pysayme.cli import main
 
+#: What `pysayme check` closes with on the fixture project.
+SUMMARY = ["summary:", "  2 library duplicates", "  2 redefined constants"]
+
 
 def test_report_on_project(project):
     cfg = load_config(project / "pyproject.toml", progress=False)
@@ -103,21 +106,118 @@ def test_check():
     assert stale.startswith("remove from") and "Each line" not in stale
 
 
+def test_the_summary_counts_each_kind_of_finding_and_notice():
+    found = {
+        "a.py:f -> lib:f": "F",
+        "a.py:g -> lib:g": "G",
+        "a.py:h -> b.py:h": "H",
+        "a.py:N -> lib:N": "N",
+        "a.py:b -> lib:b": "B",
+        "a.py:v -> numpy:cumsum": "V",
+        "a.py:old -> lib:old": "allowed",
+    }
+    kinds = dict(
+        zip(
+            found,
+            ("library", "library", "local", "constant", "behaviour", "vectorize"),
+        )
+    )
+    cfg = Config(
+        allow={"a.py:old -> lib:old": "why", "gone": " "},
+        exclude=["x/*"],
+        ignore_dists=["py65"],
+        redundant=["pytest"],
+    )
+    res = check(cfg, found, kinds=kinds)
+    assert res.counts() == {
+        "library": 2,
+        "local": 1,
+        "constant": 1,
+        "behaviour": 1,
+        "vectorize": 1,
+        "stale": 1,
+        "unreasoned": 1,
+        "narrowing": 2,
+        "redundant": 1,
+    }
+    assert res.counts(everything=True)["finding"] == 1
+    lines = str(res).splitlines()
+    assert lines[:6] == sorted(v for v in found.values() if v != "allowed")
+    assert lines[lines.index("summary:") - 1 :] == [
+        "",
+        "summary:",
+        "  2 library duplicates",
+        "  1 within-project duplicate",
+        "  1 redefined constant",
+        "  1 behaviour match",
+        "  1 vectorizable loop",
+        "  1 stale allowlist entry",
+        "  1 allowlist entry without a reason",
+        "  2 narrowings without a reason",
+        "  1 redundant ignore-dists entry",
+    ]
+    assert res.text() + "\n\n" + gate.summary(res.counts()) == str(res)
+
+
+def test_the_summary_of_one_kind_is_one_line_and_of_nothing_is_empty():
+    res = check(
+        Config(), {"a.py:N -> lib:N": "N"}, kinds={"a.py:N -> lib:N": "constant"}
+    )
+    assert str(res).endswith("\n\nsummary:\n  1 redefined constant")
+    assert gate.summary(res.counts(), res.counts()).endswith("2 redefined constants")
+    assert gate.summary({}) == "" == gate.summary()
+
+
+def test_a_summary_names_what_a_run_judged_by_its_key_prefix():
+    found = {"repeat:a.py:f -> numpy:fft": "R", "narrow:a.py:f": "W", "odd": "O"}
+    res = gate.Result(found, found, [], [], unchecked=["docs (2 files)"])
+    assert gate.summary(res.counts()).splitlines() == [
+        "summary:",
+        "  1 repeat: finding",
+        "  1 narrow: finding",
+        "  1 finding",
+        "  1 unchecked group of files",
+    ]
+
+
+def test_scan_names_the_kind_of_every_key(project):
+    copy = UNRELATED.replace("def unrelated(", "def elsewhere(")
+    (project / "proj" / "other.py").write_text(copy)
+    cfg = load_config(project / "pyproject.toml", progress=False)
+    found, _, kinds = gate.scan(cfg)
+    assert set(kinds) == set(found)
+    assert kinds == {
+        "proj/mod.py:mysum -> fakelib:accumulate": "library",
+        "proj/mod.py:pipeline -> fakelib:transform": "library",
+        "proj/mod.py:TIMEOUT -> fakelib:TIMEOUT": "constant",
+        "proj/mod.py:PALETTE -> fakelib:COLORS": "constant",
+        "proj/mod.py:unrelated -> proj/other.py:elsewhere": "local",
+    }
+    assert check(cfg).counts() == {"library": 2, "local": 1, "constant": 2}
+
+
 def test_cli_check(project, capsys):
     cfg = str(project / "pyproject.toml")
     assert main(["--config", cfg]) == 1
     out = capsys.readouterr().out.splitlines()
-    assert len(out) == len(KEYS) and out == sorted(out)
+    assert out[len(KEYS) :] == ["", *SUMMARY]
+    out = out[: len(KEYS)]
+    assert all(" proj/" not in line for line in out) and out == sorted(out)
     text = (project / "pyproject.toml").read_text() + "[tool.pysayme.allow]\n"
     allowed = text + "".join(f'"{k}" = "deliberate"\n' for k in sorted(KEYS))
     (project / "pyproject.toml").write_text(allowed)
     assert main(["check", "--config", cfg]) == 0
     assert capsys.readouterr().out == ""
     assert main(["--config", cfg, "--all", "--no-cache"]) == 0
-    assert len(capsys.readouterr().out.splitlines()) == len(KEYS)
+    assert capsys.readouterr().out.splitlines()[len(KEYS) :] == ["", *SUMMARY]
     (project / "pyproject.toml").write_text(allowed + '"x.py:f -> y:g" = "old"\n')
     assert main(["--config", cfg, "--jobs", "1"]) == 1
-    assert capsys.readouterr().out.strip().splitlines()[-1] == "  x.py:f -> y:g"
+    assert capsys.readouterr().out.strip().splitlines()[-4:] == [
+        "  x.py:f -> y:g",
+        "",
+        "summary:",
+        "  1 stale allowlist entry",
+    ]
     assert main(["--config", cfg, "--private", "--copy", "0.99"]) == 1
     assert "grid_of duplicates fakelib._hidden:secret" in capsys.readouterr().out
 
@@ -162,7 +262,7 @@ def test_cli_no_introspect(project, capsys, monkeypatch):
     monkeypatch.setattr(runtime, "introspect", boom)
     cfg = str(project / "pyproject.toml")
     assert main(["--config", cfg, "--no-introspect"]) == 1
-    assert len(capsys.readouterr().out.splitlines()) == len(KEYS)
+    assert capsys.readouterr().out.splitlines()[len(KEYS) :] == ["", *SUMMARY]
     assert main(["rank", "--config", cfg, "--no-introspect"]) == 0
 
 
@@ -297,7 +397,8 @@ def test_check_trace_judges_repeat_entries_only():
     text = str(res)
     assert gate.TRACE_HOW in text and gate.HOW not in text
     assert "== shared" in text and "== siblings" in text
-    problems = str(res.problems())
+    assert text.endswith("summary:\n  1 repeat: finding\n  1 stale allowlist entry")
+    problems = res.problems().text()
     assert "a.py:f repeats" not in problems and "== siblings" in problems
     allow = {"repeat:a.py:f -> numpy:fft": "deliberate"}
     assert gate.check_trace(Config(allow=allow), calls).ok

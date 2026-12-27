@@ -234,6 +234,7 @@ class TraceGate:
                 json.dump(
                     {
                         "result": dataclasses.asdict(self.result),
+                        "counts": self.result.counts(),
                         "passed": self.passed,
                         "failed": self.failed,
                         "errors": self.errors,

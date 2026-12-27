@@ -787,16 +787,25 @@ def _churn_verdicts(a):
 
 def _show(result, everything=False):
     """Print `result`'s findings (new ones, or with `everything` all of them), its
-    advice on what to do when any is new, then its allowlist problems and notices; the
-    exit code: 0 when it passes, else 1."""
+    advice on what to do when any is new, then its allowlist problems and notices,
+    then the summary of how many there are of each kind; the exit code: 0 when it
+    passes, else 1."""
     for line in sorted((result.found if everything else result.new).values()):
         print(line)
     if result.new:
         print("\n" + result.how)
-    problems = str(result.problems())
+    problems = result.problems().text()
     if problems:
         print(problems)
+    _summarise([result], everything)
     return 0 if result.ok else 1
+
+
+def _summarise(results, everything):
+    """Print the summary of `results`' counts together, when there is any."""
+    text = gate.summary(*(res.counts(everything) for res in results))
+    if text:
+        print("\n" + text)
 
 
 def _vectorize(a):
@@ -808,7 +817,7 @@ def _vectorize(a):
     cfg = load_config(a.config, roots=a.roots or None, **over)
     files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
     found = {k: str(f) for k, f in vectorize.find(files, cfg).items()}
-    result = gate.check(cfg, found)
+    result = gate.check(cfg, found, kinds=dict.fromkeys(found, "vectorize"))
     result.how = gate.VECTORIZE_HOW
     return _show(result, a.all)
 
@@ -920,12 +929,13 @@ def _check(a, cfg):
     if run and run["result"].new:
         print("\n" + gate.TRACE_HOW)
     for res in results:
-        problems = str(res.problems())
+        problems = res.problems().text()
         if problems:
             print(problems)
     failures = _failures(run) if run else []
     for line in failures:
         print(line)
+    _summarise(results, a.all)
     return 0 if all(res.ok for res in results) and not failures else 1
 
 

@@ -217,7 +217,8 @@ def test_cli_flag(proj, capsys):
     cfg = str(proj / "pyproject.toml")
     assert main(["--config", cfg]) == 0
     assert main(["--config", cfg, "--behaviour", "--no-introspect"]) == 1
-    assert len(capsys.readouterr().out.splitlines()) == len(KEYS)
+    out = capsys.readouterr().out.splitlines()
+    assert out[len(KEYS) :] == ["", "summary:", f"  {len(KEYS)} behaviour matches"]
 
 
 UNRULY = """

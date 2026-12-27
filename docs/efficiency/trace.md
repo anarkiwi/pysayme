@@ -91,7 +91,8 @@ and trace allowlist problems with the other problems; `check` exits 1 if either 
 if any traced test failed or errored (up to 20 are named), and 2 if pytest wrote no
 judgement (its output's tail is printed). `--pysayme-trace-only` traces even with
 `--no-pysayme` in `addopts`, does not collect the static gate item, and writes the
-judgement as JSON to `--pysayme-trace-result PATH`.
+judgement as JSON to `--pysayme-trace-result PATH`: the result, the tests passed, failed
+and errored, and `counts`, the [summary](../workflow.md)'s number of each kind.
 
 ## Findings and the allowlist
 

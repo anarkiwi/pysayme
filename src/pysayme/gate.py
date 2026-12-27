@@ -43,6 +43,53 @@ function and what was found. Only if it is deliberate, add its key (in brackets)
 [tool.pysayme.allow] in pyproject.toml with the reason as the value."""
 
 
+#: Singular and plural of each kind a summary counts, in the order it lists them:
+#: the kinds of finding `scan` and the judged runs tell apart, then the notices.
+LABELS = {
+    "library": ("library duplicate", "library duplicates"),
+    "local": ("within-project duplicate", "within-project duplicates"),
+    "constant": ("redefined constant", "redefined constants"),
+    "behaviour": ("behaviour match", "behaviour matches"),
+    "vectorize": ("vectorizable loop", "vectorizable loops"),
+    **{p.rstrip(":"): (f"{p} finding", f"{p} findings") for p in claims.JUDGED},
+    "finding": ("finding", "findings"),
+    "stale": ("stale allowlist entry", "stale allowlist entries"),
+    "unreasoned": (
+        "allowlist entry without a reason",
+        "allowlist entries without a reason",
+    ),
+    "invalid": (
+        "malformed or false allowlist entry",
+        "malformed or false allowlist entries",
+    ),
+    "unexercised": (
+        "allowlist entry not seen in this partial run",
+        "allowlist entries not seen in this partial run",
+    ),
+    "narrowing": ("narrowing without a reason", "narrowings without a reason"),
+    "redundant": ("redundant ignore-dists entry", "redundant ignore-dists entries"),
+    "unchecked": ("unchecked group of files", "unchecked groups of files"),
+}
+#: The Result fields that hold notices, as LABELS names them.
+NOTICES = tuple(LABELS)[tuple(LABELS).index("stale") :]
+
+
+def kind_of(key, kinds=()):
+    """The LABELS kind of the finding under allowlist `key`: what a run judged is
+    named by its key's prefix, the rest by `kinds` ({key: kind})."""
+    if claims.judged(key):
+        return key.partition(":")[0]
+    return dict(kinds).get(key, "finding")
+
+
+def summary(*counts):
+    """The closing summary of `counts` ({kind: number}, as Result.counts gives),
+    added up: a ``summary:`` section of one line per kind, or "" with none."""
+    total = {k: sum(c.get(k, 0) for c in counts) for k in LABELS}
+    lines = [f"{n} {LABELS[k][n != 1]}" for k, n in total.items() if n]
+    return "\n".join(_section("summary:", lines)).strip("\n")
+
+
 def _facts(cfg, files, facts):
     """(top-level modules the package code imports, names the project defines), from
     extract.facts() of each of `files` that parsed (`facts`, None for the rest)."""
@@ -100,8 +147,8 @@ def _sized(cfg, funcs):
 
 
 def scan(cfg):
-    """(report, owners): report(cfg), and {top-level module: canonical
-    distribution} of the distributions indexed."""
+    """(report, owners, kinds): report(cfg), {top-level module: canonical
+    distribution} of the distributions indexed, and the LABELS kind of each key."""
     jobs = cfg.jobs or runtime.cpu_total()
     tc, ti, ts, tm = cfg.test_thresholds()
     kw = {
@@ -150,6 +197,7 @@ def scan(cfg):
             (marks, (tc, ti, tm, ts)),
         )
     out = {m.key(): str(m) for m in matches}
+    kinds = {m.key(): "local" if m.local else "library" for m in matches}
     consts = find_constants(
         proj_consts,
         lib_consts,
@@ -157,7 +205,9 @@ def scan(cfg):
         _scope(cfg, proj_consts, lib_consts, allowed),
     )
     for p, lib in consts:
-        out[allow_key(p, lib.qualname)] = (
+        key = allow_key(p, lib.qualname)
+        kinds[key] = "constant"
+        out[key] = (
             f"{p.where()} {p.qualname} = {p.value!r} redefines "
             f"{lib.qualname} ({lib.where()})"
         )
@@ -176,11 +226,13 @@ def scan(cfg):
             cfg.edge_probes,
         )
         for f in found:
+            kinds.setdefault(f.key(), "behaviour")
             out.setdefault(f.key(), str(f))
     if cfg.vectorize:
         for f in vectorize.find(files, cfg).values():
+            kinds.setdefault(f.key(), "vectorize")
             out.setdefault(f.key(), str(f))
-    return out, owners
+    return out, owners, kinds
 
 
 def report(cfg):
@@ -215,6 +267,8 @@ class Result:
     deselected: int = 0
     how: str = HOW
     info: str = ""
+    #: The LABELS kind of each finding's key (`kind_of` names the rest).
+    kinds: dict = field(default_factory=dict)
 
     @property
     def ok(self):
@@ -227,7 +281,23 @@ class Result:
             or (self.strict_roots and self.unchecked)
         )
 
+    def counts(self, everything=False):
+        """{LABELS kind: number} of the new findings (with `everything`, of all
+        found) and of each kind of notice; no kind without any."""
+        shown = self.found if everything else self.new
+        out = dict.fromkeys(LABELS, 0)
+        for key in shown:
+            out[kind_of(key, self.kinds)] += 1
+        for name in NOTICES:
+            out[name] = len(getattr(self, name))
+        return {k: n for k, n in out.items() if n}
+
     def __str__(self):
+        return "\n\n".join(filter(None, (self.text(), summary(self.counts()))))
+
+    def text(self):
+        """The findings, advice, allowlist problems and notices, without the
+        summary."""
         parts = []
         if self.new:
             parts += [*sorted(self.new.values()), "", self.how]
@@ -323,13 +393,14 @@ def _verdict(cfg, allow, found, present, verify, **more):
     )
 
 
-def check(cfg, found=None, owners=None):
+def check(cfg, found=None, owners=None, kinds=None):
     """Result of `cfg`: new duplicates, and allowlist entries that are stale (so the
-    list only shrinks), lack a reason, are malformed, or claim what is false. The
+    list only shrinks), lack a reason, are malformed, or claim what is false; `kinds`
+    names the LABELS kind of each key of a `found` given. The
     ``repeat:`` entries are a traced run's (`check_trace`), and the memory facts' keys
     (``narrow:``, ``retain:``, ...) are `check_facts`'; neither is judged here."""
     if found is None:
-        found, owners = scan(cfg)
+        found, owners, kinds = scan(cfg)
     allow = {k: v for k, v in cfg.allow.items() if not claims.judged(k)}
     return _verdict(
         cfg,
@@ -340,6 +411,7 @@ def check(cfg, found=None, owners=None):
         narrowing=narrowings(cfg),
         redundant=[f'ignore-dists "{k}"' for k in cfg.redundant],
         unchecked=unchecked(cfg),
+        kinds=kinds or {},
     )
 
 
