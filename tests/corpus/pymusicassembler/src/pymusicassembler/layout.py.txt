@@ -1,0 +1,82 @@
+from typing import Optional, Tuple
+
+from cloudchaymber.flow.graph import LEN
+
+from pysidtracker import SidImage
+
+def _word(image: SidImage, addr: int) -> int:
+    return image.peek(addr) | (image.peek(addr + 1) << 8)
+
+def _walk(image: SidImage, addr: int, entries, seen) -> Optional[int]:
+    """The first play entry the code at ``addr`` jumps to or calls, depth first."""
+    while addr not in seen:
+        if addr in entries:
+            return addr
+        seen.add(addr)
+        op = image.peek(addr)
+        target = _word(image, addr + 1)
+        if op == JMP_ABS:
+            addr = target
+            continue
+        if op == JSR_ABS:
+            found = _walk(image, target, entries, seen)
+            if found is not None:
+                return found
+        if op in _RETURNS:
+            return None
+        addr = (addr + LEN[op]) & 0xFFFF
+    return None
+
+def _resolve_voice(
+    image: SidImage, target: int, x: int, output: int
+) -> Tuple[int, bool]:
+    """``(x, reaches_output)``: follow ``target``'s ``INX``/``LDX #n``/``JMP``
+    chain, updating ``x`` as each instruction would."""
+    for _ in range(8):
+        if target == output:
+            return x, True
+        op = image.peek(target)
+        if op == 0xE8:
+            x = (x + 1) & 0xFF
+            target = (target + 1) & 0xFFFF
+        elif op == 0xA2:
+            x = image.peek(target + 1)
+            target = (target + 2) & 0xFFFF
+        elif op == JMP_ABS:
+            target = _word(image, target + 1)
+        else:
+            return x, False
+    return x, False
+
+def _output_voices(image: SidImage, entry: int, output: int) -> Tuple[int, ...]:
+    """The voices the play entry re-outputs on a non-underflow call.
+
+    Walks the dispatch from the entry's ``JSR output`` (``X = 0``); ``LDX #n``
+    / ``INX`` set the next voice, each call resolvable to ``output`` re-outputs
+    it, and ``JMP`` or an unrecognised instruction stops the walk.
+    """
+    voices = []
+    x = 0
+    pc = entry + 7
+    for _ in range(16):
+        op = image.peek(pc)
+        if op == 0xA2:
+            x = image.peek(pc + 1)
+            pc = (pc + 2) & 0xFFFF
+            continue
+        if op == 0xE8:
+            x = (x + 1) & 0xFF
+            pc += 1
+            continue
+        if op in (JSR_ABS, JMP_ABS):
+            voice, is_output = _resolve_voice(image, _word(image, pc + 1), x, output)
+            if not is_output:
+                break
+            voices.append(voice)
+            if op == JSR_ABS:
+                x = voice
+                pc = (pc + 3) & 0xFFFF
+                continue
+            break
+        break
+    return tuple(voices)

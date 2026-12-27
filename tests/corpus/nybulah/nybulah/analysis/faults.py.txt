@@ -1,0 +1,15 @@
+from vagrant_moses.images.capture import segments
+
+def capture_faults(capture, cycle=None):
+    """Decode failures of every segment of a byte-ready capture (see :func:`gcr_faults`).
+
+    ``byte`` is the capture buffer offset of each fault. Given a segmented
+    ``cycle``, a lone fault is measured exactly against a clean copy one period away.
+    """
+    seg = segments(capture)
+    content = seg.content
+    faults = _streams_faults([seg.bits[b : b + c] for b, c in zip(seg.begin, content)])
+    faults["byte"] = seg.first[faults["segment"]] + faults["bit"] // 8
+    if cycle is not None and cycle.segments:
+        _resolve(faults, content, cycle.segments)
+    return _classify(faults)

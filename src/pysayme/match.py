@@ -116,6 +116,22 @@ def _balanced(sizes, n):
     return np.unique(np.concatenate(([0], cuts, [len(sizes)])))
 
 
+def _qualify(shared, ps, ls, mine, base, own):
+    """(qualifies?, inlined?, score) of pairs of sizes `ps` and `ls` that share
+    `shared` shingles, by the `base` (copy, inlined, min_inlined) thresholds, or
+    the `own` ones where `mine`."""
+    (copy, inlined, min_inlined), (tc, ti, tm) = base, own
+    jac = shared / (ps + ls - shared)
+    inl = shared / ls
+    is_copy = jac >= np.where(mine, tc, copy)
+    is_inl = (
+        ~is_copy
+        & (inl >= np.where(mine, ti, inlined))
+        & (ls >= np.where(mine, tm, min_inlined))
+    )
+    return is_copy | is_inl, is_inl, np.where(is_inl, inl, jac)
+
+
 def _join(project, library, copy, inlined, min_inlined, jobs=1, tests=None):
     """(project index, library index, inlined?, score) of every qualifying pair.
 
@@ -127,12 +143,11 @@ def _join(project, library, copy, inlined, min_inlined, jobs=1, tests=None):
     if tests is None:
         tests = (np.zeros(len(project), bool), np.zeros(len(library), bool), ())
     tp, tl, own = np.asarray(tests[0], bool), np.asarray(tests[1], bool), tests[2]
+    base = (copy, inlined, min_inlined)
     if own and (tp.any() and tl.any()):
-        tc, ti, tm = own
-        lo = (min(copy, tc), min(inlined, ti), min(min_inlined, tm))
+        lo = tuple(map(min, base, own))
     else:
-        tc, ti, tm = copy, inlined, min_inlined
-        lo = (copy, inlined, min_inlined)
+        own = lo = base
     psets = [f.shingles for f in project]
     lsets = [f.shingles for f in library]
     vocab = np.unique(np.concatenate(psets + lsets))
@@ -157,17 +172,9 @@ def _join(project, library, copy, inlined, min_inlined, jobs=1, tests=None):
         )
         pi, li = pi[fits], li[fits]
         shared = _overlap(p, lib, pi, li)
-        jac = shared / (psize[pi] + lsize[li] - shared)
-        inl = shared / lsize[li]
         mine = tp[pi] & tl[li]
-        is_copy = jac >= np.where(mine, tc, copy)
-        is_inl = (
-            ~is_copy
-            & (inl >= np.where(mine, ti, inlined))
-            & (lsize[li] >= np.where(mine, tm, min_inlined))
-        )
-        ok = is_copy | is_inl
-        return pi[ok], li[ok], is_inl[ok], np.where(is_inl, inl, jac)[ok]
+        ok, is_inl, score = _qualify(shared, psize[pi], lsize[li], mine, base, own)
+        return pi[ok], li[ok], is_inl[ok], score[ok]
 
     bounds = _balanced(psize, 4 * max(1, jobs))
     with ThreadPoolExecutor(max(1, jobs)) as pool:
@@ -201,6 +208,83 @@ def _calls(caller, target):
     return bool(caller.calls) and target.name in caller.calls
 
 
+def identity(target, renames=()):
+    """The name the callee at dotted `target` was defined under: its last
+    component, after following `renames` ({dotted name: the dotted name it is
+    another name for}, sources.renames)."""
+    seen = set()
+    while target in renames and target not in seen:
+        seen.add(target)
+        target = renames[target]
+    return target.rsplit(".", 1)[-1]
+
+
+def _named(sigs, name):
+    """Each signature of `sigs` as {offset: callee name}, without the callees
+    `name` gives no name."""
+    out = []
+    for sig in sigs:
+        named = ((offset, name(target)) for offset, target in sig)
+        out.append({offset: n for offset, n in named if n is not None})
+    return out
+
+
+def clashes(p, lib, tops, renames=()):
+    """The number of shingles project `p` and library `lib` share only by calling
+    different things: every occurrence in each holds the name of a call to a known
+    callee (Func.callees), and no occurrence in `p` agrees with one in `lib` on the
+    callees both name. A callee of `p` is known when it is imported from one of
+    `tops` (top-level library modules); one that is not may be a copy of anything
+    and agrees with everything."""
+    if not p.callees or not lib.callees:
+        return 0
+
+    def imported(target):
+        known = target.split(".", 1)[0] in tops
+        return identity(target, renames) if known else None
+
+    count = 0
+    for h in p.callees.keys() & lib.callees.keys():
+        mine = _named(p.callees[h], imported)
+        theirs = _named(lib.callees[h], lambda target: identity(target, renames))
+        count += all(a for a in mine) and not any(
+            all(a[o] == b[o] for o in a.keys() & b.keys()) for a in mine for b in theirs
+        )
+    return count
+
+
+def _consistent(project, library, pairs, thresholds, renames):
+    """`pairs` (pi, li, is_inl, score) rescored without the shingles each pair
+    shares only by calling different things (clashes), less the pairs that then
+    no longer qualify by `thresholds` (mine per project Func, base, own, as
+    _qualify)."""
+    pi, li, is_inl, score = pairs
+    marks, base, own = thresholds
+    tops = {f.qualname.split(":", 1)[0].split(".", 1)[0] for f in library}
+    clash = np.fromiter(
+        (clashes(project[i], library[j], tops, renames) for i, j in zip(pi, li)),
+        np.int64,
+        len(pi),
+    )
+    hit = np.flatnonzero(clash)
+    if hit.size == 0:
+        return pairs
+    ps = np.array([len(project[i].shingles) for i in pi[hit]])
+    ls = np.array([len(library[j].shingles) for j in li[hit]])
+    shared = np.array(
+        [
+            len(np.intersect1d(project[i].shingles, library[j].shingles, True))
+            for i, j in zip(pi[hit], li[hit])
+        ]
+    )
+    ok, inl, rescored = _qualify(shared - clash[hit], ps, ls, marks[pi[hit]], base, own)
+    is_inl, score = is_inl.copy(), score.copy()
+    is_inl[hit], score[hit] = inl, rescored
+    keep = np.ones(len(pi), bool)
+    keep[hit] = ok
+    return _take(keep, pi, li, is_inl, score)
+
+
 def _in_scope(pi, li, scope):
     """Pairs whose project side is wide or whose library side is in scope:
     `scope` is (bool per project item, bool per library item), or None."""
@@ -221,26 +305,34 @@ def find(
     jobs=1,
     scope=None,
     tests=None,
+    renames=(),
 ):
     """Best library match of each project Func that has one, best score first.
 
     *copy*: shingle-set Jaccard >= `copy`. *inlined*: a share >= `inlined` of a
     library function's shingles (it having >= `min_inlined`) is in the project one.
+    Shingles a pair shares only by calling different things (clashes, with
+    `renames` as identity takes them) are not counted as shared.
     Only public, unambiguous (unless `private`, `ambiguous`) pairs in `scope`
-    (_in_scope) whose project side does not call the library side. `tests`
+    (_in_scope) whose project side does not call the library side; a pair those
+    shingles disqualify still counts as a shape the project Func matches. `tests`
     (bool per project Func, (copy, inlined, min_inlined)) gives marked project
     Funcs their own thresholds."""
     if not project or not library:
         return []
+    base = (copy, inlined, min_inlined)
+    marks, own = (np.zeros(len(project), bool), base) if tests is None else tests
     marked = None
     if tests is not None:
-        marked = (tests[0], np.ones(len(library), bool), tests[1])
+        marked = (marks, np.ones(len(library), bool), own)
     pi, li, is_inl, score = _join(
         project, library, copy, inlined, min_inlined, jobs, marked
     )
     keep = _in_scope(pi, li, scope)
-    pi, li, is_inl, score = _take(keep, pi, li, is_inl, score)
-    rivals = _rivals(pi, li, library, len(project))
+    pairs = _take(keep, pi, li, is_inl, score)
+    rivals = _rivals(pairs[0], pairs[1], library, len(project))
+    thresholds = (np.asarray(marks, bool), base, own)
+    pi, li, is_inl, score = _consistent(project, library, pairs, thresholds, renames)
     keep = np.fromiter(
         (not _calls(project[i], library[j]) for i, j in zip(pi, li)), bool, len(pi)
     )

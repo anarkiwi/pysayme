@@ -171,14 +171,17 @@ pysayme org OWNER --report shared.json
 | Tool | Shows |
 |---|---|
 | `tools/explain_pair.py "a.py:f -> b.py:g"` | why the self-join keeps or drops a pair: sizes, Jaccard, calls between the sides, the shared-callee cut |
+| `tools/explain_pair.py "a.py:f -> pkg.mod:g" --library DIR` | a library pair's scores with and without the shingles the two share only by calling different [known callees](duplicates/matching.md#known-callees) |
+| `tools/gate_history.py REPO COMMIT DEST` | writes a project as it was before a commit, under that commit's pysayme settings without its allowlist, and prints the functions the commit removed or changed |
 | `tools/explain_behaviour.py "a.py:f -> module:g"` | why behaviour mode keeps or drops a function: each probe's inputs, both outputs, whether their digests agree |
-| `tools/corpus_pair.py DEST BASE path.py:qualname ...` | copies functions out of a checkout into the judged-pair corpus (`tests/corpus`), each under its qualified name |
+| `tools/corpus_pair.py DEST BASE [--defs] path.py:qualname ...` | copies functions out of a checkout into the judged-pair corpus (`tests/corpus`), each under its qualified name, with the imports that name what they call (`--defs`: and stubs of a library module's own definitions) |
+| `tools/corpus_scores.py [CORPUS]` | the corpus's library pairs as a table: the verdict, the known callees each side names, and the score with and without the [callee rule](duplicates/matching.md#known-callees) |
 
 ### Developing pysayme
 
 | Tool | Shows |
 |---|---|
-| `tools/compare_reports.py OLD_SRC NEW_SRC PROJECT` | keys only one source tree reports on a project, the allowlist entries each leaves stale, and the newer tree's notices |
+| `tools/compare_reports.py OLD_SRC NEW_SRC PROJECT [--json OUT]` | keys only one source tree reports on a project, the allowlist entries each leaves stale, and the newer tree's notices; `--json` keeps both reports |
 | `tools/trace_workers.py TRACE.jsonl ...` | runs a pysayme command and records every worker-pool task as JSON lines |
 | `tools/compare_traces.py RUN1.jsonl RUN2.jsonl` | tasks whose results differ between recorded runs |
 | `tools/replay_child.py TRACE.jsonl PID` | reruns, in order, the tasks one child ran |

@@ -1,3 +1,11 @@
+from typing import Dict, Optional
+
+class _Scan:
+
+    def word(self, addr: int) -> int:
+        """The little-endian word at ``addr``."""
+        return self.view[addr] | self.view[(addr + 1) & 0xFFFF] << 8
+
 def binding(view, entry: Optional[int] = None, variant: Optional[tuple] = None) -> dict:
     """The playspec layout of the player whose PLAYER or MULPLY is ``entry`` (default: the
     first PLAYER) in the memory ``view``, for ``variant`` ``(features, quirks)`` (default:

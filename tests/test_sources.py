@@ -1,5 +1,7 @@
 """Distribution and project file discovery, indexing, caching and public names."""
 
+import ast
+
 import pytest
 
 from conftest import install, launch, write_tree
@@ -348,3 +350,19 @@ def test_stdlib_files():
     assert not any("site-packages" in rel or "/test/" in rel for rel in found)
     assert all(path.is_file() and path.suffix == ".py" for path, _, _ in entries)
     assert sources.canonical(sources.STDLIB) == "stdlib"
+
+
+def test_renames_are_the_renaming_reexports():
+    mods = [
+        extract.module_info(ast.parse(src), name, package)
+        for name, package, src in (
+            (
+                "lib",
+                True,
+                "from .impl import _f as public, g\nfrom other import h as i",
+            ),
+            ("lib.impl", False, "def _f(): ...\ndef g(): ..."),
+        )
+    ]
+    idx = [sources.Index([], [], mods, {}, [], [], frozenset(), None)]
+    assert sources.renames(idx) == {"lib.public": "lib.impl._f", "lib.i": "other.h"}

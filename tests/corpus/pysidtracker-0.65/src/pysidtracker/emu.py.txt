@@ -1,0 +1,51 @@
+def step_to_rts(mpu, mem, pc: int, acc: int, max_cycles: int) -> None:
+    """:func:`run_to_rts` stepped from Python, so a ``mpu.step`` hook sees every instruction."""
+    start_sp = mpu.sp
+    for byte in (0x00, 0x01):
+        mem[0x0100 + mpu.sp] = byte
+        mpu.sp = (mpu.sp - 1) & 0xFF
+    mpu.a, mpu.pc = acc & 0xFF, pc
+    start = mpu.processorCycles
+    while mpu.sp < start_sp and mpu.processorCycles - start <= max_cycles:
+        mpu.step()
+
+def trace_pcs(mpu, mem, pc: int, acc: int, max_cycles: int, sink: list) -> None:
+    """:func:`run_to_rts`, appending the PC of each executed instruction to ``sink``.
+
+    A native MPU records them in its driver and extends ``sink`` once at the end;
+    otherwise the PC is appended as each instruction is about to run.
+    """
+    if getattr(mpu, "native", False):
+        sink.extend(np.asarray(mpu.run_to_rts_traced(pc, acc, max_cycles).pc).tolist())
+        return
+    start_sp = mpu.sp
+    for byte in (0x00, 0x01):
+        mem[0x0100 + mpu.sp] = byte
+        mpu.sp = (mpu.sp - 1) & 0xFF
+    mpu.a, mpu.pc = acc & 0xFF, pc
+    start = mpu.processorCycles
+    while mpu.sp < start_sp and mpu.processorCycles - start <= max_cycles:
+        sink.append(mpu.pc)
+        mpu.step()
+
+def run_to_rts_until(mpu, mem, pc: int, acc: int, pcs, max_cycles: int) -> bool:
+    """Call ``pc`` with ``A = acc`` like :func:`run_to_rts`, stopping on entering ``pcs``.
+
+    ``pcs`` is a collection of addresses; the check is made before each
+    instruction, so the stop is *at* the instruction about to run and a ``pc``
+    already in ``pcs`` stops at once. True if one was entered, False if the
+    routine returned or ``max_cycles`` ran out first.
+    """
+    if getattr(mpu, "native", False):
+        return mpu.run_to_rts_until(pc, acc, pcs, max_cycles)
+    start_sp = mpu.sp
+    for byte in (0x00, 0x01):
+        mem[0x0100 + mpu.sp] = byte
+        mpu.sp = (mpu.sp - 1) & 0xFF
+    mpu.a, mpu.pc = acc & 0xFF, pc
+    start = mpu.processorCycles
+    while mpu.sp < start_sp and mpu.processorCycles - start <= max_cycles:
+        if mpu.pc in pcs:
+            return True
+        mpu.step()
+    return False

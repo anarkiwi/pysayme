@@ -1,0 +1,149 @@
+from dataclasses import replace
+
+from tqdm import tqdm
+
+from vagrant_moses.images.convert import d64_to_g64, revolution_bytes
+
+from vagrant_moses.images.cycle import NOMINAL_PERIOD, Cycle, TrackKind, extract_revolution, find_cycle, lag_window
+
+from vagrant_moses.images.g64 import G64, SIDE1, G64Track
+
+from vagrant_moses.images.gcr import sectors_per_track, to_bits
+
+from vagrant_moses.images.p64 import P64, P64_WEAK_REVOLUTIONS, decode_flux, estimate_zone, read_track_flux, track_from_bits
+
+from vagrant_moses.images.sector import SectorError, decode_track, sync_headers
+
+def revolution(capture):
+    """``(bits, cycle)`` of one revolution of a capture (cycle start 0)."""
+    bits = capture.bits
+    if capture.framed is not None:
+        cycle = find_cycle(capture.framed, capture.zone)
+        if cycle.kind != TrackKind.FORMATTED:
+            return bits[: cycle.length], cycle
+        rev = extract_revolution(capture.framed, cycle)
+        return rev, replace(cycle, start=0, length=len(rev))
+    if capture.revolutions == 1:
+        return _one_revolution(bits[capture.index[0] : capture.index[1]])
+    if capture.circular or len(bits) <= lag_window(capture.zone)[0]:
+        return _one_revolution(bits)
+    if capture.revolutions:
+        bits = bits[capture.index[0] : capture.index[-1]]
+        cycle = find_cycle(bits, capture.zone, NOMINAL_PERIOD, index_aligned=True)
+    else:
+        cycle = find_cycle(bits, capture.zone)
+    if cycle.kind == TrackKind.KILLER:
+        return bits[: cycle.length], cycle
+    rev = extract_revolution(bits, cycle)
+    return rev, Cycle(cycle.kind, 0, cycle.length, cycle.match, cycle.z)
+
+def header_track(bits):
+    """Most common track number in the valid sector headers of ``bits``, or None."""
+    rows = sync_headers(bits)[1]
+    return int(np.bincount(rows[:, 3]).argmax()) if len(rows) else None
+
+def flux_capture(times, index, zone=None):
+    """Decode transition times (16 MHz clocks) into a :class:`Capture`."""
+    if zone is None:
+        zone = estimate_zone(np.diff(np.floor(times)))
+    zone = 3 if zone is None else zone
+    end = None if index is None or len(index) == 0 else index[-1]
+    bits, index_bits = decode_flux(times, zone, index, end)
+    return Capture(bits, zone, index=index_bits, flux=times, flux_index=index)
+
+def from_g64(g64):
+    """One circular capture per G64/G71 track."""
+    image = DiskImage("g71" if g64.halftracks > 84 else "g64", source=g64)
+    if g64.ext is not None:
+        image.meta["ext"] = g64.ext
+    for key, track in g64.tracks.items():
+        image.tracks[key] = [
+            Capture(
+                to_bits(track.data), track_zone(track.speed), True, speed=track.speed
+            )
+        ]
+    return image
+
+def from_p64(p64, revolutions=P64_WEAK_REVOLUTIONS, rng=0):
+    """Decode P64 pulses; tracks with weak pulses read ``revolutions`` times."""
+    image = DiskImage("p64", source=p64)
+    for key, track in p64.tracks.items():
+        bits, index, zone, times, ticks = read_track_flux(track, revolutions, rng)
+        image.tracks[key] = [
+            Capture(bits, zone, index is None, index, flux=times, flux_index=ticks)
+        ]
+        image.tracks[key][0].strengths = track.strengths
+    return image
+
+def from_d64(d64):
+    """Standard formatting of a D64, one circular capture per track."""
+    image = from_g64(d64_to_g64(d64, progress=False))
+    image.kind, image.source = "d64", d64
+    return image
+
+def to_g64(image, progress=False, unformatted=None):
+    """Best revolution of every track, as a G64/G71.
+
+    Unformatted tracks are written as their capture cut to the nominal length
+    and their keys appended to the ``unformatted`` list when one is given.
+    """
+    if isinstance(image.source, G64):
+        return image.source
+    out = G64()
+    for key in tqdm(sorted(image.tracks), desc="g64", unit="trk", disable=not progress):
+        cap, bits, cycle = best_revolution(image.tracks[key], key)
+        if cycle.kind == TrackKind.UNFORMATTED and unformatted is not None:
+            unformatted.append(key)
+        speed = cap.speed if cap.speed is not None else cap.zone
+        out.tracks[key] = G64Track(revolution_bytes(bits, cycle), speed)
+    return out
+
+def to_p64(image, progress=False, unformatted=None):
+    """Flux of the first indexed revolution where kept, else the best bit revolution.
+
+    Unformatted tracks are kept as in :func:`to_g64`.
+    """
+    if isinstance(image.source, P64):
+        return image.source
+    out = P64()
+    for key in tqdm(sorted(image.tracks), desc="p64", unit="trk", disable=not progress):
+        caps = image.tracks[key]
+        if caps[0].flux_index is not None and len(caps[0].flux_index) > 1:
+            out.tracks[key] = _flux_revolution(caps[0])
+            continue
+        cap, bits, cycle = best_revolution(caps, key)
+        if cycle.kind == TrackKind.UNFORMATTED and unformatted is not None:
+            unformatted.append(key)
+        zones = None
+        if cap.circular and np.ndim(cap.speed):
+            zones = np.repeat(cap.speed, 8)[: len(bits)]
+        out.tracks[key] = track_from_bits(bits, zones=zones)
+    return out
+
+def info(image, progress=False):
+    """Per-track summary of the best capture: kind, cycle, density and sector errors."""
+    rows = []
+    for key in tqdm(
+        sorted(image.tracks), desc="info", unit="trk", disable=not progress
+    ):
+        cap, bits, cycle = best_revolution(image.tracks[key], key)
+        half, side = key & ~SIDE1, int(bool(key & SIDE1))
+        errors = None
+        if half % 2 == 0 and cycle.kind == TrackKind.FORMATTED and half <= 84:
+            track = half // 2 + (SIDE1_TRACK_BASE if side else 0)
+            decoded = decode_track(bits, track, sectors=sectors_per_track(half // 2))
+            errors = int((decoded.errors != SectorError.OK).sum())
+        rows.append(
+            {
+                "track": track_name(key),
+                "side": side,
+                "captures": len(image.tracks[key]),
+                "revolutions": cap.revolutions,
+                "kind": cycle.kind.name,
+                "length": cycle.length,
+                "z": round(cycle.z, 1),
+                "zone": cap.zone,
+                "errors": errors,
+            }
+        )
+    return rows

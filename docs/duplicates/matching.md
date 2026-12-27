@@ -226,6 +226,45 @@ function they call can score the same, because both names are erased; pairs of
 either kind, with a person's verdict on each, are in
 [validation.md](validation.md#judged-pairs).
 
+### Known callees
+
+A project function is a copy of a library function only if what it calls is what
+the library function calls: two bodies of one shape that call different things are
+different functions. So a shingle the two share is not counted as shared when, in
+both, it holds the erased name of a call (`f(...)`, a bare name) and the two calls
+are known to be to different functions. The pair is scored again without those
+shingles and held to the same thresholds, and its printed score is that one. A
+pair this disqualifies still counts as a shape its project function matches, for
+the single-shape rule below, so the rule only removes findings.
+
+A callee is known by where its name comes from:
+- in a library function, a name the module imports with `from M import x as y`
+  (relative imports resolved) or defines at its top level;
+- in a project function, a name imported with `from M import x as y` from a module
+  of an indexed distribution.
+
+Its identity is the name it was defined under: `x` of `from M import x as y`, with
+the index's renaming re-exports followed, so `lib.public` that `lib/__init__.py`
+binds with `from .impl import _f as public` is `_f`. Module paths are not compared:
+one function is reached under several. An alias made by assignment
+(`public = _f`) is not followed, so a project function that calls `public` where the
+library function calls `_f` is taken to call something else.
+
+Everything else agrees with anything, since nothing is known of it: a name the
+function or one around it binds (a parameter, a local, a nested function), a
+project's own function or class, which may itself be a copy of a library helper,
+anything imported from a module that is not indexed, and a name that is assigned
+rather than imported. A shingle that occurs anywhere in a function away from a
+known call is also left alone. Calls through an attribute (`np.sum(x)`,
+`self.find(x)`) keep the attribute's name in the token stream and are not part of
+this rule. A function that calls nothing known, a leaf, scores as it did.
+
+The index holds, for each function, the shingles that name a known callee and the
+callees named. Only library matching uses them: the self-join's
+[shared-callee rule](#project-self-join) is separate and unchanged.
+`tools/explain_pair.py KEY --library DIR` prints the shingles a library pair
+shares only this way and the scores with and without them.
+
 A project function is reported only when its qualifying pairs identify a single
 library shape. The shape count is taken over all indexed code, private included. A
 shape is a shingle set together with the free names its body references: the globals

@@ -1,0 +1,8 @@
+class Board:
+
+    def start(self, org):
+        """Run the shell at org and wait for its prompt."""
+        self.mon.sync()
+        self.port.take()
+        self.mon.go(org)
+        self.wait_prompt(10)

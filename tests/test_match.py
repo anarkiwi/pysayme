@@ -545,3 +545,118 @@ def test_test_thresholds_for_library_matches():
     assert len(match.find(proj, lib)) == 2
     found = match.find(proj, lib, tests=([True, False], (0.6, 0.8, 40)))
     assert [m.project.path for m in found] == ["pkg/q.py"]
+
+
+LIBRARY = """
+    from .codes import compile_pattern
+    from .core import search
+
+    def _window(image, start, end):
+        return image
+
+    def find_all(image, pattern, start=None, end=None):
+        buf, lo, hi = _window(image, start, end)
+        return search(buf, compile_pattern(pattern), lo, hi)
+"""
+PROJECT = """
+    {imports}
+
+    def binding(model, pattern, lo=None, hi=None):
+        view, first, last = {window}(model, lo, hi)
+        return {call}(view, {compiler}(pattern), first, last)
+"""
+
+
+def library_pair(project, **kw):
+    """(find()'s matches, the two Funcs) of the project function PROJECT makes of
+    `project` against the library's ``find_all``."""
+    fill = {"window": "_window", "compiler": "compile_pattern", "imports": ""}
+    p_tree = ast.parse(dedent(PROJECT.format(**{**fill, **project})))
+    l_tree = ast.parse(dedent(LIBRARY))
+    (p,) = extract.functions(p_tree, "app/mod.py", min_shingles=12)
+    (lib,) = extract.functions(l_tree, "lib/lib/scan.py", "lib.scan", 12)
+    return match.find([p], [lib], **kw), p, lib
+
+
+def test_a_copy_calling_what_the_library_calls_scores_as_before():
+    spellings = [
+        {"call": "search", "imports": "from lib.scan import search"},
+        {"call": "find", "imports": "from lib import search as find"},
+        {"call": "search"},
+        {"call": "_my_search", "imports": "from app.util import _my_search"},
+    ]
+    for project in spellings:
+        (found,), p, lib = library_pair(project)
+        assert found.score == 1.0 and found.kind == "copy"
+        assert match.clashes(p, lib, {"lib"}) == 0
+
+
+def test_the_same_shape_calling_another_known_function_shares_less():
+    project = {"call": "Binding", "imports": "from lib.formats import Binding"}
+    (found,), p, lib = library_pair(project)
+    shared = len(np.intersect1d(p.shingles, lib.shingles))
+    assert shared == len(p.shingles) == len(lib.shingles)
+    assert match.clashes(p, lib, {"lib"}) == 4
+    assert match.clashes(p, lib, {"other"}) == 0
+    assert found.score == pytest.approx((shared - 4) / (shared + 4))
+    assert not library_pair(project, copy=found.score + 0.01)[0]
+    (same,), _, _ = library_pair({"call": "search"}, copy=found.score + 0.01)
+    assert same.score == 1.0
+
+
+def test_a_renaming_reexport_names_the_callee_it_stands_for():
+    project = {"call": "lookup", "imports": "from lib import lookup"}
+    (found,), p, lib = library_pair(project)
+    assert found.score < 1.0
+    renames = {"lib.lookup": "lib.scan.search"}
+    assert match.identity("lib.lookup", renames) == "search"
+    assert match.identity("a.b", {"a.b": "c.d", "c.d": "a.b"}) in ("b", "d")
+    assert match.clashes(p, lib, {"lib"}, renames) == 0
+    (kept,), _, _ = library_pair(project, renames=renames)
+    assert kept.score == 1.0
+
+
+def test_two_known_callees_in_one_shingle_must_both_agree():
+    project = {
+        "call": "search",
+        "compiler": "parse",
+        "imports": "from lib.scan import search; from lib.codes import parse",
+    }
+    _, p, lib = library_pair(project)
+    assert match.clashes(p, lib, {"lib"}) > 0
+    project["compiler"] = "local_parse"
+    _, p, lib = library_pair(project)
+    assert match.clashes(p, lib, {"lib"}) == 0
+
+
+def test_the_self_join_does_not_look_at_known_callees():
+    left = {"call": "Binding", "imports": "from lib.formats import Binding"}
+    right = {"call": "search", "imports": "from lib.scan import search"}
+    fill = {"window": "_window", "compiler": "compile_pattern"}
+    files = {
+        f"app/{n}.py": PROJECT.format(**{**fill, **one})
+        for n, one in (("a", left), ("b", right))
+    }
+    (found,) = match.find_self(parsed(files))
+    assert found.score == 1.0 and found.key() == "app/a.py:binding -> app/b.py:binding"
+
+
+def test_a_test_pair_that_clashes_is_held_to_the_test_thresholds():
+    project = {"call": "Binding", "imports": "from lib.formats import Binding"}
+    _, p, lib = library_pair(project)
+    shared = len(p.shingles)
+    score = (shared - 4) / (shared + 4)
+    marks = np.array([True])
+    assert match.find([p], [lib], copy=0.99, tests=(marks, (score, 0.99, 99)))
+    assert not match.find([p], [lib], copy=0.3, tests=(marks, (score + 0.01, 1, 99)))
+
+
+def test_a_pair_the_callees_disqualify_still_makes_its_function_ambiguous():
+    project = {"call": "Binding", "imports": "from lib.formats import Binding"}
+    (found,), p, lib = library_pair(project)
+    twin = Func("lib.other:same", "lib/lib/other.py", 1, p.shingles, True, free=7)
+    cut = found.score + 0.01
+    assert [m.library for m in match.find([p], [twin], copy=cut)] == [twin]
+    assert not match.find([p], [lib, twin], copy=cut)
+    (only,) = match.find([p], [lib, twin], copy=cut, ambiguous=True)
+    assert only.library is twin and only.rivals == 2

@@ -1,3 +1,9 @@
+from pysidtracker.formats import SpecBinding
+
+from pyjch.constants import SHARED_BYTES, V0X_BYTES, V0X_SHARED, V0X_WORDS, VOICE_BYTES, VOICE_WORDS
+
+from pyjch.model import Song
+
 def v20_layout(model, bases: V20Bases, view: bytes) -> dict:
     """The binding of ``newplayer.play`` to ``model``'s discovered V20 build: the tables'
     addresses, and ``init_<variable>`` for each play variable as the init left it in ``view``.

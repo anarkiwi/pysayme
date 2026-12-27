@@ -183,6 +183,7 @@ def scan(cfg):
         jobs,
         _scope(cfg, proj_funcs, lib_funcs, allowed),
         (marks, (tc, ti, tm)),
+        sources.renames(idx),
     )
     if cfg.self_join:
         matches += find_self(

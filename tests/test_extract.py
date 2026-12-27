@@ -467,3 +467,81 @@ def test_facts():
     tops, defs = extract.facts(tree)
     assert tops == {"numpy", "os", "scipy", "yaml"}
     assert defs == {"f", "Inner", "g"}
+
+
+def callee_names(func):
+    """The dotted targets `func`'s callee signatures name."""
+    sigs = (func.callees or {}).values()
+    return {target for sig in set().union(*sigs) for _, target in sig}
+
+
+KNOWN = """
+from lib.m import find as locate
+from . import sibling
+from .near import close
+
+def helper(x):
+    return x
+
+def project(image, start):
+    buf = helper(image)
+    near = close(buf)
+    return locate(buf, start) + len(buf) + image.find(start) + sibling(near)
+"""
+
+
+def test_project_callees_are_known_by_their_absolute_imports_alone():
+    tree = ast.parse(dedent(KNOWN))
+    fn = extract.functions(tree, "p.py", min_shingles=0)[1]
+    assert fn.name == "project" and callee_names(fn) == {"lib.m.find"}
+    assert all(h in fn.shingles for h in fn.callees)
+
+
+def test_library_callees_are_its_imports_relative_ones_and_its_own_definitions():
+    tree = ast.parse(dedent(KNOWN))
+    known = {"lib.m.find", "pkg.sub.helper", "pkg.sub.near.close", "pkg.sub.sibling"}
+    fn = extract.functions(tree, "p.py", "pkg.sub", 0, package=True)[1]
+    assert callee_names(fn) == known
+    fn = extract.functions(tree, "p.py", "pkg.sub.mod", 0)[1]
+    assert callee_names(fn) == known - {"pkg.sub.helper"} | {"pkg.sub.mod.helper"}
+
+
+SHADOWED = """
+from lib import find, scan, walk
+
+def outer(find, xs):
+    scan = xs.pop
+    def inner(y):
+        from other import walk
+        return find(y) + scan(y) * walk(y)
+    return inner(xs) + walk(xs)
+"""
+
+
+def test_a_name_a_function_or_one_around_it_binds_is_no_known_callee():
+    tree = ast.parse(dedent(SHADOWED))
+    outer, inner = extract.functions(tree, "p.py", min_shingles=0)
+    assert callee_names(outer) == {"lib.walk"}
+    assert callee_names(inner) == {"other.walk"}
+
+
+def test_a_shingle_that_also_occurs_away_from_a_known_call_is_left_out():
+    src = """
+        from lib import known
+
+        def once(a):
+            x = known(a)
+            return x
+
+        def twice(a):
+            x = known(a)
+            y = unknown(a)
+            return x + y
+    """
+    once, twice = extract.functions(ast.parse(dedent(src)), "p.py", min_shingles=0)
+    assert len(once.callees) == 4
+    offsets = sorted(
+        o for sigs in twice.callees.values() for sig in sigs for o, _ in sig
+    )
+    assert offsets == [0, 1]
+    assert set().union(*once.callees.values()) >= set().union(*twice.callees.values())

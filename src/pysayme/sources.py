@@ -25,7 +25,7 @@ from tqdm import tqdm
 
 from . import extract, runtime
 
-INDEX_VERSION = 12
+INDEX_VERSION = 13
 SOURCE_SUFFIXES = (".py", ".pyi")
 PARALLEL_MIN_FILES = 64
 _SKIP_DIRS = frozenset(("tests", "test", "testing", "__pycache__"))
@@ -162,11 +162,12 @@ def index_file(entry, min_shingles=12, k=extract.K, detail=False):
 def _indexed(tree, entry, min_shingles, k, detail):
     path, display, module = entry
     path = Path(path)
-    info = [extract.module_info(tree, module, path.stem == "__init__")]
+    package = path.stem == "__init__"
+    info = [extract.module_info(tree, module, package)]
     if path.suffix == ".pyi":
         return [], [], info
     return (
-        extract.functions(tree, display, module, min_shingles, k, detail),
+        extract.functions(tree, display, module, min_shingles, k, detail, package),
         extract.constants(tree, display, module),
         info,
     )
@@ -543,6 +544,18 @@ def publish(idx):
     funcs = [f for i in idx for f in i.funcs]
     consts = [c for i in idx for c in i.consts]
     return _publish(funcs, best, api, exported), _publish(consts, best, api, exported)
+
+
+def renames(idx):
+    """{dotted name: dotted name it is another name for} of the renaming
+    re-exports (``from M import a as b``) in the Index list `idx`."""
+    return {
+        f"{m.name}.{local}": f"{src}.{name}"
+        for i in idx
+        for m in i.modules
+        for src, name, local in m.imports
+        if name != local
+    }
 
 
 def compiled_callables(dists, **kw):

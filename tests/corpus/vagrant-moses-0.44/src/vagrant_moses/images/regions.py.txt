@@ -1,0 +1,56 @@
+from .gcr import SYNC_MIN_BITS, decode_bits, runs_of_ones
+
+from .sector import DATA_ID, HEADER_ID, windows
+
+class Block: ...
+
+def ranges(): ...
+
+def canonical_keep(bits):
+    """Mask of the bits kept when every sync run is cut to ``SYNC_MIN_BITS`` ones."""
+    bits = np.asarray(bits, np.uint8)
+    starts, lengths = runs_of_ones(bits, circular=True)
+    keep = np.ones(len(bits), bool)
+    if len(starts) and lengths[0] >= len(bits):
+        keep[SYNC_MIN_BITS:] = False
+        return keep
+    cut = ranges(starts + SYNC_MIN_BITS, lengths - SYNC_MIN_BITS)
+    keep[cut % max(len(bits), 1)] = False
+    return keep
+
+class Gaps: ...
+
+class Revolution: ...
+
+def _data_blocks(): ...
+
+def _gaps(): ...
+
+def block_kinds(bits, ends):
+    """Kind of the block after each sync end, with its first bytes and their legality."""
+    hdr, valid = decode_bits(windows(bits, ends, HEADER_BITS))
+    is_hdr = (hdr[:, 0] == HEADER_ID) & valid[:, 0]
+    kind = np.where(
+        is_hdr, Block.HEADER, np.where(hdr[:, 0] == DATA_ID, Block.DATA, Block.OTHER)
+    ).astype(np.uint8)
+    return kind, hdr, valid
+
+def _blocks(): ...
+
+def parse(bits):
+    """:class:`Revolution` of a circular bit stream."""
+    bits = np.asarray(bits, np.uint8)
+    n = len(bits)
+    starts, lengths = runs_of_ones(bits, circular=True)
+    zeros = runs_of_ones(1 - bits, min_len=ILLEGAL_ZEROS, circular=True)
+    if len(starts) and lengths[0] < n:
+        blocks = _blocks(bits, starts, lengths)
+        return Revolution(bits, starts, lengths, *blocks, *zeros)
+    none = np.zeros(0, np.int64)
+    gaps = Gaps(none, none, none, none.astype(np.uint8))
+    if len(starts) == 0:
+        gaps = _gaps(bits, np.array([-1]), np.array([0]), np.array([n]))
+    header = (np.zeros((0, 8), np.uint8), np.zeros((0, 8), bool))
+    data = _data_blocks(bits, none, none)
+    blocks = (none.astype(np.uint8), none, *header, data, gaps)
+    return Revolution(bits, starts, lengths, *blocks, *zeros)

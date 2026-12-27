@@ -1,0 +1,40 @@
+from tqdm import tqdm
+
+from . import scenarios, survey
+
+def load_thresholds(): ...
+
+class _Track: ...
+
+def _track_map(): ...
+
+def _wide_kinds(): ...
+
+class DiskMap: ...
+
+def disk_map(image, captures=None, bins=2048, thresholds=None, progress=False):
+    """:class:`DiskMap` of a DiskImage; ``captures`` are other images of the same disk."""
+    thr = load_thresholds() if thresholds is None else thresholds
+    measured = survey.measure_image(image)
+    keys = np.array(sorted(image.tracks), np.int64)
+    caps = [
+        image.tracks[k] + [c for o in captures or () for c in o.tracks.get(k, [])]
+        for k in keys
+    ]
+    linear = image.kind in scenarios.LINEAR_KINDS or any(
+        c.framed is not None for t in caps for c in t
+    )
+    fam = thr["linear" if linear else "circular"]
+    wide = _wide_kinds(measured.rows, linear, thr)
+    regions, revs = [], np.ones(len(keys), np.int64)
+    aligned = np.zeros(len(keys), bool)
+    for i, key in enumerate(tqdm(keys, desc="map", unit="trk", disable=not progress)):
+        best = measured.best[key]
+        aligned[i] = best[0].revolutions > 0 or image.kind == "p64"
+        track = _Track(
+            int(key), best, measured.parsed[key], caps[i], wide[i], measured.ids[0]
+        )
+        regs, revs[i] = _track_map(track, fam, aligned[i])
+        regions.append(regs)
+    regions = np.concatenate(regions) if regions else np.zeros(0, REGION_DTYPE)
+    return DiskMap(keys, measured.rows, revs, aligned, regions, bins, thr)

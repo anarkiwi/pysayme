@@ -1,3 +1,11 @@
+from typing import List, Optional
+
+from dejennings import Match, find
+
+from dejennings import Pattern as CodePattern
+
+def _buffer_and_range(): ...
+
 def find_code_all(
     image: CodeBuffer,
     pattern: CodePattern | str,

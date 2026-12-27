@@ -1,0 +1,10 @@
+from .cadence import Cadence, playroutine_cadence
+
+class TunePlayer:
+
+    @property
+    def cadence(self) -> Cadence:
+        """The tune's play-routine :class:`~pysidtracker.cadence.Cadence` (cached)."""
+        if self._cadence is None:
+            self._cadence = playroutine_cadence(self._sid, subtune=self._subtune)
+        return self._cadence

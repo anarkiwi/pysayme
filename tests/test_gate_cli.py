@@ -4,7 +4,7 @@ import dataclasses
 
 import pytest
 
-from conftest import KEYS, UNRELATED
+from conftest import KEYS, UNRELATED, install, write_tree
 from pysayme import (
     Config,
     behaviour,
@@ -402,3 +402,57 @@ def test_check_trace_judges_repeat_entries_only():
     assert "a.py:f repeats" not in problems and "== siblings" in problems
     allow = {"repeat:a.py:f -> numpy:fft": "deliberate"}
     assert gate.check_trace(Config(allow=allow), calls).ok
+
+
+CALLLIB = {
+    "calllib/__init__.py": """
+        from .formats import Binding
+        from .scan import find_all, search as lookup
+    """,
+    "calllib/formats.py": """
+        class Binding:
+            pass
+    """,
+    "calllib/scan.py": """
+        def _window(image, start, end):
+            return image, start or 0, end or len(image)
+
+
+        def search(buf, pattern, lo, hi):
+            return buf.find(pattern, lo, hi)
+
+
+        def find_all(image, pattern, start=None, end=None):
+            buf, lo, hi = _window(image, start, end)
+            return search(buf, bytes(pattern), lo, hi)
+    """,
+}
+CALLER = """
+    from calllib import {name}
+
+
+    def {name}_of(model, text, first=None, last=None):
+        view, lo, hi = unpacked(model, first, last)
+        return {name}(view, bytes(text), lo, hi)
+"""
+
+
+def test_a_library_match_is_held_to_what_the_two_call(site, project):
+    install(site, "calllib", CALLLIB)
+    files = {f"proj/{n}.py": CALLER.format(name=n) for n in ("lookup", "Binding")}
+    files["pyproject.toml"] = """
+        [tool.pysayme]
+        dists = ["calllib"]
+        roots = ["proj"]
+        self = false
+        copy = 0.9
+    """
+    write_tree(project, files)
+    cfg = load_config(project / "pyproject.toml", progress=False)
+    found = report(cfg)
+    assert list(found) == ["proj/lookup.py:lookup_of -> calllib:find_all"]
+    assert found["proj/lookup.py:lookup_of -> calllib:find_all"].endswith("score=1.00")
+    cfg.copy = 0.45
+    scores = {k: v.rsplit("=", 1)[1] for k, v in report(cfg).items()}
+    assert scores["proj/lookup.py:lookup_of -> calllib:find_all"] == "1.00"
+    assert float(scores["proj/Binding.py:Binding_of -> calllib:find_all"]) < 0.9

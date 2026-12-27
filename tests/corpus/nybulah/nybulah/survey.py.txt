@@ -1,0 +1,33 @@
+from vagrant_moses.images.gcr import decode_bits, runs_of_ones
+
+from vagrant_moses.images.sector import HEADER_GCR_BYTES, SectorError, decode_track
+
+from .analysis.regions import HEADER_BITS, headers_ok, windows
+
+def linear_headers(bits):
+    """Positions (sync ends) and bytes of the valid headers of a linear capture.
+
+    Bit 0 counts as a sync end: captures usually start just after a sync.
+    """
+    starts, lengths = runs_of_ones(bits)
+    ends = np.concatenate(([0], starts + lengths))
+    ends = ends[ends + HEADER_BITS <= len(bits)]
+    if len(ends) == 0:
+        return ends, np.zeros((0, HEADER_GCR_BYTES * 4 // 5), np.uint8)
+    hdr, valid = decode_bits(windows(bits, ends, HEADER_BITS))
+    ok = headers_ok(hdr, valid)
+    return ends[ok], hdr[ok]
+
+def disk_ids(revs):
+    """``(format ID, BAM ID)`` as 16-bit values from track 18 sector 0, -1 if unread.
+
+    ``revs`` maps track keys to ``(capture, revolution bits, ...)``.
+    """
+    if BAM_TRACK * 2 not in revs:
+        return -1, -1
+    decoded = decode_track(revs[BAM_TRACK * 2][1], BAM_TRACK)
+    if decoded.errors[0] != SectorError.OK:
+        return -1, -1
+    fmt = int(decoded.ids[0, 0]) << 8 | int(decoded.ids[0, 1])
+    bam = decoded.data[0, BAM_ID]
+    return fmt, int(bam[0]) << 8 | int(bam[1])
