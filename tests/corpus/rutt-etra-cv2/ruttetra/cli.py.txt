@@ -1,0 +1,82 @@
+def build_parser():
+    """Argument parser for the scan processor."""
+    parser = argparse.ArgumentParser(
+        description="Rutt/Etra scan processor: video and oscilloscope output."
+    )
+    flag = argparse.BooleanOptionalAction
+    parser.add_argument("infile", type=str, help="video file or camera index")
+
+    scan = parser.add_argument_group("deflection")
+    scan.add_argument("--lines", default=60, type=int, help="scan lines per frame")
+    scan.add_argument(
+        "--scale", default=0.1, type=float, help="displacement, fraction of height"
+    )
+    scan.add_argument(
+        "--samples", default=0, type=int, help="samples per line (0 = source width)"
+    )
+    scan.add_argument("--luma", default="bt709", choices=sorted(LUMA_COEFFS))
+    scan.add_argument(
+        "--sampling", default="area", choices=sorted(SAMPLING), help="line resampling"
+    )
+    scan.add_argument("--color", action=flag, default=True, help="colour the trace")
+    scan.add_argument("--invert", action=flag, default=False)
+    scan.add_argument("--intensity", default=1.0, type=float, help="Z-axis gain")
+    scan.add_argument("--brightness", default=0.0, type=float, help="Z-axis pedestal")
+    scan.add_argument("--v-size", default=1.0, type=float, help="vertical raster size")
+    scan.add_argument("--h-size", default=1.0, type=float, help="horizontal size")
+    scan.add_argument("--depth", default=1.0, type=float, help="uniform size")
+    scan.add_argument("--skew", default=0.0, type=float, help="raster lean, extension")
+    scan.add_argument(
+        "--smooth", default=0.0, type=float, help="deflection bandwidth limit"
+    )
+    scan.add_argument(
+        "--beam", default="rate", choices=BEAM_MODES, help="constant rate or speed"
+    )
+    scan.add_argument("--serpentine", action=flag, default=True)
+    scan.add_argument(
+        "--retrace", default=8, type=int, help="blanked interline samples"
+    )
+
+    video = parser.add_argument_group("video output")
+    video.add_argument("--outfile", default="output.avi", type=str)
+    video.add_argument("--video", action=flag, default=True)
+    video.add_argument("--monitor", action=flag, default=True)
+    video.add_argument("--exposure", default=1.0, type=float, help="trace brightness")
+    video.add_argument("--fps", default=0.0, type=float, help="override source rate")
+
+    audio = parser.add_argument_group("oscilloscope output")
+    audio.add_argument("--wav", default=None, type=str, help="write deflection WAV")
+    audio.add_argument(
+        "--audio-device", default=None, type=str, help="sound card name or index"
+    )
+    audio.add_argument("--audio-rate", default=96000, type=int)
+    audio.add_argument(
+        "--audio-channels", default=2, type=int, choices=(2, 3), help="XY or XYZ"
+    )
+    audio.add_argument("--audio-bits", default=16, type=int, choices=(16, 24))
+    audio.add_argument("--z-invert", action=flag, default=False)
+
+    projector = parser.add_argument_group("laser projector")
+    projector.add_argument("--ild-out", default=None, type=str, help="write ILDA file")
+    projector.add_argument(
+        "--laser-out", default=None, type=str, help="render a simulated projection"
+    )
+    projector.add_argument("--helios", action=flag, default=False, help="drive a DAC")
+    projector.add_argument("--helios-device", default=0, type=int)
+    projector.add_argument("--helios-library", default=None, type=str)
+    projector.add_argument("--laser-size", default=480, type=int)
+    projector.add_argument("--laser-gain", default=1.0, type=float)
+    projector.add_argument(
+        "--galvo", action=flag, default=True, help="model scanner dynamics"
+    )
+    projector.add_argument(
+        "--fit-scan", action=flag, default=False, help="size the raster to the budget"
+    )
+    laser.add_arguments(projector)
+
+    simulated = parser.add_argument_group("simulated oscilloscope")
+    simulated.add_argument(
+        "--scope-out", default=None, type=str, help="render a scope view to this file"
+    )
+    scope.add_arguments(simulated)
+    return parser

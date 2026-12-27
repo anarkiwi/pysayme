@@ -1,0 +1,47 @@
+@host(parallel=True)
+def _assemble(start, end, mid, length, rw, ground):
+    """Symmetric segment-segment potential coefficient matrix, point matched at midpoints.
+
+    Segment lengths are carried in rather than recovered per pair. With ``ground``
+    the segment mirrored in z = 0 carries the opposite charge, as the image rings
+    do. The Green's function is reciprocal, so one triangle is evaluated.
+    """
+    count = length.shape[0]
+    out = np.empty((count, count))
+    for i in numba.prange(count):  # pylint: disable=not-an-iterable
+        x, y, z = mid[i, 0], mid[i, 1], mid[i, 2]
+        for j in range(i, count):
+            if j == i:
+                v = self_potential_segment(length[i], rw)
+            else:
+                v = filament_potential(
+                    distance(x, y, z, start[j, 0], start[j, 1], start[j, 2]),
+                    distance(x, y, z, end[j, 0], end[j, 1], end[j, 2]),
+                    length[j],
+                )
+            if ground:
+                v -= filament_potential(
+                    distance(x, y, z, start[j, 0], start[j, 1], -start[j, 2]),
+                    distance(x, y, z, end[j, 0], end[j, 1], -end[j, 2]),
+                    length[j],
+                )
+            out[i, j] = v
+            out[j, i] = v
+    return out
+
+@host(parallel=True)
+def _assemble_mixed(a, z, mid, ground):
+    """Ring-to-segment block: an axisymmetric ring potential at each segment midpoint.
+
+    ``potential_ring`` depends on the field point only through (hypot(x, y), z).
+    """
+    count = a.shape[0]
+    out = np.empty((count, mid.shape[0]))
+    for i in numba.prange(count):  # pylint: disable=not-an-iterable
+        for j in range(mid.shape[0]):
+            r = math.hypot(mid[j, 0], mid[j, 1])
+            v = potential_ring(r, mid[j, 2], a[i], z[i])
+            if ground:
+                v -= potential_ring(r, mid[j, 2], a[i], -z[i])
+            out[i, j] = v
+    return out

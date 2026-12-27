@@ -1,0 +1,71 @@
+def v20_layout(model, bases: V20Bases, view: bytes) -> dict:
+    """The binding of ``newplayer.play`` to ``model``'s discovered V20 build: the tables'
+    addresses, and ``init_<variable>`` for each play variable as the init left it in ``view``.
+    """
+    base = model.init_addr
+
+    def byte(offset: int, voice: int = 0) -> int:
+        return view[(base + offset + voice) & 0xFFFF]
+
+    voices = range(3)
+    layout = {
+        "pitch": bases.pitch,
+        "wave_note": bases.wave_note,
+        "wave_ctrl": bases.wave_ctrl,
+        "filter": bases.filterprog,
+        "pulse": bases.pwprog,
+        "instruments": bases.instruments,
+        "patlo": bases.patternptr_lo,
+        "pathi": bases.patternptr_hi,
+        "cmdparam": bases.cmdparam,
+        "rearm_ad": bases.rearm_ad,
+        "rearm_sr": bases.rearm_sr,
+        "hardrestart": bases.hardrestart,
+    }
+    layout.update({f"init_{n}": byte(o) for n, o in SHARED_BYTES.items()})
+    layout.update(
+        {f"init_{n}": [byte(o, x) for x in voices] for n, o in VOICE_BYTES.items()}
+    )
+    layout.update(
+        {
+            f"init_{n}": [byte(lo, x) | byte(hi, x) << 8 for x in voices]
+            for n, (lo, hi) in VOICE_WORDS.items()
+        }
+    )
+    layout["wild"] = pitch_tail(bases.pitch, base)
+    return layout
+
+def v0x_layout(song: Song, view: bytes) -> dict:
+    """The binding of ``v0x.play`` to a V0x ``song``: its tables and gate immediates, and
+    ``init_<variable>`` for each play variable as the init left it in ``view``."""
+    base = song.load_addr
+
+    def byte(offset: int, voice: int = 0) -> int:
+        return view[(base + offset + voice) & 0xFFFF]
+
+    voices = range(3)
+    layout = {
+        "load": base,
+        "subptr_lo": song.subptr_lo,
+        "subptr_hi": song.subptr_hi,
+        "gate_ctrl": song.gate_ctrl,
+        "gateoff_ctrl": song.gateoff_ctrl,
+    }
+    layout.update({f"init_{n}": byte(o) for n, o in V0X_SHARED.items()})
+    layout.update(
+        {f"init_{n}": [byte(o, x) for x in voices] for n, o in V0X_BYTES.items()}
+    )
+    layout.update(
+        {
+            f"init_{n}": [byte(lo, x) | byte(hi, x) << 8 for x in voices]
+            for n, (lo, hi) in V0X_WORDS.items()
+        }
+    )
+    return layout
+
+def spec_binding(model) -> SpecBinding:
+    """The :class:`~pysidtracker.formats.SpecBinding` of ``model`` at its own subtune:
+    the packaged ``v0x.play`` or ``newplayer.play`` and its layout, as
+    :class:`JchPlayer` plays it."""
+    _, name, bind = _engine(model)
+    return SpecBinding(spec(name), bind, model.image, subtune=model.subtune)

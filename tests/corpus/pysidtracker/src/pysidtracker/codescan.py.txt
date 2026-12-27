@@ -1,0 +1,17 @@
+def find_code_all(
+    image: CodeBuffer,
+    pattern: CodePattern | str,
+    *,
+    start: Optional[int] = None,
+    end: Optional[int] = None,
+) -> List[Match]:
+    """Every match of ``pattern`` in ``image`` at or after ``start``.
+
+    ``image`` may be a :class:`~pysidtracker.SidImage` or a raw
+    ``bytes``/``bytearray``/``memoryview`` buffer. ``pattern`` may be a compiled
+    :class:`CodePattern` or a spec string. Searches over ``[start, end)``
+    (default: the image load address, or 0 for a raw buffer, to the top of
+    memory). Matches are returned in ascending address order.
+    """
+    buf, lo, hi = _buffer_and_range(image, start, end)
+    return find(buf, pattern, lo, hi)

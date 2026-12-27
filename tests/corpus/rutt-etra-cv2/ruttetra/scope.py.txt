@@ -1,0 +1,30 @@
+class ScopeParams:
+
+    @property
+    def shape(self):
+        """Canvas (height, width)."""
+        return self.size, max(8, int(round(self.size * self.aspect)))
+
+class ScopeSink:
+
+    def __init__(self, path, params, fps, monitor=False):
+        height, width = params.shape
+        self.screen = Screen(params)
+        self.monitor = monitor
+        self.frames = 0
+        self.writer = None
+        if path:
+            self.writer = cv2.VideoWriter(
+                str(path), cv2.VideoWriter_fourcc(*"XVID"), fps, (width, height)
+            )
+
+    def write(self, block):
+        """Render one block of (samples, channels) deflection voltages."""
+        image = self.screen.render(block)
+        if self.monitor:
+            cv2.imshow("scope", image)
+            cv2.waitKey(1)
+        if self.writer is not None:
+            self.writer.write(image)
+        self.frames += 1
+        return image

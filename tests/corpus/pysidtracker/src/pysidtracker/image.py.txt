@@ -1,0 +1,7 @@
+class SidImage:
+
+    def slice(self, addr: int, length: int) -> bytes:
+        """Read ``length`` bytes starting at C64 ``addr`` (bounds-checked)."""
+        if addr < 0 or addr + length > MEM_SIZE:
+            raise SidParseError(f"slice at {addr:#06x}+{length} out of range")
+        return bytes(self.mem[addr : addr + length])

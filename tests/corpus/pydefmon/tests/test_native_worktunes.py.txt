@@ -1,0 +1,47 @@
+class TestNativeWorktunes:
+
+    def test_unpacked_matches_defmon_load(self):
+        """``unpacked_snapshot()`` equals defMON's own ``$CEB2`` LOAD result.
+
+        Compared over ``$1800..``top``: two of the nine tunes encode a shorter
+        run (``top``=$7163), and the bytes at/above it retain the editor's prior
+        RAM rather than authored data, so they are outside the codec's write range.
+        """
+        for name in self._worktunes():
+            raw = fixture_path(name).read_bytes()
+            try:
+                ref = load_worktune(self.editor, raw)
+            except EmulatorUnavailable:
+                self.skipTest("6502 backend unavailable")
+            got = bytes(DefmonSong.from_bytes(raw).unpacked_snapshot())
+            n = _dest_top(raw[2:]) - 0x1800 + 1
+            self.assertEqual(
+                got[:n],
+                ref[:n],
+                f"{name}: unpacked_snapshot differs from defMON's own LOAD over "
+                f"$1800..${_dest_top(raw[2:]) - 1:04X}",
+            )
+
+    def test_gated_passes_match_defmon_load(self):
+        """``post_load_chain`` runs each pass iff its gate byte is non-zero (issue #33).
+
+        Re-save each worktune with altered ``$715E``/``$715F``/``$7162`` gates
+        and compare ``unpacked_snapshot()`` over the codec's write range
+        against defMON's own ``$CEB2`` LOAD of that file.
+        """
+        for name in self._worktunes():
+            raw = fixture_path(name).read_bytes()
+            for gates in _GATES:
+                prg = _with_gates(raw, gates)
+                try:
+                    ref = load_worktune(self.editor, prg)
+                except EmulatorUnavailable:
+                    self.skipTest("6502 backend unavailable")
+                got = bytes(DefmonSong.from_bytes(prg).unpacked_snapshot())
+                n = _dest_top(prg[2:]) - 0x1800 + 1
+                self.assertEqual(
+                    got[:n],
+                    ref[:n],
+                    f"{name} gates={gates}: gated post-LOAD passes differ from "
+                    f"defMON's own LOAD over $1800..${_dest_top(prg[2:]) - 1:04X}",
+                )

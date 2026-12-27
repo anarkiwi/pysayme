@@ -1,0 +1,5 @@
+def build_image():
+
+    def put(addr, data):
+        off = addr - LOAD
+        img[off : off + len(data)] = data

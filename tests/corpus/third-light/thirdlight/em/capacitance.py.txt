@@ -1,0 +1,38 @@
+@host(parallel=True)
+def _assemble(f, zi, ground):
+    """Symmetric potential coefficient matrix from stacked (a, z, rw) rows.
+
+    ``zi`` holds the image heights; with ``ground`` the image ring of opposite
+    charge is subtracted, enforcing zero potential on the z = 0 plane.
+    """
+    a, z, rw = f[0], f[1], f[2]
+    count = a.shape[0]
+    out = np.empty((count, count))
+    for i in numba.prange(count):  # pylint: disable=not-an-iterable
+        v = self_potential(a[i], rw[i])
+        if ground:
+            v -= potential_ring(a[i], z[i], a[i], zi[i])
+        out[i, i] = v
+        for j in range(i + 1, count):
+            v = potential_ring(a[i], z[i], a[j], z[j])
+            if ground:
+                v -= potential_ring(a[i], z[i], a[j], zi[j])
+            out[i, j] = v
+            out[j, i] = v
+    return out
+
+def reduce_sections(matrix, groups):
+    """Block-mean ``matrix`` over contiguous ascending ``groups`` labels.
+
+    A section's charge spreads over its rings rather than being carried by all of
+    them, so the section coefficient is the block mean, not the block sum.
+    """
+    groups = np.asarray(groups)
+    if groups.shape != matrix.shape[:1]:
+        raise ValueError(f"groups length {groups.shape} does not index {matrix.shape}")
+    starts = np.flatnonzero(np.concatenate(([True], np.diff(groups) != 0)))
+    if not np.array_equal(groups[starts], np.arange(starts.size)):
+        raise ValueError("groups must label contiguous ascending blocks from 0")
+    counts = np.diff(np.append(starts, groups.size))
+    block = np.add.reduceat(np.add.reduceat(matrix, starts, axis=0), starts, axis=1)
+    return block / np.outer(counts, counts)

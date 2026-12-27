@@ -220,6 +220,12 @@ with chunked sparse row products.
 A project function that calls the library function it matches (by the callee's
 last name) is a wrapper, not a copy, and is not reported.
 
+The score is the share of shingles two bodies have in common, and says nothing of
+what the rest is. Two bodies that differ in a constant and two that differ in the
+function they call can score the same, because both names are erased; pairs of
+either kind, with a person's verdict on each, are in
+[validation.md](validation.md#judged-pairs).
+
 A project function is reported only when its qualifying pairs identify a single
 library shape. The shape count is taken over all indexed code, private included. A
 shape is a shingle set together with the free names its body references: the globals

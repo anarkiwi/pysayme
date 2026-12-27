@@ -1,0 +1,4 @@
+def _pitch(row, voice: int = 0) -> int:
+    """The frequency word of ``voice`` in register row ``row``."""
+    base = voice * playspec.VOICE_STRIDE
+    return row[base] | row[base + 1] << 8

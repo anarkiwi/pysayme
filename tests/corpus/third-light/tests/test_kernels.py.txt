@@ -1,0 +1,4 @@
+def split(arrays):
+    """Real and imaginary parts of complex arrays stacked with the design last."""
+    stacked = np.stack(arrays, axis=-1)
+    return np.ascontiguousarray(stacked.real), np.ascontiguousarray(stacked.imag)

@@ -1,0 +1,10 @@
+def main(argv=None):
+    """Entry point."""
+    args = build_parser().parse_args(argv)
+    try:
+        frames = process(args)
+    except (OSError, ValueError, struct.error) as error:
+        print(f"cannot read {args.ildfile}: {error}", file=sys.stderr)
+        return 1
+    print(f"rendered {frames} frames")
+    return 0

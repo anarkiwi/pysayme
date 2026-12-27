@@ -1,0 +1,27 @@
+class Toroid:
+
+    def discretise(self, sections):
+        """Rings spaced uniformly in poloidal angle over the tube surface."""
+        theta = 2.0 * np.pi * (np.arange(sections) + 0.5) / sections
+        arc = 2.0 * np.pi * self.minor_radius / sections
+        return Rings(
+            a=self.major_radius + self.minor_radius * np.cos(theta),
+            z=self.height + self.minor_radius * np.sin(theta),
+            n=np.ones(sections),
+            w=np.full(sections, arc),
+            rw=np.full(sections, 0.25 * arc),
+        )
+
+class Sphere:
+
+    def discretise(self, sections):
+        """Rings spaced uniformly in polar angle."""
+        theta = np.pi * (np.arange(sections) + 0.5) / sections
+        arc = np.pi * self.radius / sections
+        return Rings(
+            a=self.radius * np.sin(theta),
+            z=self.height + self.radius * np.cos(theta),
+            n=np.ones(sections),
+            w=np.full(sections, arc),
+            rw=np.full(sections, 0.25 * arc),
+        )

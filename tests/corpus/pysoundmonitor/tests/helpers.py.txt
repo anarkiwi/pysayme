@@ -1,0 +1,37 @@
+def build_prg(sections=None, instruments=None, **kwargs):
+    """Build the same image as a bare ``.prg`` (load-address prefix)."""
+    if sections is None:
+        sections = [make_section()]
+    if instruments is None:
+        instruments = make_instruments()
+    payload, load, _init, _play, anchor = build_payload(sections, instruments, **kwargs)
+    return bytes((load & 0xFF, (load >> 8) & 0xFF)) + payload, anchor
+
+def build_packed_prg(sections=None, instruments=None, **kwargs):
+    """A bare PRG whose SYS stub unpacks the song data to the expected base.
+
+    The payload is laid out at ``base`` (default $1000) but first sits at a higher
+    packed page; a 6502 stub reached through a BASIC ``SYS`` copies it back -- the
+    shape of a SoundMonitor-Crunch output. ``parse`` must run the stub first.
+
+    Returns:
+        ``(prg_bytes, anchor)``.
+    """
+    if sections is None:
+        sections = [make_section()]
+    if instruments is None:
+        instruments = make_instruments()
+    payload, base, _init, _play, anchor = build_payload(sections, instruments, **kwargs)
+    src, dst = _PACKED_SRC, base
+    if src < dst or src + len(payload) >= 0x8000:
+        raise ValueError("packed source must sit above the destination and in low RAM")
+    mem = bytearray(0x10000)
+    line = _sys_line(_PACKED_ENTRY)
+    mem[_PACKED_LOAD : _PACKED_LOAD + len(line)] = line
+    unpacker = _unpacker(src, dst, len(payload), _PACKED_RETURN, _PACKED_ENTRY)
+    mem[_PACKED_ENTRY : _PACKED_ENTRY + len(unpacker)] = unpacker
+    mem[src : src + len(payload)] = payload
+    prg = bytes((_PACKED_LOAD & 0xFF, (_PACKED_LOAD >> 8) & 0xFF)) + bytes(
+        mem[_PACKED_LOAD : src + len(payload)]
+    )
+    return prg, anchor
