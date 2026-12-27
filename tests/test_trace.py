@@ -1487,6 +1487,26 @@ def test_a_shared_loader_decides_library_or_project_for_each_module(
     assert [one.op for one in trace.calls] == ["numpy:argsort"]  # the project's only
 
 
+def test_a_module_that_refuses_attributes_still_loads_under_a_trace(
+    monkeypatch, tmp_path
+):
+    """A module may swap in a class that takes only its own names, as torch's configs do."""
+    # pylint: disable=protected-access
+    (tmp_path / "refusing.py").write_text(
+        "import sys, types\n"
+        "class Config(types.ModuleType):\n"
+        "    def __setattr__(self, name, value):\n"
+        "        raise AttributeError(f'{name} does not exist')\n"
+        "sys.modules[__name__].__class__ = Config\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "refusing", raising=False)
+    with tr.Trace():
+        import refusing  # pylint: disable=import-outside-toplevel,import-error
+    assert not isinstance(refusing.__loader__, tr._Loader)
+
+
 def test_a_stand_in_loader_with_no_inner_yet_does_not_recurse():
     # pylint: disable=protected-access
     import copy  # pylint: disable=import-outside-toplevel
