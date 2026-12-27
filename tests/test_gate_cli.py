@@ -102,8 +102,12 @@ def test_cli_check(project, capsys):
 
 
 def test_cli_no_dists(tmp_path, capsys):
-    assert main(["--config", str(tmp_path / "none.toml")]) == 2
+    cfg = str(tmp_path / "none.toml")
+    assert main(["--config", cfg, "--no-self"]) == 2
     assert "no dependencies" in capsys.readouterr().err
+    assert main(["rank", "--config", cfg]) == 2
+    assert main(["--config", cfg]) == 0
+    assert main(["--config", cfg, "--no-self", "--vectorize"]) == 0
 
 
 def test_cli_version(capsys):

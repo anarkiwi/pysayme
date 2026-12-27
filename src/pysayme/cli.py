@@ -949,7 +949,8 @@ def main(argv=None):
     if a.command in alone:
         return alone[a.command](a)
     cfg = load_config(a.config, roots=a.roots or None, **over)
-    if not cfg.dists:
+    inward = a.command == "check" and (cfg.self_join or cfg.vectorize)
+    if not cfg.dists and not inward:
         print("pysayme: no dependencies to check against", file=sys.stderr)
         return 2
     if a.command == "rank":

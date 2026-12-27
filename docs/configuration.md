@@ -27,7 +27,9 @@ override them for one run. [workflow.md](workflow.md) says which checks to turn 
 When `dists` and `requirements` are both unset, pysayme uses the installed
 `[project]` dependencies and extras, falling back to `requirements.txt`. Package
 code is then matched only against runtime dependencies and the extras it imports;
-code under `test-paths` against all of them. pysayme itself, and installed
+code under `test-paths` against all of them. With no distribution to index, `check`
+still matches project functions against each other (`self`) and runs `vectorize`;
+it exits 2 only when both are off. pysayme itself, and installed
 distributions that require the project, are never indexed. See
 [duplicates/matching.md](duplicates/matching.md#dependency-scope) for scope and allowlist
 claims.
