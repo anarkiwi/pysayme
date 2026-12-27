@@ -162,7 +162,7 @@ def held_descriptors(_task):
     return sorted(descriptors().items())
 
 
-def test_a_child_holds_only_null_stdio_and_one_socket():
+def test_a_child_holds_only_null_stdio_its_socket_and_its_trackers_pipe():
     keep = os.open(os.devnull, os.O_RDONLY)
     os.set_inheritable(keep, True)
     try:
@@ -171,8 +171,8 @@ def test_a_child_holds_only_null_stdio_and_one_socket():
     finally:
         os.close(keep)
     assert {held.pop(fd) for fd in (0, 1, 2)} == {os.devnull}
-    (last,) = held.values()
-    assert last.startswith("socket:")
+    kept = sorted(what.partition(":")[0] for what in held.values())
+    assert kept == ["pipe", "socket"]
 
 
 VALUE = {

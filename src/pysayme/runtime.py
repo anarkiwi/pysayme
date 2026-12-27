@@ -15,6 +15,7 @@ import os
 import pickle
 import secrets
 import select
+import signal
 import struct
 import sys
 import tempfile
@@ -314,16 +315,46 @@ def reset_peak(pid="self") -> bool:
     return True
 
 
-def _own_tracker():
-    """Give up the resource tracker this spawned child was handed, its parent's: one
-    of this child's own starts when it first needs one. What the child registers,
-    or writes to that descriptor, then never reaches the parent's tracker, and is
-    cleaned up by its own when the child is killed."""
+def _drop_tracker():
+    """Give up the resource tracker this spawned child was handed, its parent's, so
+    the next it needs is one of its own (`_serve` starts it). What the child
+    registers, or writes to that descriptor, then never reaches the parent's
+    tracker, and is cleaned up by its own when the child is killed."""
     tracker = resource_tracker._resource_tracker  # pylint: disable=protected-access
     fd = tracker._fd  # pylint: disable=protected-access
     tracker._fd = tracker._pid = None  # pylint: disable=protected-access
     if fd is not None:
         os.close(fd)
+
+
+#: Held by every start and end of a pool child, so that what `multiprocessing`
+#: reaps when it starts a process is only children whose groups `_LIVE` let it kill.
+_LOCK = threading.Lock()
+#: The pid of each pool child started and not yet ended.
+_LIVE = set()
+
+
+def _left(pid):
+    """Whether child `pid` has exited and is yet to be reaped; None once it has
+    been reaped, when its pid names nothing of ours."""
+    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    try:
+        return os.waitid(os.P_PID, pid, flags) is not None
+    except ChildProcessError:
+        return None
+
+
+def _kill(pid):
+    """SIGKILL child `pid`, which is yet to be reaped, then its process group:
+    every process it started that did not leave the group. A fork cannot outrun a
+    pending SIGKILL, so what the child started before it died is in the group
+    when the group is signalled; a child killed before it made its group ran no
+    task and has none."""
+    os.kill(pid, signal.SIGKILL)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 _TAGS = {
@@ -410,10 +441,15 @@ def _only(fd):
 def _serve(fn, home, conn):
     """Answer each (token, task) frame read from `conn` with a frame of JSON
     ``[token, packed fn(task)]``, None where `fn` raises or its result cannot be
-    packed, until `conn` ends."""
+    packed, until `conn` ends. Before the first task this child starts its own
+    resource tracker and then leads a session of its own, which the tracker is
+    not in: ending the session's process group ends what `fn` started and leaves
+    the tracker to clean up."""
     fd = conn.fileno()
-    _own_tracker()
+    _drop_tracker()
     _only(fd)
+    resource_tracker.ensure_running()
+    os.setsid()
     warnings.simplefilter("ignore")
     os.chdir(home)
     while True:
@@ -439,7 +475,11 @@ class Workers:
     tasks carries their imports and state, so a task that fails in one runs
     again in a fresh child, whose verdict stands.
     An error of the pool's own, such as a child that cannot be started, fails no
-    task: `map` ends the children it has running and raises it.
+    task: `map` ends the children it has running and raises it, as it does when
+    the caller is interrupted (Ctrl-C reaches the caller alone: each child leads
+    its own session).
+    Ending a child kills its process group: the processes a task started, unless
+    they left the group (``setsid``, ``setpgid``, ``start_new_session``).
     Nothing a child sends is trusted: it is read as bytes against the task's
     deadline and decoded as JSON (`_unpack`), never unpickled.
     `memory` defaults to an even share of `memory_total()` between the children
@@ -453,19 +493,23 @@ class Workers:
         self._home = tempfile.TemporaryDirectory(  # pylint: disable=consider-using-with
             prefix="pysayme-"
         )
-        self._lock = threading.Lock()
+        self._halt = threading.Event()
         self._idle = [None] * self.jobs
 
     def _start(self):
         recv, send = self._ctx.Pipe()
         args = (self.fn, self._home.name, send)
         child = self._ctx.Process(target=_serve, args=args, daemon=True)
-        with self._lock:
+        with _LOCK:
+            for pid in _LIVE:
+                if _left(pid):
+                    _kill(pid)
             saved = trace.swap(CHILD_ENV)
             try:
                 child.start()
             finally:
                 trace.restore(saved)
+            _LIVE.add(child.pid)
         send.close()
         os.set_blocking(recv.fileno(), False)
         return child, recv
@@ -487,7 +531,7 @@ class Workers:
     def _get(self, worker, deadline):
         """The frame `worker` sends next, or None if before it is whole `deadline`
         passes, the child's peak resident memory passes the budget, its end
-        closes, or the frame's length is over `FRAME_MAX`."""
+        closes, the frame's length is over `FRAME_MAX`, or the pool is halted."""
         child, conn = worker
         got, want, body = bytearray(), FRAME.size, False
         while len(got) < want or not body:
@@ -498,7 +542,7 @@ class Workers:
                     return None
                 continue
             left = deadline - time.monotonic()
-            if left <= 0:
+            if left <= 0 or self._halt.is_set():
                 return None
             if select.select([conn], [], [], min(WATCH_S, left))[0]:
                 try:
@@ -542,7 +586,8 @@ class Workers:
     def _run(self, worker, task, seconds):
         """`(worker or None, result)` of `task`, on `worker` if it is given and in
         budget, else on a fresh child; a failure on a reused child is run again on a
-        fresh one. An error ends the child it was given or started."""
+        fresh one unless the pool is halted. An error ends the child it was given
+        or started."""
         try:
             if worker is not None and resident(worker[0].pid) > self.memory:
                 self._stop(worker)
@@ -558,30 +603,40 @@ class Workers:
             if worker is not None:
                 self._stop(worker)
             raise
-        return (None, None) if fresh else self._run(None, task, seconds)
+        if fresh or self._halt.is_set():
+            return None, None
+        return self._run(None, task, seconds)
 
     @staticmethod
     def _stop(worker, leave=0.0):
         """End `worker`: its pipe closed, which a child waiting for a task leaves
-        on, running its finalizers, given `leave` seconds; then killed. The wait
-        is on the process itself, which the child cannot signal early."""
+        on, running its finalizers, given `leave` seconds; then it and its process
+        group killed, whether or not it left. The wait is on the process itself,
+        which the child cannot signal early, and the child is reaped only after
+        the kill, so the group's id is the child's until then."""
         child, conn = worker
         conn.close()
-        if leave > 0 and child.is_alive():
-            watch = os.pidfd_open(child.pid)
+        with _LOCK:
+            waits = leave > 0 and _left(child.pid) is False
+            watch = os.pidfd_open(child.pid) if waits else None
+        if watch is not None:
             try:
                 select.select([watch], [], [], leave)
             finally:
                 os.close(watch)
-        if child.is_alive():
-            child.kill()
+        with _LOCK:
+            _LIVE.discard(child.pid)
+            if _left(child.pid) is not None:
+                _kill(child.pid)
         child.join()
 
     def map(self, tasks, timeout, desc="work", progress=True, unit="task"):
         """[result or None] of each of `tasks`; `timeout` is seconds, or a function
         of the task giving them. Lane `k` of `n` runs tasks `k, k + n, ...` in turn
         on its own child, so the tasks each child has run before a task are fixed
-        by the task list, not by how fast the lanes go."""
+        by the task list, not by how fast the lanes go. An exception in the caller
+        while it waits (KeyboardInterrupt) halts the lanes: each fails the task it
+        is on and ends that task's child, and the idle children are ended."""
         tasks = list(tasks)
         out = [None] * len(tasks)
         limit = timeout if callable(timeout) else lambda _: timeout
@@ -593,7 +648,7 @@ class Workers:
             worker, self._idle[k] = self._idle[k], None
             try:
                 for i in range(k, len(tasks), n):
-                    if failed:
+                    if failed or self._halt.is_set():
                         break
                     worker, out[i] = self._run(worker, tasks[i], limit(tasks[i]))
                     shown.update()
@@ -604,10 +659,18 @@ class Workers:
 
         with tqdm(total=len(tasks), disable=not progress, **opts) as shown:
             lanes = [threading.Thread(target=lane, args=(k, shown)) for k in range(n)]
+            self._halt.clear()
             for t in lanes:
                 t.start()
-            for t in lanes:
-                t.join()
+            try:
+                for t in lanes:
+                    t.join()
+            except BaseException:
+                self._halt.set()
+                for t in lanes:
+                    t.join()
+                self._end()
+                raise
         if failed:
             self._end()
             raise failed[0]

@@ -189,15 +189,17 @@ A probed callable runs inside its child with everything the child's interpreter
 holds, so the parent treats what a child sends as untrusted input and the child
 keeps as little as it can.
 
-Before its first task a child closes every descriptor but its result socket and
-puts stdio on `/dev/null`. That removes what `multiprocessing` hands a spawned
-child or opens in it:
+Before its first task a child closes every descriptor but its result socket,
+puts stdio on `/dev/null`, starts a resource tracker of its own and then becomes
+the leader of a new session (`setsid`), so it has no controlling terminal and its
+process group holds only what its tasks start. That replaces what
+`multiprocessing` hands a spawned child or opens in it:
 
 | descriptor | what it was | after |
 | --- | --- | --- |
 | 0, 1, 2 | the parent's stdio | `/dev/null` |
 | result socket | one end of a socket pair: tasks in, answers out | kept |
-| resource tracker pipe | the parent's tracker | closed; the child's own tracker starts when its code first needs one (a `multiprocessing.Lock`, queue or pool under `spawn` is a named semaphore, registered with a tracker) |
+| resource tracker pipe | the parent's tracker | closed; a pipe to the child's own tracker, started before the child leaves the parent's session (a `multiprocessing.Lock`, queue or pool under `spawn` is a named semaphore, registered with a tracker) |
 | sentinel pipe, write end | readable in the parent when the child exits | closed |
 | sentinel pipe, read end | tells the child its parent is gone | closed |
 | `multiprocessing`'s stdin | a second `/dev/null` | closed; `sys.stdin` reads descriptor 0 |
@@ -207,9 +209,10 @@ child or opens in it:
 the parent's other files and sockets never reach it. The parent's tracker never
 hears of what a child creates, and a child that is killed leaves its semaphores to
 its own tracker, which unlinks them and exits when the child's end of its pipe
-closes. Because the sentinel says nothing once the child has closed or written to
-it, the parent waits for a child to leave on a pidfd, which only the process's
-exit makes readable.
+closes. The tracker is started before `setsid` so that it is outside the child's
+process group and outlives the group's kill. Because the sentinel says nothing
+once the child has closed or written to it, the parent waits for a child to leave
+on a pidfd, which only the process's exit makes readable.
 
 The result socket cannot be taken from the callable: it runs in the process that
 must answer, and whatever that process knows (a descriptor number, a token) the
@@ -236,12 +239,34 @@ What remains is what running code in a reused process implies. A callable that
 reads the token out of its interpreter can answer its own task with any value of
 the right shape, which only changes its own fingerprint, as returning those
 values would. One that leaves a thread behind can do the same to the tasks its
-child runs after it, until that child is ended. Processes a callable starts are
-not followed: the parent kills the child, not its descendants.
+child runs after it, until that child is ended.
+
+### What ending a child ends
+
+A child is ended with SIGKILL to it and then to its process group, so the
+processes a callable started (a `subprocess`, a fork, a `multiprocessing` pool)
+end with the child, whether its task failed or the pool closed. The parent reaps
+a child only after that kill, and before `multiprocessing` reaps a child that
+died by itself the pool kills its group, so the group's id is never one the
+kernel could have given to another process.
+
+Not contained: a process that left the group before the kill. One that calls
+`setsid` or `setpgid`, or is started with `start_new_session=True`, is in a
+group the parent does not know and survives its child. Neither
+is a child's own resource tracker in the group, by design: it exits by itself
+when the child and everything holding its pipe have gone.
 
 A child whose task failed is killed and joined. A child that is idle when the pool
-closes is not: the parent closes its pipe, the child leaves its loop and runs its
-finalizers, and only one still there after `runtime.LEAVE_S` is killed.
+closes is not at once: the parent closes its pipe, the child leaves its loop and
+runs its finalizers, and only one still there after `runtime.LEAVE_S` is killed;
+then its group is, as above.
+
+Since each child leads its own session, a terminal's Ctrl-C reaches the parent
+alone. A `KeyboardInterrupt` (or any exception) in the caller of `Workers.map`
+halts the pool: each lane gives up the task it is on within `runtime.WATCH_S`,
+that task's child and group are killed, the idle children are ended, and the
+exception is raised again. A parent that is itself killed ends nothing: its idle
+children leave when their sockets close, a child in a task when the task returns.
 
 Each call gets fresh inputs, so in-place mutation cannot leak into later probes.
 
