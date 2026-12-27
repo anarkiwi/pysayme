@@ -1,10 +1,14 @@
 """Behavioural fingerprinting end to end on a fake library and project."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from conftest import install, write_tree
+from conftest import CHILD_TIMEOUT, install, until, write_tree
 from pysayme import behaviour, load_config, probe, report, runtime
 from pysayme.cli import main
 
@@ -214,6 +218,70 @@ def test_cli_flag(proj, capsys):
     assert main(["--config", cfg]) == 0
     assert main(["--config", cfg, "--behaviour", "--no-introspect"]) == 1
     assert len(capsys.readouterr().out.splitlines()) == len(KEYS)
+
+
+UNRULY = """
+    import multiprocessing
+    import os
+    from multiprocessing import resource_tracker
+
+    HELD = []
+
+
+    def lock(n: int) -> int:
+        HELD.append(multiprocessing.Lock())
+        return 3 * n + 1
+
+
+    def scribble(n: int) -> int:
+        fd = resource_tracker._resource_tracker._fd
+        if fd is not None:
+            os.write(fd, b"scribble" + bytes([10]))
+        return 5 * n + 2
+
+
+    def hang(n: int) -> int:
+        lock(n)
+        while True:
+            n += 1
+
+
+    def crash(n: int) -> int:
+        lock(n)
+        os._exit(3)
+"""
+
+
+def session(sid):
+    """The pids of the live processes of session `sid`."""
+    out = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text(encoding="ascii", errors="replace")
+        except OSError:
+            continue
+        state, _, _, member = fields.rpartition(")")[2].split()[:4]
+        if int(member) == sid and state != "Z":
+            out.append(int(stat.parent.name))
+    return out
+
+
+def test_children_that_hang_or_die_leave_no_tracker_noise_or_process(proj, tmp_path):
+    write_tree(proj, {"app/calc.py": UNRULY})
+    code = "import sys; from pysayme.cli import main; sys.exit(main(sys.argv[1:]))"
+    with subprocess.Popen(
+        [sys.executable, "-c", code, "--config", str(proj / "pyproject.toml")],
+        env={**os.environ, "PYTHONPATH": str(tmp_path / "site")},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as child:
+        out, err = child.communicate(timeout=CHILD_TIMEOUT)
+    assert child.returncode == 0 and not out, err
+    assert "project behaviour" in err
+    assert "resource_tracker" not in err and "Traceback" not in err
+    assert until(lambda: not session(child.pid)), session(child.pid)
 
 
 def test_importable(tmp_path):
