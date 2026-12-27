@@ -5,11 +5,15 @@ longer arrays, arrays of unequal length and every numeric dtype. A loop that rai
 an input does not accept it, so nothing is asked of the rewrite there. What is known
 to differ is pinned at the end."""
 
+import textwrap
+
 import numpy as np
 import pytest
 
 from vecforms import DTYPES, FORMS, KNOWN, arguments, lengths
-from vecrun import Raised, both, differs, same, scan, check
+from vecrun import Raised, afters, both, differs, same, scan, check
+
+from pysayme.vecexpr import BINARY, MATH
 
 
 def refuses(source, kinds, dtype):
@@ -74,6 +78,8 @@ def test_known_integer_width_differs_from_the_loop():
     big = lambda: [np.full(4, 100, dtype=np.int8)]  # pylint: disable=C3001
     assert differs(FORMS["product"][0], big)
     assert differs(FORMS["index_as_value"][0], big)
+    threes = lambda: [np.full(40, 3, dtype=np.int8)] * 2  # pylint: disable=C3001
+    assert differs(FORMS["dot"][0], threes)
     assert differs(
         """
         def f(x: np.ndarray):
@@ -83,8 +89,155 @@ def test_known_integer_width_differs_from_the_loop():
     )
 
 
-def test_known_dot_of_bool_arrays_differs_from_the_loop():
-    assert differs(FORMS["dot"][0], lambda: [np.ones(3, bool), np.ones(3, bool)])
+DOT = """
+    def f(x: {x}, y: np.ndarray):
+        acc = 0
+        for i in range(len(x)):
+            acc += {left} * y[i]
+        return acc
+    """
+
+
+@pytest.mark.parametrize(
+    "x, left, after",
+    [
+        ("np.ndarray", "x[i]", "acc += np.sum(x * y[:len(x)])"),
+        ("NDArray", "x[i]", "acc += np.sum(x * y[:len(x)])"),
+        ("NDArray[np.bool_]", "x[i]", "acc += np.sum(x * y[:len(x)])"),
+        ("NDArray[np.generic]", "x[i]", "acc += np.sum(x * y[:len(x)])"),
+        ("NDArray[float]", "x[i]", "acc += np.sum(x * y[:len(x)])"),
+        ("np.ndarray[tuple[int], np.float64]", "x[i]", "acc += np.sum(x * y[:len(x)])"),
+        ("NDArray[np.float64 | np.bool_]", "x[i]", "acc += np.sum(x * y[:len(x)])"),
+        (
+            "NDArray[np.float64] | NDArray[np.bool_]",
+            "x[i]",
+            "acc += np.sum(x * y[:len(x)])",
+        ),
+        ("np.ndarray", "(not x[i])", "acc += np.sum(np.logical_not(x) * y[:len(x)])"),
+        ("np.ndarray", "(x[i] > 0)", "acc += np.sum((x > 0) * y[:len(x)])"),
+        ("np.ndarray", "x[i].astype(bool)", None),
+        ("np.ndarray", "bool(x[i])", "acc += np.sum(x.astype(bool) * y[:len(x)])"),
+        ("NDArray[np.float64]", "x[i]", "acc += np.dot(x, y[:len(x)])"),
+        ("NDArray[np.integer] | None", "x[i]", "acc += np.dot(x, y[:len(x)])"),
+        ("'npt.NDArray[np.uint8]'", "x[i]", "acc += np.dot(x, y[:len(x)])"),
+        (
+            "np.ndarray[tuple[int], np.dtype[np.int64]]",
+            "x[i]",
+            "acc += np.dot(x, y[:len(x)])",
+        ),
+        ("NDArray[np.float64]", "-x[i].real", "acc += np.dot(-x.real, y[:len(x)])"),
+        ("np.ndarray", "(x[i] + 1)", "acc += np.dot(x + 1, y[:len(x)])"),
+        ("np.ndarray", "(x[i] / 3)", "acc += np.dot(x / 3, y[:len(x)])"),
+        ("np.ndarray", "int(x[i])", "acc += np.dot(x.astype(int), y[:len(x)])"),
+        ("np.ndarray", "i", "acc += np.dot(np.arange(len(x)), y[:len(x)])"),
+        (
+            "np.ndarray",
+            "math.exp(x[i])",
+            "acc += np.dot(np.exp(np.asarray(x, float)), y[:len(x)])",
+        ),
+    ],
+)
+def test_a_sum_of_products_is_np_dot_only_of_what_holds_no_bool(x, left, after):
+    """Of two bool arrays `np.dot` is whether any product holds; the loop counts."""
+    source = "from numpy.typing import NDArray\nimport numpy.typing as npt\n"
+    source += textwrap.dedent(DOT).format(x=x, left=left)
+    assert afters(source) == ([after] if after else [])
+    annotated = "[" in x and "np.dot" in (after or "")
+    for dtype in ("float64", "int8") + ("bool",) * (not annotated) if after else ():
+        assert check(source, arguments("xy", dtype, (5, 7)))
+
+
+@pytest.mark.parametrize(
+    "made, proved",
+    [
+        ("np.asarray(x, float)", True),
+        ("np.array(x, dtype=np.int64)", True),
+        ("np.array(x, dtype='float32')", True),
+        ("x.astype(np.float32)", True),
+        ("np.zeros(len(x))", True),
+        ("np.ones(len(x), int)", True),
+        ("np.arange(len(x))", True),
+        ("np.abs(x - 1)", True),
+        ("np.asarray(x / 2)", True),
+        ("x * 2.5", True),
+        ("np.asarray(x)", False),
+        ("np.asarray(x, bool)", False),
+        ("np.array(x, dtype=np.bool_)", False),
+        ("np.array(x, dtype=x.dtype)", False),
+        ("x.astype(bool)", False),
+        ("np.zeros(len(x), bool)", False),
+        ("np.zeros_like(x)", False),
+        ("np.full(len(x), True)", False),
+        ("np.arange(2, dtype=bool)[: len(x)]", False),
+        ("np.abs(x)", False),
+        ("np.asarray([True] * 3)[: len(x)]", False),
+        ("x * t", False),
+        ("x | x", False),
+        ("np.logical_not(x)", False),
+    ],
+)
+def test_an_array_holds_no_bool_when_what_makes_it_says_so(made, proved):
+    source = f"""
+        def f(x: np.ndarray, y: np.ndarray, t=True):
+            a = {made}
+            return sum(v * w for v, w in zip(a, y))
+        """
+    assert afters(source) == [
+        (
+            "np.dot(a[:len(y)], y[:len(a)])"
+            if proved
+            else "np.sum(a[:len(y)] * y[:len(a)])"
+        )
+    ]
+    ran = [
+        not isinstance(both(source, make)[1], Raised) and bool(check(source, make))
+        for make in (arguments("xy", d, (3, 3)) for d in ("bool", "int8", "float64"))
+    ]
+    assert ran[0]
+
+
+@pytest.mark.parametrize(
+    "rebound",
+    ["a = a > 0", "a += 1", "for a in [a]: pass", "a = t"],
+)
+def test_a_name_bound_to_anything_else_may_hold_bools(rebound):
+    assert afters(f"""
+        def f(a: NDArray[np.float64], y: np.ndarray, t):
+            {rebound}
+            return sum(v * w for v, w in zip(a, y, strict=True))
+        """) in (["np.sum(a * y)"], [])
+
+
+def test_a_name_made_from_one_that_holds_no_bool_holds_none():
+    source = """
+        def f(x: np.ndarray, y: np.ndarray):
+            a = np.asarray(x, float)
+            c = a[1:] - 1
+            d = {last}
+            return sum(v * w for v, w in zip(c, d, strict=True))
+        """
+    assert afters(source.format(last="y[1:] > 0")) == ["np.dot(c, d)"]
+    assert check(source.format(last="y[1:] > 0"), arguments("xy", "bool", (4, 4)))
+    assert afters(source.format(last="c > 0")) == ["np.dot(c, d)"]
+    assert afters(source.format(last="x > 0; c = d")) == ["np.sum(c * d)"]
+
+
+def test_the_functions_math_becomes_keep_a_number_a_number():
+    """`np.dot` is printed for one of these applied to what holds no bool."""
+    for name, becomes in MATH.items():
+        fn = getattr(np, becomes)
+        for dtype in DTYPES[:-2]:
+            x = np.ones(3, dtype)
+            got = fn(x, np.ones(3, bool)) if name in BINARY else fn(x)
+            assert got.dtype != bool, (name, dtype)
+
+
+def test_np_dot_of_bool_arrays_is_not_the_loop_s_count():
+    """What the rule spares the rewrite: `np.dot` of two bool arrays."""
+    x = np.array([True, True, False])
+    assert np.dot(x, x) is np.True_ and np.sum(x * x) == 2
+    found, want, got = both(FORMS["dot"][0], lambda: [x, x])
+    assert [f.target for f in found] == ["dot"] and want == got == 2
 
 
 def test_known_recurrence_into_a_narrower_output_differs_from_the_loop():

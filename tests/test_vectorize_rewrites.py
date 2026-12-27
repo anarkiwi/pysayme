@@ -369,7 +369,7 @@ def test_list_made_from_an_array_is_made_an_array_again(made):
         """
     assert set(afters(source)) - {"np.sort(x)"} == {
         "np.asarray(xs)[:len(y)] + y[:len(xs)]",
-        "np.dot(np.asarray(xs), np.asarray(xs))",
+        "np.sum(np.asarray(xs) * np.asarray(xs))",
         "out.extend(np.asarray(xs) * 2)",
     }
     for sizes in ((0, 0), (1, 3), (5, 2)):

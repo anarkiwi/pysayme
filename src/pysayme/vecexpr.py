@@ -6,6 +6,7 @@ which turns a loop-body expression into a numpy one or raises `_Opaque`."""
 from __future__ import annotations
 
 import ast
+from functools import partial
 from typing import NamedTuple
 
 from .extract import SCOPES
@@ -68,6 +69,17 @@ FRESH = frozenset(
 )
 #: Builtins that cast one value.
 CASTS = ("int", "float", "complex", "bool")
+#: The casts, and numpy's scalar types, that no bool is an instance of.
+NUMBERS = ("int", "float", "complex")
+NUMERIC = frozenset(
+    """float16 float32 float64 int8 int16 int32 int64 uint8 uint16 uint32 uint64
+    complex64 complex128 number integer signedinteger unsignedinteger inexact floating
+    complexfloating""".split()
+)
+#: numpy callables that make an array of floats unless given a dtype, and those whose
+#: second positional argument is the dtype.
+FLOATS = frozenset(("zeros", "ones", "empty"))
+TYPED = FLOATS | frozenset(("asarray", "array"))
 #: Consumers of a comprehension that keep each element, in order.
 COLLECTORS = ("numpy.array", "numpy.asarray", "list", "tuple", "sorted")
 #: The prefix scan of each running accumulation, and its operator's text.
@@ -154,6 +166,107 @@ def _is_array_annotation(ann, like=True):
         ann = ann.value
     last = (_dotted(ann) or "").rsplit(".", 1)[-1]
     return last in ("ndarray", "NDArray") or (like and last == "ArrayLike")
+
+
+def _annotated_dtype(ann):
+    """The element type an array annotation names: ``D`` of ``NDArray[D]`` or
+    ``ndarray[S, np.dtype[D]]``, optionally ``| None``; None when it names none."""
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        try:
+            ann = ast.parse(ann.value, mode="eval").body
+        except SyntaxError:
+            return None
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        sides = [
+            x
+            for x in (ann.left, ann.right)
+            if not (isinstance(x, ast.Constant) and x.value is None)
+        ]
+        return _annotated_dtype(sides[0]) if len(sides) == 1 else None
+    if not isinstance(ann, ast.Subscript):
+        return None
+    last = (_dotted(ann.value) or "").rsplit(".", 1)[-1]
+    if last == "NDArray":
+        return ann.slice
+    if last == "ndarray" and isinstance(ann.slice, ast.Tuple):
+        d = ann.slice.elts[-1]
+        if len(ann.slice.elts) == 2 and isinstance(d, ast.Subscript):
+            if (_dotted(d.value) or "").rsplit(".", 1)[-1] == "dtype":
+                return d.slice
+    return None
+
+
+def _number_type(scope, node, loose=True):
+    """Whether `node` names a type no bool is an instance of: a numpy scalar type, or
+    with `loose`, as a dtype argument is, also ``int``, ``float`` or ``complex`` and a
+    numpy type's name as a string."""
+    if isinstance(node, ast.Constant):
+        return loose and node.value in NUMERIC.union(NUMBERS)
+    head, _, last = (scope.res(node) or "").rpartition(".")
+    return (head == "numpy" and last in NUMERIC) or (
+        loose and not head and last in NUMBERS
+    )
+
+
+def numeric(scope, e):
+    """Whether `e` is proved to hold a number or an array of numbers and no bool: a
+    literal number, a true division, a name ``scope.num`` holds, a cast or an array
+    made with a dtype that is not bool's, or arithmetic on one of those that numpy or
+    Python's numbers carry out. What is not proved may hold bools."""
+    if isinstance(e, ast.Constant):
+        return type(e.value) in (int, float, complex)
+    if isinstance(e, ast.Name):
+        return e.id in scope.num
+    if isinstance(e, ast.BinOp):
+        sides = (e.left, e.right)
+        proved = [numeric(scope, x) for x in sides]
+        return isinstance(e.op, ast.Div) or (
+            any(proved)
+            and (all(proved) or any(scope.kind(x) in (ARRAY, ELEM) for x in sides))
+        )
+    if isinstance(e, ast.UnaryOp):
+        return not isinstance(e.op, ast.Not) and numeric(scope, e.operand)
+    if isinstance(e, ast.Subscript):
+        return numeric(scope, e.value)
+    if isinstance(e, ast.Attribute):
+        return e.attr in ("T", "real", "imag") and numeric(scope, e.value)
+    return isinstance(e, ast.Call) and _numeric_call(scope, e)
+
+
+def numbers(scope):
+    """The names of `scope` proved to hold no bool: a parameter nothing rebinds whose
+    array annotation names a number type, and a name every binding of which assigns
+    what `numeric` proves."""
+    typed = {
+        p.arg
+        for p in scope.params
+        if scope.binds[p.arg] == 1
+        and p.annotation is not None
+        and _number_type(scope, _annotated_dtype(p.annotation), False)
+    }
+    made = partial(numeric, scope)
+    return typed | {name for name in list(scope.values) if scope.made(name, made)}
+
+
+def _numeric_call(scope, e):
+    f, args = e.func, e.args
+    kw = {k.arg: k.value for k in e.keywords}
+    if not isinstance(f, ast.Attribute) or None in kw:
+        return False
+    if f.attr == "astype":
+        return len(args) == 1 and not kw and _number_type(scope, args[0])
+    ours = _dotted(f) == f"np.{f.attr}" and "np" not in scope.al
+    if not ours and scope.res(f) != f"numpy.{f.attr}":
+        return False
+    if "dtype" in kw or (f.attr in TYPED and len(args) == 2):
+        return f.attr in TYPED and _number_type(scope, kw.get("dtype") or args[1])
+    if kw or not args:
+        return False
+    if f.attr in FLOATS or f.attr == "arange":
+        return len(args) <= (1 if f.attr in FLOATS else 3)
+    return (f.attr in TYPED or f.attr in MATH.values()) and any(
+        numeric(scope, a) for a in args
+    )
 
 
 def _np(name):

@@ -295,6 +295,41 @@ FORMS = {
         """,
         "xy",
     ),
+    "dot_of_a_comprehension": (
+        """
+        def f(x: np.ndarray, y: np.ndarray):
+            return sum(a * b for a, b in zip(x, y))
+        """,
+        "xy",
+    ),
+    "dot_of_a_cast": (
+        """
+        def f(x: np.ndarray, y: np.ndarray):
+            acc = 0
+            for i in range(len(x)):
+                acc += float(x[i]) * y[i]
+            return acc
+        """,
+        "xy",
+    ),
+    "dot_of_a_division": (
+        """
+        def f(x: np.ndarray, y: np.ndarray):
+            return sum(a * (b / 2) for a, b in zip(x, y))
+        """,
+        "xy",
+    ),
+    "dot_of_an_array_made_with_a_dtype": (
+        """
+        def f(x: np.ndarray, y: np.ndarray):
+            wide = np.asarray(x, dtype=complex)
+            acc = 0
+            for i in range(1, len(y)):
+                acc += y[i] * wide[i - 1]
+            return acc
+        """,
+        "xy",
+    ),
     "product": (
         """
         def f(x: np.ndarray):
@@ -598,7 +633,6 @@ FORMS = {
 #: form -> the dtypes its rewrite is known not to match its loop on, and why; each is
 #: pinned by a test below
 KNOWN = {
-    "dot": {"bool": "np.dot of two bool arrays is their any-and, not a count"},
     "min_max_of_two": {"bool": "each element keeps its own type; an array has one"},
     "recurrence_from_the_last_element": {
         "complex128": "the loop narrows each sum to the output's dtype before the next"

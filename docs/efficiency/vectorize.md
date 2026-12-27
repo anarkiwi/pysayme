@@ -198,7 +198,7 @@ the module only.
 |---|---|---|
 | `MAP` | `out.append(e)` or `out[i] = e`, one statement; `[e for v in A]`, bare or in `np.array`, `np.asarray`, `list`, `tuple`, `sorted` | the translated `e` |
 | `STENCIL` | a `MAP` whose reads sit at several offsets of `i` | `x[1:] - x[:-1]` (`numpy.diff`) for a difference of offsets 0 and 1, else the expression over shifted [slices](#slices) (`numpy.convolve`) |
-| `REDUCE` | `acc += e`, `*=`, `\|=`, `^=`, `&=`; `sum`, `min`, `max`, `any`, `all` of a comprehension; `len` of a filtered one; `if c: acc += ...` | `np.sum`, `np.dot` for a sum of a product of two arrays, `np.prod`, `np.bitwise_or.reduce`, ...; `if len(e): acc &= np.bitwise_and.reduce(e)`; `np.count_nonzero(mask)`, times the value added when it is not 1; `np.sum(e[mask])` |
+| `REDUCE` | `acc += e`, `*=`, `\|=`, `^=`, `&=`; `sum`, `min`, `max`, `any`, `all` of a comprehension; `len` of a filtered one; `if c: acc += ...` | `np.sum`, [`np.dot` or `np.sum(a * b)`](#sums-of-products) for a sum of a product of two arrays, `np.prod`, `np.bitwise_or.reduce`, ...; `if len(e): acc &= np.bitwise_and.reduce(e)`; `np.count_nonzero(mask)`, times the value added when it is not 1; `np.sum(e[mask])` |
 | `SCAN` | `acc += e; out.append(acc)` (or `*=`, or `out[i] = acc`), `e` not reading `acc`; `out[i] = out[i - 1] + e` | `np.cumsum`, `np.cumprod`, seeded with the accumulator or the slice `out[lo - 1:lo]`, then [the accumulator's total](#after-the-loop) |
 | `SELECT` | `if c: out.append(e)` or `.append(i)`, `e` varying with the element; a filtered comprehension | `e[mask]` (`numpy.compress`); `np.flatnonzero(mask)`, shifted by a range's start |
 | `ARGEXT` | `if x > best: best = x` (any of `>`, `>=`, `<`, `<=`, either side), optionally `pos = i` | `if np.any(e > best): pos = int(np.nanargmax(e)); best = np.nanmax(e)` (`nanargmin`, `nanmin`): no update when nothing beats `best`, NaNs skipped, the first of equal extremes under `>` or `<` and the last under `>=` or `<=` |
@@ -210,6 +210,32 @@ the module only.
 
 A comprehension needs one, non-async generator. A loop whose element or index never
 reaches the body (it only repeats) is not a match.
+
+## Sums of products
+
+`acc += a[i] * b[i]` and `sum(v * w for v, w in zip(a, b))` are a dot product, and
+their finding's key is `numpy:dot` whichever form is printed. Of two bool arrays
+`np.dot` is whether any product holds, where the loop counts them, so the form is
+`np.sum(a * b)` unless an operand is proved to hold no bool, and then `np.dot(a, b)`.
+An operand holds no bool when it is:
+
+- a literal number, or a true division;
+- a parameter nothing rebinds, annotated with a numpy number type: `NDArray[np.float64]`,
+  `np.ndarray[S, np.dtype[np.int32]]`, an abstract one (`np.integer`, `np.floating`,
+  `np.number`, ...), with or without `| None`. A union of element types, `np.bool_`,
+  `np.generic`, `Any` and a bare `np.ndarray` prove nothing;
+- a name every binding of which assigns one of these, settled in the three passes
+  that settle kinds;
+- `.astype(T)`, or `np.asarray`, `np.array`, `np.zeros`, `np.ones` or `np.empty` given
+  a dtype `T`, for `T` one of `int`, `float`, `complex`, a numpy number type or its name
+  as a string; `np.zeros`, `np.ones` and `np.empty` of a shape alone; `np.arange`
+  without a dtype;
+- arithmetic with such an operand and an array or element, or between two of them; its
+  slice, element, `.real`, `.imag` or `.T`; `np.asarray` or a `math` function's ufunc
+  of one (`np.sqrt(np.asarray(x, float))`).
+
+Anything else may hold bools: a name of unknown dtype, a comparison, `not`, `bool(...)`,
+a scalar parameter (`True` is an `int`), any other call.
 
 ## Tiers
 
@@ -273,8 +299,7 @@ the loop says without the dtype or the caller:
 
 | Case | The loop | The numpy form |
 |---|---|---|
-| integer width | a Python int (an accumulator's seed, the index, an element of `tolist()`) takes the element's width, or has none | reductions widen to 64 bits, `np.arange` is 64 bits wide, and 64 bits wrap |
-| `np.dot` of two bool arrays | counts the positions where both hold | whether any does |
+| integer width | a Python int (an accumulator's seed, the index, an element of `tolist()`) takes the element's width, or has none | reductions widen to 64 bits (`np.sum(a * b)` of `int8` arrays, where the loop's sum wraps at 8), `np.arange` is 64 bits wide, and 64 bits wrap |
 | `min`, `max`, `sorted` of an array or comprehension holding a NaN | depends on where the NaN is | the NaN |
 | a recurrence into a narrower output (`out[i] = out[i - 1] + x[i]`, `out` of ints, `x` of floats) | narrows every sum before the next | narrows the running sum once |
 | elements of mixed type (`max(v, 1)` of a bool array) | each keeps its own type | one dtype |

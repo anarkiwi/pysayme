@@ -841,7 +841,7 @@ def test_cli_vectorize(naive_project, capsys):
     cfg = str(naive_project / "pyproject.toml")
     assert main(["vectorize", "--config", cfg]) == 1
     out = capsys.readouterr().out
-    assert "src/fast.py:5 slow REDUCE" in out and "np.dot(x, y[:len(x)])" in out
+    assert "src/fast.py:5 slow REDUCE" in out and "np.sum(x * y[:len(x)])" in out
     assert "slow_energy" not in out and "[tool.pysayme.allow]" in out
     assert main(["vectorize", "--config", cfg, "--all"]) == 1
     assert "slow_energy" in capsys.readouterr().out

@@ -61,6 +61,8 @@ from .vecexpr import (
     _stores,
     _target,
     _text,
+    numbers,
+    numeric,
 )
 
 
@@ -69,7 +71,7 @@ class _Scope(veclive.Bindings):
 
     def __init__(self, aliases, helpers, cfg, params=(), body=()):
         self.al, self.helpers, self.cfg = aliases, helpers, cfg
-        self.env, self.lens, self.small = {}, {}, set()
+        self.env, self.lens, self.small, self.num = {}, {}, set(), set()
         self.roots = tuple(cfg.array_libs)
         super().__init__(params, body)
         self.like = False  # an `ArrayLike` parameter is taken to be an array
@@ -232,6 +234,7 @@ class _Scope(veclive.Bindings):
             k: next(iter(v)) for k, v in sets.items() if len(v) == 1 and None not in v
         }
         self.lens, self.small = lens, small
+        self.num = numbers(self)
 
     # -- sizes --------------------------------------------------------------------
     def is_small(self, e):
@@ -550,7 +553,9 @@ class _Finder:
     @staticmethod
     def total(v, e, mask=None):
         """``(numpy callable, text)`` of the sum of translated `e`, where `mask`
-        holds if given: a dot product when `e` is a product of two arrays."""
+        holds if given. A product of two arrays is a dot product, and `np.dot` when an
+        operand is proved to hold no bool: of two bool arrays `np.dot` says whether
+        any product holds, where the loop counts them."""
         if (
             mask is None
             and isinstance(e, ast.BinOp)
@@ -558,7 +563,9 @@ class _Finder:
             and v.varies(e.left)
             and v.varies(e.right)
         ):
-            return "dot", ast.unparse(_call("dot", e.left, e.right))
+            if any(numeric(v.scope, side) for side in (e.left, e.right)):
+                return "dot", ast.unparse(_call("dot", e.left, e.right))
+            return "dot", ast.unparse(_call("sum", e))
         pick = e if mask is None else ast.Subscript(e, mask, ast.Load())
         return "sum", ast.unparse(_call("sum", pick))
 
