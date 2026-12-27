@@ -1,4 +1,12 @@
+from .errors import SidParseError
+
 class SidImage:
+
+    def byte(self, addr: int) -> int:
+        """Read one byte at C64 ``addr`` (raises out of ``0..0xFFFF``)."""
+        if not 0 <= addr < MEM_SIZE:
+            raise SidParseError(f"address {addr:#06x} out of range")
+        return self.mem[addr]
 
     def slice(self, addr: int, length: int) -> bytes:
         """Read ``length`` bytes starting at C64 ``addr`` (bounds-checked)."""

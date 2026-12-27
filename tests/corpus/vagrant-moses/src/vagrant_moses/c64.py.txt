@@ -1,0 +1,3 @@
+def read_vector(mem, lo):
+    """Little-endian 16-bit vector at ``lo`` (``lo``/``lo+1``)."""
+    return mem[lo] | (mem[(lo + 1) & 0xFFFF] << 8)

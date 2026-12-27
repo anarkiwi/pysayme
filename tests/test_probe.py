@@ -371,6 +371,43 @@ def test_run(tmp_path, monkeypatch):
     assert not ticking()
 
 
+@pytest.mark.usefixtures("watchdog")
+def test_answered_takes_only_what_run_gives_the_task():
+    key = ((), (I,))
+    tasks = [((None, __name__, "slow"), *key, ps) for ps in range(probe.SHAPES + 1)]
+    tasks = [(target, (b,), (k,), ps) for target, b, k, ps in tasks]
+    got = [probe.run(task) for task in tasks]
+    for a, task in enumerate(tasks):
+        for b, result in enumerate(got):
+            assert probe.answered(task, result) == (a == b or {a, b} == {0, 1})
+    task, (plain, _, edge, shaped) = tasks[0], (g[key] for g in got)
+    assert isinstance(plain, probe.Fingerprint) and plain.exact_ok
+    for wrong in (
+        None,
+        5,
+        [key],
+        {},
+        {key: None},
+        {key: tuple(plain)},
+        {key: plain, ((), (Y,)): plain},
+        {key: plain._replace(exact=plain.exact[:-1])},
+        {key: plain._replace(scale=list(plain.scale))},
+        {key: plain._replace(scale=("s",) * len(plain.scale))},
+        {key: plain._replace(exact_ok=1)},
+    ):
+        assert not probe.answered(task, wrong), wrong
+    digests = (b"a", b"b")
+    for task, row, entries in (
+        (tasks[probe.EDGE], edge, ((), digests[:1], (b"a", "b"), (*digests, ""), 5)),
+        (tasks[probe.SHAPES], shaped, (digests, (*digests, 5), (*digests, "", ""), 5)),
+    ):
+        assert probe.answered(task, {key: (None,) + row[1:]})
+        for entry in entries:
+            assert not probe.answered(task, {key: (entry,) + row[1:]}), entry
+        assert not probe.answered(task, {key: row[1:]})
+        assert not probe.answered(task, {key: list(row)})
+
+
 def test_a_call_arms_the_watchdog_past_its_alarm_and_disarms_both(watchdog):
     seen = []
 

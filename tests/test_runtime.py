@@ -6,7 +6,10 @@ import functools
 import math
 import multiprocessing.util
 import os
+import select
 import signal
+import subprocess
+import sys
 import time
 import types
 from multiprocessing import resource_tracker
@@ -102,6 +105,79 @@ def test_spec_errors(monkeypatch):
     assert runtime.exports(types.SimpleNamespace(__name__="m", f=plain)) == [
         ("f", runtime.describe(plain), None)
     ]
+
+
+class Misnamed:
+    """A class whose ``__module__`` is no name at all."""
+
+
+Misnamed.__module__ = 5
+
+
+def choosy(x, mode=None):
+    """Summary.
+
+    Parameters
+    ----------
+    x : int
+    mode : {'wrap', ...}, optional
+    """
+    return x, mode
+
+
+def test_exports_leave_out_what_cannot_cross_to_the_pool():
+    assert (probe.spec(choosy).bindings[1:]) == ((("mode", "wrap"),), (("mode", ...),))
+    mod = types.SimpleNamespace(__name__="m", Misnamed=Misnamed, choosy=choosy, f=plain)
+    got = runtime.exports(mod)
+    assert got == [
+        ("choosy", runtime.describe(choosy), None),
+        ("f", runtime.describe(plain), probe.spec(plain)),
+    ]
+    assert runtime.exported("m", got)
+
+
+def test_exported_takes_only_the_shape_module_exports_answers_in():
+    spec = probe.Spec((frozenset(("int",)), probe.UNKNOWN), ((), (("mode", "wrap"),)))
+    records = [
+        ("module", "math"),
+        ("def", "/m.py", "f"),
+        ("class", "m", "C", None, None),
+        ("class", "m", "C", "/m.py", "C"),
+        ("compiled", None, "add", "ufunc", None, ""),
+        ("compiled", "numpy", "add", "ufunc", "(x)", "Add."),
+    ]
+    assert runtime.exported("m", [])
+    assert runtime.exported("m", [("n", rec, None) for rec in records])
+    assert runtime.exported("m", [("n", records[1], spec)])
+    for rec in (
+        None,
+        (),
+        ("def",),
+        ("def", "/m.py", 5),
+        ("def", "/m.py", "f", "extra"),
+        ["def", "/m.py", "f"],
+        ("module", None),
+        ("other", "x"),
+        (5, "x"),
+        ("class", "m", "C", None),
+        ("compiled", "numpy", "add", "ufunc", "(x)", None),
+    ):
+        assert not runtime.exported("m", [("n", rec, None)]), rec
+    for bad in (
+        tuple(spec),
+        spec._replace(kinds=[frozenset()]),
+        spec._replace(kinds=({"int"},)),
+        spec._replace(kinds=(frozenset((5,)),)),
+        spec._replace(bindings=[()]),
+        spec._replace(bindings=([],)),
+        spec._replace(bindings=(("mode",),)),
+        spec._replace(bindings=(((5, True),),)),
+        spec._replace(bindings=((("mode", True, 1),),)),
+        spec._replace(bindings=((("mode", []),),)),
+    ):
+        assert not runtime.exported("m", [("n", records[1], bad)]), bad
+    for out in (None, {}, (), [5], [("n", records[0])], [(5, records[0], None)]):
+        assert not runtime.exported("m", out), out
 
 
 @pytest.fixture(name="rt")
@@ -247,38 +323,164 @@ def test_workers_raise_a_lanes_error_and_end_the_children(monkeypatch):
         assert pool.map(tasks, 30, progress=False)[0]
 
 
+#: Seconds a child gets to do what it certainly does: a failure, not a race.
+PATIENCE = 60.0
+
+
+def awaited(fd):
+    """The bytes readable on non-blocking `fd` within PATIENCE: b"" at its end."""
+    assert select.select([fd], [], [], PATIENCE)[0], "nothing in time"
+    return os.read(fd, 64)
+
+
 def leaving(task):
-    """Whether this child holds no resource tracker; with a path, write there as
-    the child leaves, after `task`'s seconds."""
-    path, seconds = task
+    """Whether this child's resource tracker is one it started, outside its session.
+    With a path, write there as the child leaves, after `task`'s seconds; with a
+    fifo, write to it first."""
+    path, seconds, fifo = task
 
     def leave():
+        if fifo:
+            os.write(os.open(fifo, os.O_WRONLY), b"leaving")
         time.sleep(seconds)
         Path(path).write_text("left", encoding="ascii")
 
     if path:
         multiprocessing.util.Finalize(None, leave, exitpriority=0)
-    # pylint: disable-next=protected-access
-    return resource_tracker._resource_tracker._fd is None
+    tracker = resource_tracker._resource_tracker._pid  # pylint: disable=W0212
+    with open(f"/proc/{tracker}/stat", encoding="ascii") as stat:
+        parent = int(stat.read().rpartition(")")[2].split()[1])
+    return parent == os.getpid() and os.getsid(tracker) != os.getsid(0) == os.getpid()
 
 
-def test_an_idle_child_leaves_by_itself_without_its_parents_tracker(tmp_path):
+def test_an_idle_child_leaves_by_itself_with_a_tracker_of_its_own(tmp_path):
     left = tmp_path / "left"
     with runtime.Workers(leaving, 1) as pool:
-        assert pool.map([(str(left), 0.0)], 30, progress=False) == [True]
+        assert pool.map([(str(left), 0.0, "")], 30, progress=False) == [True]
         assert not left.exists()
     assert left.read_text(encoding="ascii") == "left"
 
 
-def test_an_idle_child_that_does_not_leave_is_killed(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime, "LEAVE_S", 0.2)
-    left = tmp_path / "left"
-    with runtime.Workers(leaving, 2) as pool:
-        pool.map([(str(left), 60.0), ("", 0.0)], 30, progress=False)
-        children = [w[0] for w in pool._idle]  # pylint: disable=protected-access
-        start = time.monotonic()
-    assert time.monotonic() - start < 30 and not left.exists()
-    assert [child.exitcode for child in children] == [-signal.SIGKILL, 0]
+def test_an_idle_child_that_does_not_leave_is_killed(tmp_path):
+    left, fifo = tmp_path / "left", str(tmp_path / "leaving")
+    os.mkfifo(fifo)
+    ready = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    stop = runtime.Workers._stop  # pylint: disable=protected-access
+    try:
+        with runtime.Workers(leaving, 2) as pool:
+            pool.map([(str(left), 600.0, fifo), ("", 0.0, "")], 30, progress=False)
+            idle = list(pool._idle)  # pylint: disable=protected-access
+            pool._idle[:] = [None, None]  # pylint: disable=protected-access
+            for _, conn in idle:
+                conn.close()
+            assert awaited(ready) == b"leaving"
+            stop(idle[1], PATIENCE)
+            stop(idle[0], 0.05)
+    finally:
+        os.close(ready)
+    assert not left.exists()
+    assert [child.exitcode for child, _ in idle] == [-signal.SIGKILL, 0]
+
+
+SLEEPER = """
+import os, sys, time
+if sys.argv[2] == "escapes":
+    os.setsid()
+os.write(os.open(sys.argv[1], os.O_WRONLY), str(os.getpid()).encode())
+print("up", flush=True)
+time.sleep(600)
+"""
+
+
+def spawning(task):
+    """Start a sleeper that announces its pid on `task`'s fifo and holds it open,
+    leaving this child's session if `task` says it escapes; once it is up, fail
+    or exit if `task` says so."""
+    fifo, how = task
+    command = [sys.executable, "-c", SLEEPER, fifo, how]
+    # pylint: disable-next=consider-using-with
+    sleeper = subprocess.Popen(command, stdout=subprocess.PIPE)
+    assert sleeper.stdout.readline() == b"up\n"
+    if how == "fails":
+        raise ValueError(how)
+    if how == "exits":
+        os._exit(0)
+    return how
+
+
+@pytest.mark.parametrize("how", ["fails", "returns", "escapes"])
+def test_what_a_task_started_ends_with_its_child_unless_it_left_the_group(
+    how, tmp_path
+):
+    fifo = str(tmp_path / "sleeper")
+    os.mkfifo(fifo)
+    held = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with runtime.Workers(spawning, 1) as pool:
+            got = pool.map([(fifo, how)], PATIENCE, progress=False)
+        sleeper = int(awaited(held))
+        assert got == [None if how == "fails" else how]
+        if how == "escapes":
+            assert os.getsid(sleeper) == sleeper
+            os.kill(sleeper, signal.SIGKILL)
+        assert awaited(held) == b""
+    finally:
+        os.close(held)
+
+
+def test_starting_a_child_first_ends_what_a_dead_one_started(tmp_path):
+    fifo = str(tmp_path / "sleeper")
+    os.mkfifo(fifo)
+    held = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with runtime.Workers(spawning, 2) as pool:
+            # pylint: disable=protected-access
+            dead = pool._start()
+            assert pool._attempt(dead, (fifo, "exits"), PATIENCE) == (False, None)
+            int(awaited(held))
+            gone = os.pidfd_open(dead[0].pid)
+            try:
+                assert select.select([gone], [], [], PATIENCE)[0], "still running"
+            finally:
+                os.close(gone)
+            other = pool._start()
+            assert awaited(held) == b""
+            assert dead[0].exitcode == 0
+            pool._stop(dead)
+            pool._stop(other)
+    finally:
+        os.close(held)
+
+
+def lingering(task):
+    """Announce this child's pid on `task`'s fifo, then sleep."""
+    os.write(os.open(task, os.O_WRONLY), f"{os.getpid()} ".encode())
+    time.sleep(600)
+
+
+def interrupted(fifo):
+    """Map four tasks that never end onto two children."""
+    with runtime.Workers(lingering, 2) as pool:
+        pool.map([fifo] * 4, 600, progress=False)
+
+
+def test_an_interrupt_of_the_caller_ends_every_child(tmp_path):
+    fifo = str(tmp_path / "children")
+    os.mkfifo(fifo)
+    held = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with subprocess.Popen(
+            [sys.executable, __file__, fifo], start_new_session=True
+        ) as caller:
+            children = b""
+            while len(children.split()) < 2:
+                children += awaited(held)
+            os.killpg(caller.pid, signal.SIGINT)
+            assert caller.wait(PATIENCE) == -signal.SIGINT
+        assert awaited(held) == b""
+    finally:
+        os.close(held)
+    assert not any(os.path.exists(f"/proc/{int(pid)}") for pid in children.split())
 
 
 def test_workers_raise_when_a_child_cannot_start(monkeypatch):
@@ -307,12 +509,13 @@ def test_status_keeps_the_fields_read_before_a_malformed_one(monkeypatch, tmp_pa
 
 
 def test_memory_reading(tmp_path):
-    assert runtime.resident(os.getpid()) > 0
+    held = runtime.resident(os.getpid())
     assert runtime.resident(2**22 + 1) == 0
-    assert runtime.peak(os.getpid()) >= runtime.resident(os.getpid()) > 0
+    assert runtime.peak(os.getpid()) >= held > 0
     assert runtime.peak(2**22 + 1) == 0
     assert not runtime.reset_peak(2**22 + 1)
-    assert runtime.status()["VmHWM"] >= runtime.status()["VmRSS"] > 0
+    once = runtime.status()
+    assert once["VmHWM"] >= once["VmRSS"] > 0
     assert (
         0
         < runtime.memory_total()
@@ -431,3 +634,7 @@ def test_introspect_merges_records(monkeypatch, tmp_path):
         runtime.Callable("pkg:g2", spec),
         runtime.Callable("pkg:sin", spec),
     ]
+
+
+if __name__ == "__main__":
+    interrupted(sys.argv[1])

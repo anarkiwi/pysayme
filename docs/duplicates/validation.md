@@ -106,14 +106,16 @@ take 1.1 s either way, and the findings above are unchanged.
 
 ## Judged pairs
 
-`tests/corpus` holds pairs of functions from seven projects that met the gate at
-pysayme 0.15, each cut to the two functions (`tools/corpus_pair.py`), with the verdict
-of whoever dealt with the finding: fixed as a duplicate, or allowed with a reason that
-says it is not a copy. `tests/test_corpus.py` holds the gate to the first kind, and
-marks the second kind as expected failures.
+`tests/corpus` holds pairs of functions from projects that met the gate, each cut to
+the two functions and the imports that name what they call (`tools/corpus_pair.py`),
+with the verdict of whoever dealt with the finding: fixed as a duplicate, or allowed
+with a reason that says it is not a copy. `tests/test_corpus.py` holds the gate to
+reporting the first kind and to not reporting the second, and marks as expected
+failures the pairs of the second kind that `reported = true` says it still reports.
 
-The pairs judged not to be copies, and their scores (set Jaccard for a copy, the
-helper's share for an inlined pair):
+The pairs judged not to be copies in the seven projects that met the gate at pysayme
+0.15, and their scores from shingles alone (set Jaccard for a copy, the helper's
+share for an inlined pair):
 
 | Project | Pair | Relation | Score |
 |---|---|---|---|
@@ -124,7 +126,7 @@ helper's share for an inlined pair):
 | third-light | `filament.py:_assemble_mixed` -> `filament.py:_assemble` | inlined | 0.71 |
 | third-light | `_band_frame` -> `_moved` (a scalar form of `_moved` that was tried and not kept, rewritten from its description) | copy | 0.48 |
 
-The 27 pairs fixed as duplicates score 0.53 to 1.00 as copies and 0.70 to 0.83 as
+The 27 pairs fixed as duplicates in those projects score 0.53 to 1.00 as copies and 0.70 to 0.83 as
 inlined, so the two kinds overlap: `EditorImage._byte` -> `read_editor_prg.byte`
 (0.53), `PreviewSink.write` -> `ScopeSink.write` (0.54) and `split` -> `_split`
 (0.56) were fixed, and `v0x_layout` is inlined in `v20_layout` at 0.70.
@@ -146,7 +148,130 @@ function called, the predicate or the formula. A token stream with every name er
 does not carry that. Keeping called names tells `spec_binding` from
 `find_code_all` (0.50 to 0.14), and is the one measure that lost no copy when each
 pair was scored alone, but in whole projects it changes which pairs the
-shared-callee cut drops.
+shared-callee cut drops. The rule below reads the same fact for library pairs only,
+and only where the index says which function a name stands for.
+
+### Library pairs and what they call
+
+The [known callees](matching.md#known-callees) rule holds a library match to what
+the two functions call. It was checked on the corpus and on whole projects before it
+was kept.
+
+The corpus holds 33 pairs of a project function and a library function, from eight
+projects as they were before the commit that dealt with each: 31 fixed as copies and
+2 allowed as not copies. `tools/corpus_scores.py` prints the table. "Callees named"
+counts the shingles in which each side names a known callee, the project's first;
+"leaf" is a pair in which neither names one.
+
+| Project | Pair | Verdict | Callees named | Score | With the rule |
+|---|---|---|---|---|---|
+| pyjch | `spec_binding` -> `pysidtracker.codescan:find_code_all` | not a copy | 4 / 5 | 0.50 | 0.43 |
+| pysidwizard | `_memory_accessors.chunk` -> `pysidtracker.image:SidImage.slice` | not a copy | 0 / 4 | 0.55 | 0.55 |
+| pysidwizard | `_image_accessors.byte` -> `pysidtracker.image:SidImage.byte` | copy | 0 / 4 | 0.79 | 0.79 |
+| pysidwizard | `_image_accessors.chunk` -> `pysidtracker.image:SidImage.slice` | copy | 0 / 4 | 0.82 | 0.82 |
+| pysidwizard | `_play_target` -> `pysidtracker.mos6502:follow_jmp` | copy | 0 / 4 | 0.50 | 0.50 |
+| pysidwizard | `_Scan.word` -> `vagrant_moses.c64:read_vector` | copy | leaf | 0.46 | 0.46 |
+| pymusicassembler | `_output_voices` -> `pysidtracker.mos6502:called_x_values` | copy | 0 / 7 | 0.54 | 0.54 |
+| pymusicassembler | `_resolve_voice` -> `pysidtracker.mos6502:track_x` | copy | 0 / 3 | 0.77 | 0.77 |
+| pymusicassembler | `_walk` -> `pysidtracker.mos6502:walk_calls` | copy | 0 / 4 | 0.77 | 0.77 |
+| pymusicassembler | `_word` -> `pysidtracker.mos6502:peek_word` | copy | leaf | 1.00 | 1.00 |
+| pysoundmonitor | `SoundMonitorPlayer.cadence` -> `pysidtracker.irqhost:TunePlayer.cadence` | copy | 4 / 4 | 0.60 | 0.60 |
+| pygoattracker | `_byte_range` -> `pysidtracker.io:byte_range` | copy | 0 / 3 | 1.00 | 1.00 |
+| pysidtracker | `run_to_rts_until` -> `vagrant_moses.cpu:run_to_rts` | copy | leaf | 0.63 | 0.63 |
+| pysidtracker | `step_to_rts` -> `vagrant_moses.cpu:run_to_rts` | copy | leaf | 0.82 | 0.82 |
+| pysidtracker | `trace_pcs` -> `vagrant_moses.cpu:run_to_rts` | copy | leaf | 0.72 | 0.72 |
+| kimformer | `Session.start` -> `kimdos.board:Board.start` | copy | leaf | 0.71 | 0.71 |
+
+The other 17 are functions nybulah held until its #88 (`880639e`) took them from
+vagrant-moses 0.44.0, which they had moved to: `disk_map`, `capture_faults`,
+`canonical_keep`, `block_kinds`, `parse`, `revolution`, `header_track`, `flux_capture`,
+`from_g64`, `from_p64`, `from_d64`, `to_g64`, `to_p64`, `info`, `derive`,
+`linear_headers` and `disk_ids`. Each scores 1.00 with and without the rule, and names
+known callees on both sides (1 to 16 shingles in the project function): the same
+functions, imported absolutely in the project and relatively in the library. The gate
+did not report them at that tree: its index does not count them among what
+vagrant-moses makes public.
+
+All 31 copies keep their scores. Six are leaves. In seven only the library side names
+a known callee: what the project function calls there is its own (`_word`,
+`_LayoutError`) or a builtin, which agrees with anything. In eighteen both sides name
+known callees, and they are the same ones. The corpus has no fixed copy in which the
+two sides name known callees that differ.
+
+Of the two pairs judged not copies, `spec_binding` shares ten shingles with
+`find_code_all`, one of them only by calling `SpecBinding` where the other calls
+`dejennings.find`, and falls from 0.50 (10 of 20) to 0.43 (9 of 21), under the 0.45
+threshold.
+`_memory_accessors.chunk` keeps 0.55: what tells it from `SidImage.slice` is an
+offset and the project's own `_LayoutError`, neither of which the rule reads.
+
+Whole projects: 65 runs over trees of 48 projects, each the parent of a commit that added or
+widened the gate or removed duplicates (`tools/gate_history.py`), with the
+dependencies as released at the commit's date, the allowlist left out, and the
+behaviour and vectorize checks off. `tools/compare_reports.py` ran pysayme before and
+after the rule on each. Before, 499 findings; after, 498. No within-project finding
+changes, none is added, and one is removed: `spec_binding` ->
+`pysidtracker:find_code_all` in pyjch (`5566ab0^`), the pair its owner allowed as
+"not a copy: both only unpack a helper's result and pass it on". The trees with a
+library function among their findings:
+
+| Project | Tree | Findings | Library functions among them | With the rule |
+|---|---|---|---|---|
+| pymusicassembler | `7dbdc8f^` | 8 | 4 | 8 |
+| pysidwizard | `b9ba3be^` | 11 | 5 | 11 |
+| pysoundmonitor | `b6e10e7^` | 5 | 1 | 5 |
+| pygoattracker | `2d85381^` | 10 | 1 | 10 |
+| pysidtracker | `5272a11^` | 51 | 4 | 51 |
+| deity-informant | `dd4cb4dc^` | 47 | 1 | 47 |
+| syncsummoner | `a7accfc^` | 42 | 2 | 42 |
+| kimformer | `3dcb5be^` | 2 | 1 | 2 |
+| pymusicassembler | `3ac5b90^` | 7 | 4 | 7 |
+| pysidwizard | `e8ecc0d^` | 11 | 5 | 11 |
+| pygoattracker | `633f01e^` | 19 | 2 | 19 |
+| pysoundmonitor | `82efb75^` | 5 | 1 | 5 |
+| pyfuturecomposer | `69637ef^` | 1 | 1 | 1 |
+| pysidtracker | `0914f37^` | 9 | 1 | 9 |
+| pyjch | `5566ab0^` | 10 | 1 | 9 |
+
+The library function findings the rule leaves include four that their owners allowed
+as not copies. What differs in them is not a call to a known callee:
+`render_wav` -> `networkx:write_graphml_lxml` (pysidtracker), `matched_scores` ->
+`skimage.filters:threshold_niblack` and `dedupe` inlining `librosa:load`
+(syncsummoner), and `_memory_accessors.chunk` above.
+
+Three more trees could not be run: the gate settings of defmonv and
+sp0256-al2-driver name a requirements file their commit added, and sentinel-solver's
+pins no longer resolve.
+
+The rule can only change a pair in which both sides name a known callee in a shingle
+they share. Over the 65 runs the join yields 403 qualifying pairs before the
+single-shape, privacy and scope rules; 55 are such pairs, and in 10 of them (6
+distinct) the callees differ:
+
+| Pair | Callees | Score | With the rule | Read as |
+|---|---|---|---|---|
+| pyjch `spec_binding` -> `pysidtracker:find_code_all` | `SpecBinding` / `dejennings.find` | 0.50 | 0.43 | not a copy, by its owner; the one finding removed |
+| pyjch `_form.detect` -> `pysidtracker:probe_detector.detect` (private) | `detected` / `inferred` | 0.56 | 0.51 | builds a different finding; never reported |
+| pygoattracker, pyfuturecomposer `render_wav` -> `pysidtracker:find_code_all` | `write_wav` / `dejennings.find` | 0.48 | 0.41 | renders audio, the other searches code; hidden before as one of two shapes |
+| pygoattracker `render_wav` -> `awhbitahl.freerun:resume` (private) | `write_wav` / `_resumed` | 0.47 | 0.42 | unrelated; never reported |
+| jennings-handler `boot` -> `awhbitahl.freerun:resume` (private) | `boot_flat` / `_resumed` | 0.50 | 0.42 | unrelated; never reported |
+| nybulah `from_d64` -> `vagrant_moses.images.image:from_d71` (private) | `d64_to_g64` / `d71_to_g64` | 0.65 | 0.41 | the copy is of `from_d64` (1.00), not of its sibling |
+
+The other 45 name the same callees and keep their scores: the nybulah copies above,
+`initruns.py`'s `Run` in deity-informant against `awhbitahl.provenance` (1.00),
+`cmd_xref` in awhbitahl against `jennings.cli` (0.68), `one_way` in gravity-inversion
+against `jennings.coverage`, `SoundMonitorPlayer.cadence`, and `render_wav` against
+`pysidtracker:render_player_wav` (1.00).
+
+The callees add 14% to 21% to a distribution's cached index (pysidtracker, numpy,
+scipy) and about a fifth to the time a cold index takes.
+
+A pair the rule disqualifies still counts toward the
+[single-shape rule](matching.md#known-callees). Counting shapes after the rule
+instead would add findings: `render_wav` -> `pysidtracker:render_player_wav`
+(1.00) in pyfuturecomposer (`91fb0a9^`) and pygoattracker (`166b8b6^`, `2d85381^`),
+which is hidden because `render_wav` also matches `find_code_all` at 0.48, a match the
+rule refutes. Nobody has judged those pairs, so the rule was kept to removals.
 
 ## Behavioural fingerprinting
 

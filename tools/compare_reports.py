@@ -1,9 +1,11 @@
 """What two pysayme source trees report on one consumer project.
 
     python tools/compare_reports.py OLD_SRC NEW_SRC PROJECT [--python PY] [--behaviour]
+        [--json OUT]
 
 Prints the keys only one tree reports, the allowlist entries each leaves stale, and
-the narrowing and unchecked-code notices of a tree that has them.
+the narrowing and unchecked-code notices of a tree that has them. With ``--json``,
+writes both trees' reports there as ``{"old": ..., "new": ...}``.
 """
 
 from __future__ import annotations
@@ -58,8 +60,12 @@ def main(argv=None):
     ap.add_argument("project", help="consumer project directory")
     ap.add_argument("--python", default=sys.executable, help="interpreter to use")
     ap.add_argument("--behaviour", action="store_true", help="also probe behaviour")
+    ap.add_argument("--json", help="write both reports to this file")
     a = ap.parse_args(argv)
     old, new = (report(src, a.project, a.python, a.behaviour) for src in (a.old, a.new))
+    if a.json:
+        text = json.dumps({"old": old, "new": new}, indent=1)
+        Path(a.json).write_text(text, encoding="utf-8")
     for name, keys in compare(old, new).items():
         print(f"{name} ({len(keys)}):")
         for k in keys:

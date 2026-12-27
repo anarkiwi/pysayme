@@ -1,6 +1,7 @@
 # Pairs of functions the gate reported, and what the person who met each made of it:
 # `copy = true` was fixed as a duplicate, `copy = false` allowed as not a copy.
 # `library` names the corpus project the right side is matched in as a dependency.
+# `reported = true` marks a pair judged not a copy that the gate still reports.
 
 [[pair]]
 project = "pydefmon"
@@ -176,6 +177,7 @@ project = "pysidwizard"
 left = "src/pysidwizard/playspec.py:binding"
 right = "src/pysidwizard/playspec.py:labels"
 copy = false
+reported = true
 
 [[pair]]
 project = "pysidwizard"
@@ -183,21 +185,242 @@ left = "src/pysidwizard/sidreader.py:_memory_accessors.chunk"
 right = "pysidtracker.image:SidImage.slice"
 library = "pysidtracker"
 copy = false
+reported = true
 
 [[pair]]
 project = "third-light"
 left = "thirdlight/em/capacitance.py:_assemble"
 right = "thirdlight/em/inductance.py:_assemble"
 copy = false
+reported = true
 
 [[pair]]
 project = "third-light"
 left = "thirdlight/discharge/filament.py:_assemble_mixed"
 right = "thirdlight/discharge/filament.py:_assemble"
 copy = false
+reported = true
 
 [[pair]]
 project = "third-light-scalar"
 left = "thirdlight/em/dielectric.py:_band_frame"
 right = "thirdlight/solver/kernels.py:_moved"
 copy = false
+reported = true
+
+[[pair]]
+project = "pysidwizard"
+left = "src/pysidwizard/sidreader.py:_image_accessors.byte"
+right = "pysidtracker.image:SidImage.byte"
+library = "pysidtracker"
+copy = true
+
+[[pair]]
+project = "pysidwizard"
+left = "src/pysidwizard/sidreader.py:_image_accessors.chunk"
+right = "pysidtracker.image:SidImage.slice"
+library = "pysidtracker"
+copy = true
+
+[[pair]]
+project = "pysidwizard"
+left = "src/pysidwizard/sidreader.py:_play_target"
+right = "pysidtracker.mos6502:follow_jmp"
+library = "pysidtracker"
+copy = true
+
+[[pair]]
+project = "pysidwizard"
+left = "src/pysidwizard/playspec.py:_Scan.word"
+right = "vagrant_moses.c64:read_vector"
+library = "vagrant-moses"
+copy = true
+
+[[pair]]
+project = "pymusicassembler"
+left = "src/pymusicassembler/layout.py:_output_voices"
+right = "pysidtracker.mos6502:called_x_values"
+library = "pysidtracker"
+copy = true
+
+[[pair]]
+project = "pymusicassembler"
+left = "src/pymusicassembler/layout.py:_resolve_voice"
+right = "pysidtracker.mos6502:track_x"
+library = "pysidtracker"
+copy = true
+
+[[pair]]
+project = "pymusicassembler"
+left = "src/pymusicassembler/layout.py:_walk"
+right = "pysidtracker.mos6502:walk_calls"
+library = "pysidtracker"
+copy = true
+
+[[pair]]
+project = "pymusicassembler"
+left = "src/pymusicassembler/layout.py:_word"
+right = "pysidtracker.mos6502:peek_word"
+library = "pysidtracker"
+copy = true
+
+[[pair]]
+project = "pysoundmonitor"
+left = "src/pysoundmonitor/player.py:SoundMonitorPlayer.cadence"
+right = "pysidtracker.irqhost:TunePlayer.cadence"
+library = "pysidtracker"
+copy = true
+
+[[pair]]
+project = "pygoattracker"
+left = "src/pygoattracker/writer.py:_byte_range"
+right = "pysidtracker.io:byte_range"
+library = "pysidtracker-0.76"
+copy = true
+
+[[pair]]
+project = "pysidtracker-0.65"
+left = "src/pysidtracker/emu.py:run_to_rts_until"
+right = "vagrant_moses.cpu:run_to_rts"
+library = "vagrant-moses-0.26"
+copy = true
+
+[[pair]]
+project = "pysidtracker-0.65"
+left = "src/pysidtracker/emu.py:step_to_rts"
+right = "vagrant_moses.cpu:run_to_rts"
+library = "vagrant-moses-0.26"
+copy = true
+
+[[pair]]
+project = "pysidtracker-0.65"
+left = "src/pysidtracker/emu.py:trace_pcs"
+right = "vagrant_moses.cpu:run_to_rts"
+library = "vagrant-moses-0.26"
+copy = true
+
+[[pair]]
+project = "kimformer"
+left = "kimformer/board.py:Session.start"
+right = "kimdos.board:Board.start"
+library = "kimdos"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/analysis/diskmap.py:disk_map"
+right = "vagrant_moses.images.diskmap:disk_map"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/analysis/faults.py:capture_faults"
+right = "vagrant_moses.images.faults:capture_faults"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/analysis/regions.py:canonical_keep"
+right = "vagrant_moses.images.regions:canonical_keep"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/analysis/regions.py:block_kinds"
+right = "vagrant_moses.images.regions:block_kinds"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/analysis/regions.py:parse"
+right = "vagrant_moses.images.regions:parse"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/formats/image.py:revolution"
+right = "vagrant_moses.images.image:revolution"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/formats/image.py:header_track"
+right = "vagrant_moses.images.image:header_track"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/formats/image.py:flux_capture"
+right = "vagrant_moses.images.image:flux_capture"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/formats/image.py:from_g64"
+right = "vagrant_moses.images.image:from_g64"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/formats/image.py:from_p64"
+right = "vagrant_moses.images.image:from_p64"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/formats/image.py:from_d64"
+right = "vagrant_moses.images.image:from_d64"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/formats/image.py:to_g64"
+right = "vagrant_moses.images.image:to_g64"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/formats/image.py:to_p64"
+right = "vagrant_moses.images.image:to_p64"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/formats/image.py:info"
+right = "vagrant_moses.images.image:info"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/scenarios.py:derive"
+right = "vagrant_moses.images.scenarios:derive"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/survey.py:linear_headers"
+right = "vagrant_moses.images.survey:linear_headers"
+library = "vagrant-moses-0.44"
+copy = true
+
+[[pair]]
+project = "nybulah"
+left = "nybulah/survey.py:disk_ids"
+right = "vagrant_moses.images.survey:disk_ids"
+library = "vagrant-moses-0.44"
+copy = true

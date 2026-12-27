@@ -244,6 +244,7 @@ def test_trace_only_writes_the_judgement_without_the_static_gate(proj):
     )
     assert list(data["result"]["new"]) == [KEY]
     assert data["result"]["how"] == gate.TRACE_HOW
+    assert data["counts"] == {"repeat": 1}
 
 
 def test_a_collection_error_is_recorded(proj):

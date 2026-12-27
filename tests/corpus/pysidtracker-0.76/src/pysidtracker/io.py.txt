@@ -1,0 +1,6 @@
+def check(): ...
+
+def byte_range(value: int, what: str) -> int:
+    """Return ``value`` if it is in ``0..0xFF``, else raise :class:`SidParseError`."""
+    check(0 <= value <= 0xFF, f"{what} out of byte range: {value}")
+    return value

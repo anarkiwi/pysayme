@@ -206,7 +206,7 @@ def find(
     Probes over `memory` bytes give none; `scope`, given a Candidate, names the
     library paths it may match (None: any)."""
     demand = sorted({t for c in project for t in c.tuples})
-    with runtime.Workers(probe.run, jobs, memory) as pool:
+    with runtime.Workers(probe.run, jobs, memory, probe.answered) as pool:
         lib = library_fingerprints(idx, demand, pool, cache, progress)
         tasks = [(c.target, ((),), c.tuples, PROBE) for c in project]
         got = pool.map(tasks, _timeout, "project behaviour", progress, "function")

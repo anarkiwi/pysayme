@@ -1,0 +1,18 @@
+def run_to_rts(mpu, mem, pc: int, acc: int, max_cycles: int) -> None:
+    """Call the subroutine at ``pc`` with ``A = acc`` until its final RTS or the cap.
+
+    A return address is pushed so the routine's last RTS lifts the stack pointer
+    back above its start, ending the step loop. A native MPU runs the same loop
+    in its own driver.
+    """
+    if getattr(mpu, "native", False):
+        mpu.run_to_rts(pc, acc, max_cycles)
+        return
+    start_sp = mpu.sp
+    for byte in (0x00, 0x01):
+        mem[0x0100 + mpu.sp] = byte
+        mpu.sp = (mpu.sp - 1) & 0xFF
+    mpu.a, mpu.pc = acc & 0xFF, pc
+    start = mpu.processorCycles
+    while mpu.sp < start_sp and mpu.processorCycles - start <= max_cycles:
+        mpu.step()

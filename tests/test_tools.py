@@ -1,7 +1,9 @@
 """The debugging tools: worker-pool traces, report comparison, pair explanation."""
 
+import ast
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -16,14 +18,17 @@ import check_links
 import compare_reports
 import compare_traces
 import corpus_pair
+import corpus_scores
 import coverage_floor
 import explain_behaviour
 import explain_pair
+import gate_history
 import import_cost
 import replay_child
 import stress_tests
 import trace_figure
 import trace_workers
+import vectorize_forms
 
 
 @pytest.fixture(name="traced")
@@ -117,8 +122,11 @@ def test_compare_reports(project, capsys):
         "narrowings without a reason": [],
         "unchecked": ["scripts/ (2 files)"],
     }
-    assert compare_reports.main([str(src), str(src), str(project)]) == 0
+    both = project / "both.json"
+    args = [str(src), str(src), str(project), "--json", str(both)]
+    assert compare_reports.main(args) == 0
     assert "dropped (0):" in capsys.readouterr().out
+    assert json.loads(both.read_text(encoding="utf-8")) == {"old": got, "new": got}
 
 
 def test_explain_pair(tmp_path, capsys):
@@ -136,6 +144,56 @@ def test_explain_pair(tmp_path, capsys):
     assert out[4].startswith("shared callee _fmt (project: True) sites 1 1")
     assert explain_pair.main(["a.py:f -> b.py:g", "--base", str(tmp_path)]) == 0
     assert "f calls g: False" in capsys.readouterr().out
+
+
+def test_explain_pair_against_a_library(tmp_path, capsys):
+    body = "    out, lo, hi = _window(x, a, b)\n    return CALL(out, lo, hi, a)\n"
+    write_tree(
+        tmp_path,
+        {
+            "app/a.py": "from lib.formats import Binding\n\ndef f(x, a, b):\n"
+            + body.replace("CALL", "Binding"),
+            "site/lib/__init__.py": "",
+            "site/lib/scan.py": "from .core import search\n\ndef _window(): ...\n\n"
+            "def g(x, a, b):\n" + body.replace("CALL", "search"),
+        },
+    )
+    key, site = "app/a.py:f -> lib.scan:g", str(tmp_path / "site")
+    out = explain_pair.explain_library(tmp_path, key, site)
+    assert out[0].endswith("jaccard 1.00 containment of right 1.00")
+    named = "both name a callee in one shingle: ['lib.formats.Binding'] / "
+    assert out[1] == named + "['lib.core.search']"
+    assert out[-1] == "clashing 2: shared 10 jaccard 0.71 containment of right 0.83"
+    args = [key, "--base", str(tmp_path), "--library", site]
+    assert explain_pair.main(args) == 0
+    assert capsys.readouterr().out.splitlines() == out
+
+
+def test_corpus_scores(tmp_path, capsys):
+    body = "    out, lo, hi = _window(x, a, b)\n    return CALL(out, lo, hi, a)\n"
+    lib = "def _window(): ...\n\ndef g(x, a, b):\n" + body.replace("CALL", "search")
+    pair = '[[pair]]\nproject = "app"\nleft = "a.py:{0}"\nright = "lib.scan:g"\n'
+    write_tree(
+        tmp_path,
+        {
+            "pairs.toml": pair.format("f")
+            + 'library = "lib"\ncopy = false\n'
+            + pair.format("h")
+            + 'library = "lib"\ncopy = true\n'
+            + pair.format("f").replace("lib.scan:g", "a.py:h")
+            + "copy = true\n",
+            "app/a.py.txt": "from lib.formats import Binding\n\ndef f(x, a, b):\n"
+            + body.replace("CALL", "Binding")
+            + "\ndef h(x, a, b):\n"
+            + body.replace("CALL", "mine"),
+            "lib/src/lib/scan.py.txt": "from .core import search\n\n" + lib,
+        },
+    )
+    assert corpus_scores.main([str(tmp_path)]) == 0
+    assert capsys.readouterr().out.splitlines()[2:] == [
+        "| app | `f` -> `lib.scan:g` | not a copy | 2 / 5 | 1.00 | 0.71 |",
+        "| app | `h` -> `lib.scan:g` | copy | 0 / 5 | 1.00 | 1.00 |",
+    ]
 
 
 def test_explain_behaviour(tmp_path, capsys):
@@ -305,3 +363,107 @@ def test_corpus_pair_keeps_each_function_under_its_qualified_name(tmp_path, caps
     for name in ("Reader.word", "accessors.byte"):
         assert cut[name] and cut[name] == whole[name]
     assert "@functools.cache" in written.read_text(encoding="utf-8")
+
+
+CALLERS = """
+    import os
+    from .near import close as near, far
+    from lib.scan import search, unused
+
+    LIMIT = 4
+
+
+    class Found:
+        pass
+
+
+    def helper(x):
+        return x
+
+
+    def lookup(image, start):
+        buf = helper(image)
+        return Found(search(near(buf), start), os.sep)
+"""
+
+
+def test_corpus_pair_keeps_what_names_the_callees(tmp_path):
+    base = write_tree(tmp_path / "base", {"pkg/m.py": CALLERS})
+    dest, ref = tmp_path / "out", "pkg/m.py:lookup"
+    whole = extract.functions(extract.parse(base / "pkg/m.py"), "m.py", "pkg.m", 0)[1]
+
+    def cut(*flags):
+        assert corpus_pair.main([str(dest), str(base), *flags, ref]) == 0
+        text = (dest / "pkg/m.py.txt").read_text(encoding="utf-8")
+        (fn,) = extract.functions(ast.parse(text), "m.py", "pkg.m", 8)
+        return text, fn
+
+    text, fn = cut()
+    assert "from .near import close as near\n" in text
+    assert "from lib.scan import search\n" in text
+    assert "unused" not in text and "helper(x)" not in text and "LIMIT" not in text
+    assert set(fn.callees) < set(whole.callees)
+    text, fn = cut("--defs")
+    assert "def helper(): ...\n" in text and "class Found: ...\n" in text
+    assert (
+        fn.callees == whole.callees and fn.shingles.tolist() == whole.shingles.tolist()
+    )
+
+
+def test_gate_history_exports_the_parent_under_the_commits_settings(tmp_path, capsys):
+    repo, dest = tmp_path / "repo", tmp_path / "dest"
+    before = '[project]\nname = "p"\n\n[tool.pysayme]\nroots = ["old"]\n'
+    after = (
+        '[project]\nname = "p"\n\n[tool.pysayme]\nroots = ["src"]\n\n'
+        '[tool.pysayme.allow]\n"a -> b" = "why"\n\n[tool.pysayme.tests]\ncopy = 0.7\n'
+        "\n[tool.other]\nx = 1\n"
+    )
+    old = "def kept():\n    return 1\n\n\ndef gone():\n    return 2\n"
+    new = "def kept():\n    return 1\n\n\ndef added():\n    return 3\n"
+
+    def commit(pyproject, source, message):
+        write_tree(repo, {"pyproject.toml": pyproject, "src/m.py": source})
+        for args in (["add", "-A"], ["commit", "-q", "-m", message]):
+            gate_history.git(repo, "-c", "user.name=t", "-c", "user.email=t@t", *args)
+
+    repo.mkdir()
+    gate_history.git(repo, "init", "-q")
+    commit(before, old, "one")
+    commit(after, new, "two")
+    assert gate_history.main([str(repo), "HEAD", str(dest)]) == 0
+    assert capsys.readouterr().out.split() == ["src/m.py:gone"]
+    assert (dest / "src/m.py").read_text(encoding="utf-8") == old
+    table = tomllib.loads((dest / "pyproject.toml").read_text(encoding="utf-8"))
+    assert table["tool"] == {"pysayme": {"roots": ["src"], "tests": {"copy": 0.7}}}
+    assert table["project"] == {"name": "p"}
+    listed = gate_history.git(dest, "ls-files").decode().split()
+    assert listed == ["pyproject.toml", "src/m.py"]
+
+
+def test_vectorize_forms_prints_findings_and_applies_them(tmp_path, capsys):
+    source = (
+        "import numpy as np\n"
+        "def f(x: np.ndarray, n):\n"
+        "    out = []\n"
+        "    for v in x:\n"
+        "        out.append(v * 2)\n"
+        "    a = np.zeros(0)\n"
+        "    for i in range(n):\n"
+        "        a = np.append(a, i)\n"
+        "    return out, a, [int(v) for v in x]\n"
+    )
+    path = tmp_path / "m.py"
+    path.write_text(source)
+    assert vectorize_forms.main([str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "MAP" in out and "GROW" in out and "TOLIST" not in out
+    assert vectorize_forms.main([str(path), "--likely"]) == 0
+    assert "TOLIST" in capsys.readouterr().out
+    assert vectorize_forms.main([str(path), "--apply"]) == 0
+    applied = capsys.readouterr().out
+    assert "out.extend(x * 2)" in applied and "for v in x:" not in applied
+    assert "np.append(a, i)" in applied  # advice in words leaves the loop standing
+    ns = {}
+    exec(applied, ns)  # pylint: disable=exec-used
+    got = ns["f"](ns["np"].arange(3.0), 2)
+    assert got[0] == [0.0, 2.0, 4.0] and got[2] == [0, 1, 2]

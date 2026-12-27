@@ -800,3 +800,50 @@ def run(task):
         return None
     finally:
         os.chdir(cwd)
+
+
+def _digests(row, n, form, late):
+    """Whether `row` is a tuple of `n` entries, each None, () if `late`, or a tuple
+    of values of the types `form`."""
+    return (
+        isinstance(row, tuple)
+        and len(row) == n
+        and all(
+            d is None
+            or (late and d == ())
+            or (
+                isinstance(d, tuple)
+                and len(d) == len(form)
+                and all(map(isinstance, d, form))
+            )
+            for d in row
+        )
+    )
+
+
+def answered(task, out):
+    """Whether `out` has the shape `run` gives `task`."""
+    _, bindings, tuples, probe_set = task
+    n = n_probes(probe_set)
+
+    def shaped(v):
+        if probe_set == SHAPES:
+            return _digests(v, n, (bytes, bytes, str), True)
+        if probe_set == EDGE:
+            return _digests(v, n, (bytes, bytes), False)
+        return (
+            isinstance(v, Fingerprint)
+            and all(
+                isinstance(t, tuple)
+                and len(t) == n
+                and all(isinstance(d, bytes) for d in t)
+                for t in v[:2]
+            )
+            and all(isinstance(b, bool) for b in v[2:])
+        )
+
+    return (
+        isinstance(out, dict)
+        and set(out) == set(itertools.product(bindings, tuples))
+        and all(map(shaped, out.values()))
+    )

@@ -1,0 +1,51 @@
+from vagrant_moses.images.cycle import TrackKind
+
+from vagrant_moses.images.gcr import SECTORS_PER_ZONE, bits_per_revolution
+
+from vagrant_moses.images.sector import SectorError
+
+from .formats.image import SIDE1_TRACK_BASE
+
+def derive(tracks, fmt):
+    """Per-track derived columns; ``fmt`` is the source format of each track."""
+    t = tracks
+    half = t["halftrack"].astype(np.int64)
+    track = half // 2 + SIDE1_TRACK_BASE * t["side"]
+    whole = half % 2 == 0
+    std_n = np.where(
+        whole & (half // 2 <= MAX_TRACK), np.array(SECTORS_PER_ZONE)[t["std_zone"]], 0
+    )
+    linear = np.isin(fmt, LINEAR_KINDS)
+    formatted = t["kind"] == TrackKind.FORMATTED
+    length = np.where(
+        linear,
+        np.where(t["hdr_period"] > 0, t["hdr_period"], np.nan),
+        np.where(t["kind"] == TrackKind.KILLER, np.nan, t["rev_len"]),
+    )
+    n_ok = t["errors_cap"][:, SectorError.OK]
+    nominal = np.array([bits_per_revolution(z) for z in range(4)])
+    period_zone = np.argmin(
+        np.abs(np.log(np.maximum(t["hdr_period"], 1)[:, None] / nominal)), axis=1
+    )
+    dos = whole & (t["n_hdr"] > 0) & (t["hdr_track"] == track)
+    clean = (
+        dos
+        & formatted
+        & (half // 2 <= DOS_TRACKS)
+        & (t["zone"] == t["std_zone"])
+        & (n_ok == std_n)
+        & (t["n_sect"] == std_n)
+        & (t["n_dupe"] == 0)
+    )
+    return {
+        "track": track,
+        "whole": whole,
+        "std_n": std_n,
+        "linear": linear,
+        "formatted": formatted,
+        "ratio": length / t["nominal"],
+        "n_ok": n_ok,
+        "dos": dos,
+        "clean": clean,
+        "period_zone": np.where(t["hdr_period"] > 0, period_zone, -1),
+    }

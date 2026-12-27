@@ -6,8 +6,9 @@ from __future__ import annotations
 import ast
 import builtins
 import math
+import sys
 import zlib
-from collections import defaultdict
+from collections import ChainMap, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -76,6 +77,9 @@ class Func(_Located):
     public: bool = True
     free: int = 0
     calls: dict | None = field(default=None, repr=False, compare=False)
+    #: {shingle hash: its signatures} of the shingles that hold, wherever they
+    #: occur, the name of a call to a known callee (_callee_sites).
+    callees: dict | None = field(default=None, repr=False, compare=False)
 
     @property
     def name(self):
@@ -100,6 +104,7 @@ class _Tokens(ast.NodeVisitor):
     def __init__(self, aliases=None):
         self.out = []
         self.calls = []
+        self.named = []
         self.aliases = aliases or {}
 
     @staticmethod
@@ -112,6 +117,8 @@ class _Tokens(ast.NodeVisitor):
 
     def visit_Call(self, node):  # pylint: disable=invalid-name
         start = len(self.out)
+        if isinstance(node.func, ast.Name) and node.func.id not in BUILTINS:
+            self.named.append((start + 1, node.func.id))
         self.generic_visit(node)
         name = callee(node)
         if name and name not in BUILTINS:
@@ -191,6 +198,29 @@ def _call_shingles(run, calls, k=K):
         inside = np.cumsum(mark[:-1]) > 0
         out[name] = (len(where), np.setdiff1d(run[inside], run[~inside]))
     return out
+
+
+def _callee_sites(run, named, known, k=K):
+    """{shingle hash: frozenset of signatures} of the shingles of `run` every
+    occurrence of which holds the name token of a call to a callee in `known`
+    ({name: dotted target}); `named` is (token index, name) of each call of a bare
+    name. A signature is ((offset in the shingle, dotted target), ...) of one
+    occurrence: what the name tokens it erases stood for."""
+    at = defaultdict(list)
+    for t, ident in named:
+        target = known.get(ident)
+        if target is not None:
+            for i in range(max(0, t - k + 1), min(t, len(run) - 1) + 1):
+                at[i].append((t - i, target))
+    if not at:
+        return None
+    where = np.fromiter(at, np.int64, len(at))
+    hashes, counts = np.unique(run[where], return_counts=True)
+    total = np.unique(run[np.isin(run, hashes)], return_counts=True)[1]
+    out = defaultdict(set)
+    for i, sig in at.items():
+        out[int(run[i])].add(tuple(sorted(sig)))
+    return {int(h): frozenset(out[int(h)]) for h in hashes[counts == total]}
 
 
 def body(fn):
@@ -310,9 +340,11 @@ def parsed(entries):
             yield tree, path, display, module
 
 
-def free_names(fn):
-    """Hash of the names `fn`'s body loads but never binds: its globals and callees."""
+def _names(fn):
+    """(names `fn`'s body loads, names it binds, whether a ``from`` import is
+    anywhere in it)."""
     loads, bound = set(), {a.arg for a in ast.walk(fn.args) if isinstance(a, ast.arg)}
+    imports = False
     for stmt in body(fn):
         for n in ast.walk(stmt):
             if isinstance(n, ast.Name):
@@ -321,7 +353,56 @@ def free_names(fn):
                 bound.add(n.arg)
             elif isinstance(n, DEFS):
                 bound.add(n.name)
+            elif isinstance(n, ast.ImportFrom):
+                imports = True
+    return loads, bound, imports
+
+
+def free_names(fn):
+    """Hash of the names `fn`'s body loads but never binds: its globals and callees."""
+    loads, bound, _ = _names(fn)
     return zlib.crc32("\0".join(sorted(loads - bound)).encode())
+
+
+def _own_imports(node):
+    """The ``from`` imports in `node`'s own scope, not a nested one's."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.ImportFrom):
+            yield child
+        elif not isinstance(child, SCOPES):
+            yield from _own_imports(child)
+
+
+def _import_targets(nodes, parts, relative):
+    """{local name: dotted target} of what the ``from M import x as y`` statements
+    among `nodes` bind, in a module whose package is `parts`; relative imports
+    only when `relative`."""
+    return {
+        local: sys.intern(target)
+        for node in nodes
+        if isinstance(node, ast.ImportFrom) and (relative or not node.level)
+        for local, target, _ in _imported(node, parts)[0]
+    }
+
+
+def callee_targets(tree, module="", package=False):
+    """({name: dotted target} of the callees `tree`'s module level makes known,
+    the package relative imports resolve in). ``from M import x as y`` binds ``y``
+    to ``M.x``. With a `module` name (a library's; `package` when it is an
+    ``__init__``), relative imports resolve and each def and class of the module is
+    ``module.name``; without one (project code) those are the project's own, which
+    may be copies of anything, and are left out."""
+    parts = module.split(".") if module else []
+    parts = parts if package else parts[:-1]
+    top = list(_module_level(tree.body))
+    known = _import_targets(top, parts, bool(module))
+    if module:
+        known.update(
+            (n.name, sys.intern(f"{module}.{n.name}"))
+            for n in top
+            if isinstance(n, DEFS)
+        )
+    return known, parts
 
 
 def import_map(tree):
@@ -363,23 +444,49 @@ def shapes(tree, min_shingles):
                 yield tuple(tokens), name, node.lineno
 
 
-def functions(tree, display, module="", min_shingles=12, k=K, detail=False):
+def functions(
+    tree, display, module="", min_shingles=12, k=K, detail=False, package=False
+):
     """Funcs of `tree`'s defs with `min_shingles` or more shingles, except
-    boilerplate ones; with `detail`, each records the shingles its calls hold."""
-    out = []
+    boilerplate ones, each with the shingles that name its known callees
+    (callee_targets of `module` and `package`, and the function's own imports,
+    less the names it or a function around it binds or imports); with `detail`,
+    each records the shingles its calls hold."""
+    return list(_functions(tree, display, module, min_shingles, k, detail, package))
+
+
+def _functions(tree, display, module, min_shingles, k, detail, package):
     aliases = import_aliases(tree) if detail else None
+    known, parts = callee_targets(tree, module, package)
+    bound = {}
     for name, node, pub in walk_defs(tree):
-        if isinstance(node, _FUNCS) and not boilerplate(node):
-            t = _tokens(node, aliases)
-            run = _shingle_run(t.out, k)
-            sh = np.unique(run)
-            if len(sh) >= min_shingles:
-                q = f"{module}:{name}" if module else name
-                f = Func(q, display, node.lineno, sh, pub, free_names(node))
-                if detail:
-                    f.calls = _call_shingles(run, t.calls, k)
-                out.append(f)
-    return out
+        if not isinstance(node, _FUNCS):
+            continue
+        loads, mine, imports = _names(node)
+        own = _own_imports(node) if imports else ()
+        local = _import_targets(own, parts, bool(module))
+        path = name.split(".")
+        outer = (".".join(path[:i]) for i in range(1, len(path)))
+        around = [bound[q] for q in outer if q in bound]
+        bound[name] = mine | local.keys()
+        if boilerplate(node):
+            continue
+        t = _tokens(node, aliases)
+        run = _shingle_run(t.out, k)
+        sh = np.unique(run)
+        if len(sh) >= min_shingles:
+            q = f"{module}:{name}" if module else name
+            free = zlib.crc32("\0".join(sorted(loads - mine)).encode())
+            f = Func(q, display, node.lineno, sh, pub, free)
+            hidden = mine.union(*around) - local.keys() | mine
+            scope = ChainMap(local, known)
+            visible = {
+                n: scope[n] for _, n in t.named if n in scope and n not in hidden
+            }
+            f.callees = _callee_sites(run, t.named, visible, k)
+            if detail:
+                f.calls = _call_shingles(run, t.calls, k)
+            yield f
 
 
 def facts(tree):

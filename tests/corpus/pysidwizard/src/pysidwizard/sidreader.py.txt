@@ -1,5 +1,15 @@
+from pysidtracker import MEM_SIZE
+
 def _word(buf, addr: int) -> int:
     return buf[addr] | (buf[addr + 1] << 8)
+
+def _play_target(mem, play: int) -> int:
+    """``play`` followed through ``jmp``s (a wrapper's init may patch them)."""
+    seen = set()
+    while mem[play] == _JMP and play not in seen:
+        seen.add(play)
+        play = _word(mem, play + 1)
+    return play
 
 def _memory_accessors():
 
@@ -61,6 +71,11 @@ def _iter_subtune_bases(
                 yield sb, n
 
 def _image_accessors():
+
+    def byte(addr: int) -> int:
+        if not 0 <= addr < MEM_SIZE:
+            raise _LayoutError(f"address {addr:#06x} out of range")
+        return mem[addr]
 
     def chunk(addr: int, length: int) -> bytes:
         if addr < 0 or addr + length > MEM_SIZE:

@@ -1,0 +1,7 @@
+class Session:
+
+    def start(self, org):
+        """Run the image at org; wait_prompt collects the menu."""
+        self.mon.sync()
+        self.port.take()
+        self.mon.go(org)
