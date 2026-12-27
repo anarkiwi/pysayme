@@ -240,7 +240,7 @@ def _offset(idx, sl):
     return None
 
 
-def _text(e):
+def _is_text(e):
     """Whether expression `e` is a str or bytes literal, or an f-string."""
     return isinstance(e, ast.JoinedStr) or (
         isinstance(e, ast.Constant) and isinstance(e.value, (str, bytes))
@@ -280,7 +280,7 @@ class _Vec:
         if isinstance(e, ast.Subscript):
             return self.subscript(e)
         if isinstance(e, ast.BinOp) and type(e.op) in OPS:
-            if any(_text(side) for side in (e.left, e.right)):
+            if any(_is_text(side) for side in (e.left, e.right)):
                 raise _Opaque("an operator on text is not arithmetic")
             return ast.BinOp(self.go(e.left, depth), e.op, self.go(e.right, depth))
         if isinstance(e, ast.UnaryOp) and type(e.op) in OPS:
