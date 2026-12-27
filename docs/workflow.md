@@ -173,6 +173,7 @@ pysayme org OWNER --report shared.json
 | `tools/explain_pair.py "a.py:f -> b.py:g"` | why the self-join keeps or drops a pair: sizes, Jaccard, calls between the sides, the shared-callee cut |
 | `tools/explain_pair.py "a.py:f -> pkg.mod:g" --library DIR` | a library pair's scores with and without the shingles the two share only by calling different [known callees](duplicates/matching.md#known-callees) |
 | `tools/gate_history.py REPO COMMIT DEST` | writes a project as it was before a commit, under that commit's pysayme settings without its allowlist, and prints the functions the commit removed or changed |
+| `tools/vectorize_forms.py FILE [--apply]` | a module's vectorize findings with no project or allowlist, or the module with each loop replaced by its numpy form |
 | `tools/explain_behaviour.py "a.py:f -> module:g"` | why behaviour mode keeps or drops a function: each probe's inputs, both outputs, whether their digests agree |
 | `tools/corpus_pair.py DEST BASE [--defs] path.py:qualname ...` | copies functions out of a checkout into the judged-pair corpus (`tests/corpus`), each under its qualified name, with the imports that name what they call (`--defs`: and stubs of a library module's own definitions) |
 | `tools/corpus_scores.py [CORPUS]` | the corpus's library pairs as a table: the verdict, the known callees each side names, and the score with and without the [callee rule](duplicates/matching.md#known-callees) |

@@ -69,7 +69,7 @@ def check(source: str, module_source: str, cfg) -> str:
     if isinstance(func, ast.AsyncFunctionDef):
         return "a coroutine"
     names = _jnp_names() or _fallback_names()
-    sc = _Scope.of(func, import_map(ast.parse(module_source)), {}, cfg)
+    sc = _Scope.of(func, import_map(ast.parse(module_source)), {}, cfg, like=True)
     # The body alone: decorators, defaults and annotations run when the function is
     # defined, not when ``jit`` traces it (`floor` runs the unwrapped function).
     for node in (n for statement in func.body for n in ast.walk(statement)):

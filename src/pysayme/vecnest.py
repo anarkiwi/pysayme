@@ -32,6 +32,7 @@ from .vecexpr import (
     _names,
     _offset,
     _Opaque,
+    _counts,
     _shifted,
     _stop,
     _stores,
@@ -81,20 +82,23 @@ def _indices(node):
     return node, idx
 
 
-def _slice(ax):
+def _slice(ax, known):
     """The slice of an output an axis walks."""
+    stop = _stop(ax.stop, 0, known)
     if isinstance(ax.lo, ast.Constant) and ax.lo.value == 0:
-        return ast.Slice() if ax.array is not None else ast.Slice(None, _stop(ax.stop))
-    return ast.Slice(ax.lo, _stop(ax.stop))
+        return ast.Slice() if ax.array is not None else ast.Slice(None, stop)
+    return ast.Slice(ax.lo, stop)
 
 
 class _VecN(_Vec):
     """`_Vec` over several axes: variables and subscripts become broadcastable arrays."""
 
     def __init__(self, scope, axes, written):
-        super().__init__(scope, Src(None, {}, None), written)
+        super().__init__(scope, Src(None, {}), written)
         self.axes = axes
         self.index = {a.var: k for k, a in enumerate(axes)}
+        self.used = set()  # axes the translation varies along
+        self.same = None  # the store's indices, the one place `stored` may be read
 
     def place(self, node, used):
         """`node`, whose dimensions are the axes `used`, expanded to every axis."""
@@ -104,15 +108,17 @@ class _VecN(_Vec):
         elts = [ast.Slice() if k in used else ast.Constant(None) for k in range(n)]
         return ast.Subscript(node, ast.Tuple(elts, ast.Load()), ast.Load())
 
-    def go(self, e, depth=0):
+    def walk(self, e, depth):
         if isinstance(e, ast.Name) and e.id in self.index:
             k = self.index[e.id]
             ax = self.axes[k]
             self.dep = True
+            self.used.add(k)
             if ax.array is not None:
+                self.reads |= _names(ax.array)
                 return self.place(_array(ax.array), [k])
             return self.place(_call("arange", ax.lo, ax.stop), [k])
-        return super().go(e, depth)
+        return super().walk(e, depth)
 
     def subscript(self, e):
         node, idx = _indices(e)
@@ -120,6 +126,9 @@ class _VecN(_Vec):
             raise _Opaque("subscript base")
         if self.scope.kind(node) != ARRAY:
             raise _Opaque("subscript of a non-array")
+        if node.id == self.stored and [ast.dump(p) for p in idx] != self.same:
+            raise _Opaque("reads an element another iteration stores")
+        self.reads.add(node.id)
         out, used = [], []
         for part in idx:
             hit = self.axis_of(part)
@@ -136,6 +145,7 @@ class _VecN(_Vec):
         if not used:
             return e
         self.dep = True
+        self.used.update(used)
         whole = ast.Subscript(
             node, out[0] if len(out) == 1 else ast.Tuple(out, ast.Load()), ast.Load()
         )
@@ -155,7 +165,7 @@ class _VecN(_Vec):
             raise _Opaque("index may go below zero")
         base, hi = self.scope.bound(ax.stop)
         if base is None:
-            return _window(lo, _stop(ax.stop, off))
+            return _window(lo, _stop(ax.stop, off, self.scope.counted))
         whole = dim == 0 and ast.dump(node) == ast.dump(base)
         return _window(lo, _end(base, off - hi, whole))
 
@@ -171,9 +181,8 @@ class _VecN(_Vec):
 
 
 def _store(stmt, names):
-    """``(out, slices)`` when `stmt` stores into ``out[v0, v1, ...]`` / ``out[v0][v1]``
-    with exactly the loop variables `names`, in order; ``out.append`` gives slices None.
-    """
+    """``(out, value)`` when `stmt` stores into ``out[v0, v1, ...]`` / ``out[v0][v1]``
+    with exactly the loop variables `names`, in order, else None."""
     if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
         node, idx = _indices(stmt.targets[0])
         if (
@@ -195,9 +204,9 @@ def _shape(axes):
     return "(" + ", ".join(parts) + ("," if len(parts) == 1 else "") + ")"
 
 
-def _sliced(out, axes):
+def _sliced(out, axes, known):
     """``out[...]`` over the slices of `axes`, as text."""
-    slices = [_slice(a) for a in axes]
+    slices = [_slice(a, known) for a in axes]
     index = slices[0] if len(slices) == 1 else ast.Tuple(slices, ast.Load())
     return ast.unparse(ast.Subscript(ast.Name(out, ast.Load()), index, ast.Load()))
 
@@ -229,28 +238,50 @@ def rewrite(scope, node, done):
     if len(lits) == len(axes) and math.prod(lits) < scope.cfg.vectorize_min_trip:
         return None
     if reduce is not None:
-        axes, loops, outer_vars, op, init, out, expr = reduce
+        axes, loops, outer_vars, op, init, out, expr, acc = reduce
     else:
         got = _store(body[0], [a.var for a in axes]) if len(body) == 1 else None
         if got is None:
             return None
-        outer_vars, op, init = [a.var for a in axes], None, None
+        outer_vars, op, init, acc = [a.var for a in axes], None, None, None
         out, expr = got
     written = _stores([s for loop in loops for s in loop.body])
     vec = _VecN(scope, axes, written)
     for a in axes:
         if (_names(a.lo) | _names(a.stop)) & (set(vec.index) | written):
             return None  # triangular or dependent bounds
+        if not _counts(a.lo, scope.counted):
+            return None  # a start below zero indexes from the end
+    vec.stored = out
+    if outer_vars is not None:
+        if scope.kind(ast.Name(out, ast.Load())) != ARRAY:
+            return None
+        vec.same = [ast.dump(ast.Name(n, ast.Load())) for n in outer_vars]
     try:
         e = vec.go(expr)
     except _Opaque:
         return None
-    if not vec.dep:
+    # an axis the value does not vary along has length one, which a store broadcasts
+    # but a sum along it or an ``extend`` of it does not repeat
+    needed = set(range(len(axes))) if outer_vars is None else set()
+    if op is not None:
+        needed.add(len(axes) - 1)
+    if not vec.dep or not needed <= vec.used:
+        return None
+    temps = [a.var for a in axes] + ([acc] if acc else [])
+    if not all(scope.dead(node, n) for n in temps):
+        return None
+    if outer_vars is not None and not scope.apart(out, vec.reads):
         return None
     done.update(id(loop) for loop in loops)
+    known = scope.counted
     note = f"  # builds an array of shape {_shape(axes)}"
     if op is None:
-        return "OUTER", _target(e), f"{_sliced(out, axes)} = {ast.unparse(e)}{note}"
+        return (
+            "OUTER",
+            _target(e),
+            f"{_sliced(out, axes, known)} = {ast.unparse(e)}{note}",
+        )
     name = "sum" if isinstance(op, ast.Add) else "prod"
     full = ast.unparse(
         ast.Call(_np(name), [e], [ast.keyword("axis", ast.Constant(-1))])
@@ -260,7 +291,7 @@ def rewrite(scope, node, done):
         full = f"{ast.unparse(init)} {'+' if name == 'sum' else '*'} {full}"
     if outer_vars is None:
         return "OUTER", name, f"{_EXTEND(out, full)}{note}"
-    return "OUTER", name, f"{_sliced(out, axes[:-1])} = {full}{note}"
+    return "OUTER", name, f"{_sliced(out, axes[:-1], known)} = {full}{note}"
 
 
 def _appends(stmt, acc):
@@ -303,6 +334,7 @@ def _reduction(scope, body, axes, loops):
             init.value,
             listed,
             aug.value,
+            acc,
         )
     got = _store(tail, outer_names)
     if got is None or not (isinstance(got[1], ast.Name) and got[1].id == acc):
@@ -315,4 +347,5 @@ def _reduction(scope, body, axes, loops):
         init.value,
         got[0],
         aug.value,
+        acc,
     )

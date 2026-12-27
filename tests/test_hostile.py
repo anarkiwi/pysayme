@@ -20,11 +20,12 @@ import pytest
 
 from pysayme import probe, runtime
 
-#: Seconds a task gets, by whether it is ("honest", n): a fresh child's start
-#: counts against its first task, a hostile one need only be outlasted.
-DEADLINES = {True: 60.0, False: 3.0}
+#: Seconds a task gets, by whether it is ("honest", n). A fresh child's start
+#: counts against its first task, and a hostile task is run again on a fresh
+#: child, so its deadline covers a start too; only a task that sleeps spends it.
+DEADLINES = {True: 60.0, False: 30.0}
 #: Seconds the whole script gets: a pool that hangs fails the test instead.
-PATIENCE = 120
+PATIENCE = 240
 HONEST = [1, 2, 3, None, 5, 6]
 
 

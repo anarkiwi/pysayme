@@ -9,9 +9,7 @@ import textwrap
 import numpy as np
 import pytest
 
-from test_vectorize import HEAD, scan
-
-from pysayme import Config, vectorize
+from vecrun import Raised, both, check, same, scan
 
 # name -> (setup, loop body reading the element `{r}`, name holding the result)
 WINDOWS = {
@@ -32,30 +30,23 @@ WINDOWS = {
 
 def run_window(setup, head, body, result, arrays):
     """``(finding or None, loop result, rewrite result)`` of one loop, both run on
-    `arrays` after `setup`; the rewrite result is None when nothing is found."""
+    `arrays` after `setup`; the rewrite result is None when nothing is found. A loop
+    that raises raises here."""
     loop = f"{head}\n{textwrap.indent(body, '    ')}"
     args = ", ".join(f"{name}: np.ndarray" for name in arrays)
     block = textwrap.indent(f"{setup}\n{loop}\nreturn {result}", "    ")
-    source = f"def f({args}):\n{block}\n"
-    found = vectorize.scan(HEAD + source, "m.py", Config())
+    found, want, got = both(
+        f"def f({args}):\n{block}\n", lambda: [a.copy() for a in arrays.values()]
+    )
     assert len(found) <= 1
-    ns = {}
-    exec(HEAD + source, ns)  # pylint: disable=exec-used
-    want = ns["f"](*(a.copy() for a in arrays.values()))
-    if not found:
-        return None, want, None
-    scope = {"np": np, **{k: a.copy() for k, a in arrays.items()}}
-    after = found[0].after.split("  #")[0]
-    exec(f"{setup}\n{after}", scope)  # pylint: disable=exec-used
-    return found[0], want, scope[result]
+    if isinstance(want, Raised):
+        raise want.error
+    assert not isinstance(got, Raised), got
+    return (found[0] if found else None), want, got
 
 
 def shifted(index, off):
     return f"{index} + {off}" if off > 0 else f"{index} - {-off}" if off else index
-
-
-def same(got, want):
-    np.testing.assert_allclose(np.asarray(got, float), np.asarray(want, float))
 
 
 @pytest.mark.parametrize("shape", WINDOWS)
@@ -189,21 +180,64 @@ def test_nest_offset_read(bound, off, hi, lo):
                     out[i, j] = m[{shifted("i", off)}, j] * 2
             return out
         """
-    found = scan(source)
-    literal = int(lo) if lo.isdigit() else None
-    legal = (off >= 0 if literal is None else literal + off >= 0) and (
-        bound == "n" or off <= hi
-    )
-    assert bool(found) == legal
-    if not legal:
-        return
-    ns = {}
-    exec(HEAD + textwrap.dedent(source), ns)  # pylint: disable=exec-used
+    # a start that is not a literal may be below zero, where the loop indexes from
+    # the end and no slice does
+    legal = lo.isdigit() and int(lo) + off >= 0 and (bound == "n" or off <= hi)
+    assert bool(scan(source)) == legal
     for rows in (0, 1, 2, 3, 7):
-        m = np.random.default_rng(rows).normal(size=(rows + 3, 4))
-        n = rows if bound == "n" else None
-        start = literal if literal is not None else 1
-        want = ns["f"](m, n, start)
-        scope = {"np": np, "m": m, "n": n, "a": start, "out": np.full(m.shape, -1.0)}
-        exec(found[0].after.split("  #")[0], scope)  # pylint: disable=exec-used
-        same(scope["out"], want)
+        for n in (rows, -1, -3) if bound == "n" else (None,):
+            m = np.random.default_rng(rows).normal(size=(rows + 3, 4))
+            check(source, lambda m=m, n=n: (m.copy(), n, 1))
+
+
+@pytest.mark.parametrize("stop", ["n", "n - 1", "n + 1", "2 * n", "k.n", "len(m)"])
+@pytest.mark.parametrize("lo", ["0", "1"])
+def test_nest_bound_below_zero_is_an_empty_range(stop, lo):
+    source = f"""
+        class K:
+            def __init__(self, n):
+                self.n = n
+
+        def f(m: np.ndarray, n):
+            k = K(n)
+            out = np.full(m.shape, -1.0)
+            for i in range({lo}, {stop}):
+                for j in range(n):
+                    out[i, j] = m[i, j] * 2 + i - j
+            return out
+        """
+    assert scan(source)
+    for n in (-4, -2, -1, 0, 1, 2):
+        m = np.random.default_rng(n + 9).normal(size=(6, 5))
+        check(source, lambda m=m, n=n: (m.copy(), n))
+
+
+def test_nest_reduction_bound_below_zero_is_an_empty_range():
+    source = """
+        def f(m: np.ndarray, n, k):
+            out = np.full(len(m), -1.0)
+            for i in range(n):
+                acc = 0.5
+                for j in range(k):
+                    acc += m[i, j]
+                out[i] = acc
+            return out
+        """
+    assert scan(source)
+    for n in (-2, -1, 0, 1, 3):
+        for k in (-2, 0, 1, 4):
+            m = np.random.default_rng(n * k + 9).normal(size=(6, 5))
+            check(source, lambda m=m, n=n, k=k: (m.copy(), n, k))
+
+
+def test_nest_bound_held_in_a_length_is_not_clamped():
+    (found,) = scan("""
+        def f(m: np.ndarray, x: np.ndarray):
+            n = len(x)
+            out = np.zeros(m.shape)
+            for i in range(n):
+                for j in range(m.shape[1]):
+                    out[i, j] = m[i, j] * x[i]
+            return out
+        """)
+    assert found.after.startswith("out[:n, :m.shape[1]] = ")

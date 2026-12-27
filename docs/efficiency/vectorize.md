@@ -12,6 +12,10 @@ it with. The loop is recognised by what it does: a provenance pass finds the arr
 legality pass proves the body is a pure expression of same-index reads, and the same
 walk translates it to the numpy form shown in the finding.
 
+The numpy form printed gives what the loop gives on every input the loop runs on, or
+the loop stays silent. [Equivalence](#equivalence) says how far that holds and lists
+the cases where it does not.
+
 ## Use
 
 ```toml
@@ -50,8 +54,9 @@ Each scope gives every local name one kind, or none:
 | `listed` | a list or tuple made from an array (`A.tolist()`, `list(A)`, `sorted(A)`, `tuple(A)`) |
 
 `array` comes from:
-- a parameter annotated `ndarray`, `NDArray[...]` or `ArrayLike`, with or without
-  `| None`, string annotations included (`list[np.ndarray]` is not one);
+- a parameter annotated `ndarray` or `NDArray[...]`, with or without `| None`, string
+  annotations included (`list[np.ndarray]` is not one, nor is `ArrayLike`, which a
+  list satisfies: `x = np.asarray(x)` makes it one);
 - a call whose resolved name starts with a module in `array-libs` (import aliases
   followed), unless it is a scalar-returning name (`sum`, `mean`, `argmax`, `dot`,
   `norm`, a dtype constructor, ...);
@@ -63,7 +68,8 @@ Each scope gives every local name one kind, or none:
 Indexing an array with anything but a slice or mask gives `elem`, as does indexing a
 `listed`. A name assigned more than once keeps a kind only when every assignment agrees;
 three passes settle names defined from each other. A name with no kind never produces a
-finding.
+finding. A `listed` name is a list, so the numpy form reads it through `np.asarray`
+(`xs * 2` would repeat the list).
 
 ## Legality and translation
 
@@ -71,10 +77,14 @@ A loop is matched only if its body translates, piece by piece, into numpy. Anyth
 that does not translate makes the loop opaque, and it stays silent.
 
 What iterates:
-- `for v in A`, `for v in A.tolist()`, `enumerate(A)` unpacked to `(i, v)`, `zip(A, B,
-  ...)` with at least one array and every operand array-like;
+- `for v in A`, `for v in A.tolist()`, `enumerate(A)` unpacked to `(i, v)` (not
+  `enumerate(A, 1)` or `start=`), [`zip(A, B, ...)`](#zip) with at least one array and
+  every operand array-like;
 - `range(n)` or `range(lo, n)` with a literal `lo` and `n` a length of an array:
   `len(A)`, `A.size`, `A.shape[0]`, a name assigned one, or one of those minus a literal.
+  A name holds a length only while it must equal it: the name is assigned once, and
+  the array is a name bound once (a parameter nothing rebinds, or one assignment
+  outside every loop) that nothing calls `.resize` on.
 
 What a body expression may hold:
 - constants, the element variables, loop-invariant names (not written in the loop, not
@@ -82,19 +92,49 @@ What a body expression may hold:
 - the index as a value, which becomes `np.arange` over the bounding array's length;
 - `A[i]`, `A[i + k]`, `A[i - k]` with a literal `k`, which become
   [slices](#slices); `A[c]` with a loop-invariant `c`;
-- arithmetic, bitwise and unary operators, and one comparison; `and` and `or` (to `&`
-  and `|`); `x if c else y` (to `np.where`); `.real`, `.imag`;
+- arithmetic, bitwise and unary operators, and one comparison; `and` and `or` of
+  comparisons, `not` and `bool(...)` (to `&` and `|`: of other values they return an
+  operand, not a bool, and stay opaque); `not` (to `np.logical_not`); `x if c else y`
+  (to `np.where`); `.real`, `.imag`;
+- a test (`if c:`, a comprehension's `if c`) that is not a comparison becomes
+  `c != 0`, an element's truth; it must vary with the element;
 - calls to: a `math` or `cmath` function with a numpy ufunc (`hypot`, `atan2` to
-  `arctan2`, `fabs` to `abs`, `phase` to `angle`, ...); a numpy ufunc; `abs`; `min` and
-  `max` of two (to `np.minimum`, `np.maximum`); `pow`; `int`, `float`, `complex`, `bool`
-  of an element (to `.astype`); a module-level, undecorated function whose body is one
-  `return` expression and takes no defaults, `*args`, `**kwargs` or keyword-only
-  arguments, inlined up to three levels deep.
+  `arctan2`, `fabs` to `abs`, `pow` to `float_power`, `phase` to `angle`, ...), with as
+  many arguments as the function takes; a numpy ufunc; `abs`; `min` and `max` of two;
+  `pow`; `int`, `float`, `complex`, `bool` of an element (to `.astype`); a module-level,
+  undecorated function whose body is one `return` expression and takes no defaults,
+  `*args`, `**kwargs` or keyword-only arguments, inlined up to three levels deep.
+
+`math` makes each argument a float and `cmath` a complex before it computes, where a
+ufunc keeps an `int8`'s or `float32`'s precision and leaves the real line only for
+complex input. The numpy form casts the same way: `np.sin(np.asarray(x, float))`,
+`np.sqrt(np.asarray(x, complex))`, and `.astype(int)` after `floor`, `ceil` and
+`trunc`. `max(a, b)` keeps `a` unless `b` beats it, which a NaN never does, so it is
+`np.where(b > a, b, a)` and not `np.maximum`, which returns the NaN.
 
 Keyword arguments, starred arguments, any other call, any other subscript, and reading a
 name the loop writes are opaque. A `for` with an `else` is opaque. Since a match needs
 the body to be one of the shapes below, `break`, `continue`, `return`, `try`, `with`,
 I/O and stores to anything but the output are excluded too.
+
+## Zip
+
+`zip` stops with its shortest operand, and the numpy form reads exactly the elements
+the loop pairs:
+
+- different arrays are each cut to the others' lengths: `zip(x, y)` reads
+  `x[:len(y)]` and `y[:len(x)]`; of three, `x[:min(len(y), len(z))]`;
+- operands cut from one array (`A`, `A[k:]`, `A[:-h]`, `A[k:-h]` with literal bounds)
+  bound the loop together, so `zip(x, x[1:])` reads `x[:-1]` and `x[1:]`, with no
+  length taken;
+- a slice of another array shifts the cut: `zip(x, y[1:])` reads
+  `x[:max(len(y) - 1, 0)]` and `y[1:len(x) + 1]`;
+- `zip(..., strict=True)` raises unless its operands are equally long, so every input
+  the loop runs on has them equal and nothing is cut: `x * y`. Where the loop raises,
+  after it has run its body on the common prefix, the numpy form raises too unless
+  numpy broadcasts the lengths (one of them is 1); nothing is claimed there.
+
+Any other keyword, or a `strict` that is not a literal, is opaque.
 
 ## Slices
 
@@ -106,17 +146,51 @@ including, `B[len(A) - h + k]`, and the slice printed is exactly those elements:
 - Any other array gets the absolute stop, since nothing says where it ends:
   `B[:len(A)]`, `B[1:len(A) + 1]`. A stop below a length is clamped,
   `B[:max(len(A) - 1, 0)]`, because a negative stop would count from the end of `B`
-  where the loop's range is empty. Nests clamp a stop that subtracts
-  (`out[:max(n - 1, 0)]`); a bare name such as `n` is taken to be a count.
+  where the loop's range is empty. A nest's bound is clamped unless it is a length
+  (`len(A)`, `A.size`, `A.shape[k]`, a name assigned one once) or one plus a literal:
+  `range(n)` with `n` below zero is empty, so its slice is `out[:max(n, 0)]`.
 - `out[i] = e` assigns the same slice of `out` (`out[1:len(A)] = ...`), so elements the
   loop never writes keep their values; `out.append(e)` becomes `out.extend(...)`, so
   what the list already held stays.
 
 Refused, so the loop stays silent: a read that starts below zero (`A[i - 1]` from
 `range(len(A))` wraps to the last element), a read of the bounding array past its end,
-a nest index shifted down from a start that is not a literal, and a read of the stored
-array behind the index or at a fixed position (`out[i] = out[i - 2] + 1`, `out[i] =
-out[i] + out[0]`), which sees what an earlier iteration stored.
+a nest whose start is not a literal or a length (below zero it indexes from the end),
+an index that is itself an array, and a read of the stored array behind the index or
+at a fixed position (`out[i] = out[i - 2] + 1`, `out[i] = out[i] + out[0]`), which
+sees what an earlier iteration stored.
+
+## Stores
+
+`out[i] = e` is rewritten only when a slice assignment does the same thing and no
+store can change a later read:
+
+- `out` is an array, or a list by every assignment in the scope (`[]`, `[0] * n`,
+  `list(...)`, a comprehension). A dict takes `out[i]` too, and no slice.
+- `out` does not overlap the arrays read. That holds when `out` is made in the scope
+  by every assignment (`np.zeros`, `ones`, `empty`, `full`, their `_like` forms,
+  `arange`, `linspace`, `np.array` or `np.copy` without `copy=`, `.copy()`, arithmetic,
+  a list), or when `out` is a parameter and each array read is a parameter or made
+  in the scope. A local that may be a view (`out = x`, `x[1:]`, `np.asarray(x)`,
+  `x.reshape(-1)`) is refused. Two parameters are their caller's to keep apart.
+- A nest reads its own output only at the indices it stores (`m[i, j] = m[i, j] * 2`).
+
+## After the loop
+
+A rewrite leaves behind what the loop does, or is not printed:
+
+- An accumulator keeps its final value: a `REDUCE` and an `ARGEXT` assign it, and a
+  `SCAN` adds `; acc += np.sum(e)` (or `acc *= np.prod(e)`) unless nothing can read
+  `acc` afterwards. Over no elements that leaves `acc` as it was.
+- The loop's variables (`i`, `v`, a nest's accumulator) are not assigned by any
+  rewrite, so a loop whose variable is read afterwards is silent.
+
+A name is read afterwards when a statement that can run after the loop reads it before
+one assigns it: the rest of the block, the blocks around it, the next pass of an
+enclosing loop, a nested function or lambda, a `global` or `nonlocal` name. A
+comprehension's own variable is not the loop's. At module level an accumulator is
+always kept, since an importer may read it; a module's loop variable is followed in
+the module only.
 
 ## Idioms
 
@@ -124,10 +198,10 @@ out[i] + out[0]`), which sees what an earlier iteration stored.
 |---|---|---|
 | `MAP` | `out.append(e)` or `out[i] = e`, one statement; `[e for v in A]`, bare or in `np.array`, `np.asarray`, `list`, `tuple`, `sorted` | the translated `e` |
 | `STENCIL` | a `MAP` whose reads sit at several offsets of `i` | `x[1:] - x[:-1]` (`numpy.diff`) for a difference of offsets 0 and 1, else the expression over shifted [slices](#slices) (`numpy.convolve`) |
-| `REDUCE` | `acc += e`, `*=`, `\|=`, `^=`, `&=`; `sum`, `min`, `max`, `any`, `all` of a comprehension; `len` of a filtered one; `if c: acc += ...` | `np.sum`, `np.dot` for a sum of products, `np.prod`, `np.bitwise_or.reduce`, ...; `np.count_nonzero(mask)`; `np.sum(e[mask])` |
-| `SCAN` | `acc += e; out.append(acc)` (or `*=`, or `out[i] = acc`); `out[i] = out[i - 1] + e` | `np.cumsum`, `np.cumprod`, seeded with the accumulator or `out[lo - 1]` |
-| `SELECT` | `if c: out.append(v)` or `.append(i)`; a filtered comprehension | `e[mask]` (`numpy.compress`); `np.flatnonzero(mask)`, shifted by a range's start |
-| `ARGEXT` | `if x > best: best = x` (any of `>`, `>=`, `<`, `<=`, either side), optionally `pos = i` | `pos = int(np.argmax(e))` or `argmin` |
+| `REDUCE` | `acc += e`, `*=`, `\|=`, `^=`, `&=`; `sum`, `min`, `max`, `any`, `all` of a comprehension; `len` of a filtered one; `if c: acc += ...` | `np.sum`, [`np.dot` or `np.sum(a * b)`](#sums-of-products) for a sum of a product of two arrays, `np.prod`, `np.bitwise_or.reduce`, ...; `if len(e): acc &= np.bitwise_and.reduce(e)`; `np.count_nonzero(mask)`, times the value added when it is not 1; `np.sum(e[mask])` |
+| `SCAN` | `acc += e; out.append(acc)` (or `*=`, or `out[i] = acc`), `e` not reading `acc`; `out[i] = out[i - 1] + e` | `np.cumsum`, `np.cumprod`, seeded with the accumulator or the slice `out[lo - 1:lo]`, then [the accumulator's total](#after-the-loop) |
+| `SELECT` | `if c: out.append(e)` or `.append(i)`, `e` varying with the element; a filtered comprehension | `e[mask]` (`numpy.compress`); `np.flatnonzero(mask)`, shifted by a range's start |
+| `ARGEXT` | `if x > best: best = x` (any of `>`, `>=`, `<`, `<=`, either side), optionally `pos = i` | `if np.any(e > best): pos = int(np.nanargmax(e)); best = np.nanmax(e)` (`nanargmin`, `nanmin`): no update when nothing beats `best`, NaNs skipped, the first of equal extremes under `>` or `<` and the last under `>=` or `<=` |
 | `OUTER` | a perfect nest of `for` loops ([the broadcast rewrite](#nested-loops-the-broadcast-rewrite)); or an outer loop around one inner `MAP`, `REDUCE` or `STENCIL` loop and plain statements | the broadcast expression; or a hint to broadcast the outer index (`numpy.einsum`) |
 | `GROW` | `x = np.append(x, ...)` (or `concatenate`, `vstack`, `hstack`) in a loop over an array or a `range`, or a `while`, when nothing else in the loop reads `x` | collect the pieces in a list, `np.concatenate` once |
 | `DEMOTE` | builtin `sum`, `max`, `min`, `any`, `all`, `sorted` of an array | `A.sum()`, ..., `np.sort(A)` |
@@ -136,6 +210,32 @@ out[i] + out[0]`), which sees what an earlier iteration stored.
 
 A comprehension needs one, non-async generator. A loop whose element or index never
 reaches the body (it only repeats) is not a match.
+
+## Sums of products
+
+`acc += a[i] * b[i]` and `sum(v * w for v, w in zip(a, b))` are a dot product, and
+their finding's key is `numpy:dot` whichever form is printed. Of two bool arrays
+`np.dot` is whether any product holds, where the loop counts them, so the form is
+`np.sum(a * b)` unless an operand is proved to hold no bool, and then `np.dot(a, b)`.
+An operand holds no bool when it is:
+
+- a literal number, or a true division;
+- a parameter nothing rebinds, annotated with a numpy number type: `NDArray[np.float64]`,
+  `np.ndarray[S, np.dtype[np.int32]]`, an abstract one (`np.integer`, `np.floating`,
+  `np.number`, ...), with or without `| None`. A union of element types, `np.bool_`,
+  `np.generic`, `Any` and a bare `np.ndarray` prove nothing;
+- a name every binding of which assigns one of these, settled in the three passes
+  that settle kinds;
+- `.astype(T)`, or `np.asarray`, `np.array`, `np.zeros`, `np.ones` or `np.empty` given
+  a dtype `T`, for `T` one of `int`, `float`, `complex`, a numpy number type or its name
+  as a string; `np.zeros`, `np.ones` and `np.empty` of a shape alone; `np.arange`
+  without a dtype;
+- arithmetic with such an operand and an array or element, or between two of them; its
+  slice, element, `.real`, `.imag` or `.T`; `np.asarray` or a `math` function's ufunc
+  of one (`np.sqrt(np.asarray(x, float))`).
+
+Anything else may hold bools: a name of unknown dtype, a comparison, `not`, `bool(...)`,
+a scalar parameter (`True` is an `int`), any other call.
 
 ## Tiers
 
@@ -170,11 +270,43 @@ or an array. Two shapes are rewritten, to any depth:
   becomes `out.extend(...)`.
 
 Refused, so the nest stays silent: bounds that name another loop variable or a written
-name (triangular nests), subscripts using two loop variables at once (`x[i + j]`), axes
-used out of order (a transpose), an element variable used as an index, and any call the
-translation refuses. The rewrite builds one intermediate array with an element per
+name (triangular nests), a start that is not a literal or a length, subscripts using
+two loop variables at once (`x[i + j]`), axes used out of order (a transpose), an
+element variable used as an index, an output that is not an array or that the body
+reads elsewhere than where it stores, a sum along an axis the value does not vary
+along (broadcasting would count it once), an `append` of a value that does not vary
+along the outer axis, a loop variable or the accumulator read after the nest, and any
+call the translation refuses. The rewrite builds one intermediate array with an element per
 iteration of the whole nest; the finding states its shape
 (`# builds an array of shape (len(a), len(b))`) so a large nest can be chunked by hand.
+
+## Equivalence
+
+`tests/test_vectorize_equivalence.py` runs every form beside its loop over empty,
+one-element and longer arrays, arrays of unequal length and each numeric dtype;
+`tests/test_vectorize_rewrites.py` and `tests/test_vectorize_windows.py` cover
+outputs that are inputs, lists, index windows and nests. A loop that raises on an input
+does not run on it, and nothing is claimed there. `tools/vectorize_forms.py --apply
+FILE` prints a module with each loop replaced by its numpy form, to run against the
+original.
+
+Values are equal up to floating-point rounding: `np.sum` and `np.dot` add in another
+order than the loop. A list the loop builds may come back as an array, which the
+finding says (`# .tolist() if a list is needed`).
+
+Where a rewrite is known to differ, and still printed because numpy cannot say what
+the loop says without the dtype or the caller:
+
+| Case | The loop | The numpy form |
+|---|---|---|
+| integer width | a Python int (an accumulator's seed, the index, an element of `tolist()`) takes the element's width, or has none | reductions widen to 64 bits (`np.sum(a * b)` of `int8` arrays, where the loop's sum wraps at 8), `np.arange` is 64 bits wide, and 64 bits wrap |
+| `min`, `max`, `sorted` of an array or comprehension holding a NaN | depends on where the NaN is | the NaN |
+| a recurrence into a narrower output (`out[i] = out[i - 1] + x[i]`, `out` of ints, `x` of floats) | narrows every sum before the next | narrows the running sum once |
+| elements of mixed type (`max(v, 1)` of a bool array) | each keeps its own type | one dtype |
+| an operator the dtype lacks (`-` on bool) on an empty array, or in the branch of `x if c else y` no element takes | never applied | applied to the whole array, and raises |
+| a stored parameter that overlaps a read parameter | later reads see the stores | reads before it stores |
+| a name of no kind that holds an array (`[v * w for v in x]`, `w` unannotated) | one array per element | broadcast |
+| arrays of two or more dimensions | iterates rows | reduces every element |
 
 ## Output and allowlist
 
@@ -218,8 +350,10 @@ else 1.
 
 ## Not built
 
-- Dynamic confirmation: running the rewrite against the loop to check equal output and
-  measure the speed-up.
+- Dynamic confirmation in a project: running the rewrite against the loop on the
+  project's own inputs to check equal output and measure the speed-up.
+- A proof that two arrays are equally long (one made as `np.zeros(len(a))`), which
+  would spare `zip` its cuts.
 - Broadcast rewrites for triangular nests and masks.
 - Bit packing (`v = (v << 1) | b` to `np.packbits`), and linear recurrences to
   `scipy.signal.lfilter` (`advise` names `lfilter` as a `JIT` option).

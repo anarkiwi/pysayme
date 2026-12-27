@@ -28,6 +28,7 @@ import replay_child
 import stress_tests
 import trace_figure
 import trace_workers
+import vectorize_forms
 
 
 @pytest.fixture(name="traced")
@@ -437,3 +438,32 @@ def test_gate_history_exports_the_parent_under_the_commits_settings(tmp_path, ca
     assert table["project"] == {"name": "p"}
     listed = gate_history.git(dest, "ls-files").decode().split()
     assert listed == ["pyproject.toml", "src/m.py"]
+
+
+def test_vectorize_forms_prints_findings_and_applies_them(tmp_path, capsys):
+    source = (
+        "import numpy as np\n"
+        "def f(x: np.ndarray, n):\n"
+        "    out = []\n"
+        "    for v in x:\n"
+        "        out.append(v * 2)\n"
+        "    a = np.zeros(0)\n"
+        "    for i in range(n):\n"
+        "        a = np.append(a, i)\n"
+        "    return out, a, [int(v) for v in x]\n"
+    )
+    path = tmp_path / "m.py"
+    path.write_text(source)
+    assert vectorize_forms.main([str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "MAP" in out and "GROW" in out and "TOLIST" not in out
+    assert vectorize_forms.main([str(path), "--likely"]) == 0
+    assert "TOLIST" in capsys.readouterr().out
+    assert vectorize_forms.main([str(path), "--apply"]) == 0
+    applied = capsys.readouterr().out
+    assert "out.extend(x * 2)" in applied and "for v in x:" not in applied
+    assert "np.append(a, i)" in applied  # advice in words leaves the loop standing
+    ns = {}
+    exec(applied, ns)  # pylint: disable=exec-used
+    got = ns["f"](ns["np"].arange(3.0), 2)
+    assert got[0] == [0.0, 2.0, 4.0] and got[2] == [0, 1, 2]
