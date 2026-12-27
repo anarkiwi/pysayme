@@ -87,8 +87,8 @@ def forged_pickle(fd, scratch):
 
 def stolen_token(fd, scratch):
     token = sys._getframe(2).f_locals["token"]  # pylint: disable=protected-access
-    os.write(fd, frame(json.dumps([token, {"t": ["not", "a", "number"]}]).encode()))
     (scratch / "stole").write_text(token, encoding="ascii")
+    os.write(fd, frame(json.dumps([token, {"t": ["not", "a", "number"]}]).encode()))
 
 
 def closed(fd, _scratch):
