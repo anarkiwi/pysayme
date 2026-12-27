@@ -1,0 +1,68 @@
+def _word(buf, addr: int) -> int:
+    return buf[addr] | (buf[addr + 1] << 8)
+
+def _memory_accessors():
+
+    def chunk(addr: int, length: int) -> bytes:
+        off = addr - load + base
+        if off < 0 or off + length > len(data):
+            raise _LayoutError(f"slice at {addr:#06x}+{length} out of range")
+        return bytes(data[off : off + length])
+
+def _locate_subtune_table(byte, inst_lo, subtunes, seq_amount, load, min_pattern, fmt):
+    """Find the subtune-table base just below ``inst_lo``.
+
+    The chord- and tempo-pointer tables sit between the subtune table and
+    ``inst_lo`` and their sizes are not in the header, so scan downward for the
+    highest block whose ``seq_amount`` sequence pointers all land in the
+    sequences region (i.e. below the lowest pattern). The chord/tempo pointer
+    tables point *into* the high chord/tempo tables, so they never satisfy this
+    test — making the first match the genuine subtune table.
+    """
+    top = inst_lo - fmt.subtune_block * subtunes
+    floor = max(load, top - _SUBTUNE_SCAN_WINDOW)
+    for candidate in range(top, floor - 1, -1):
+        if _subtune_pointers_valid(byte, candidate, seq_amount, load, min_pattern, fmt):
+            return candidate
+    raise _LayoutError("could not locate the subtune table")
+
+def _iter_subtune_bases(
+    byte, image, inst_lo, min_pattern, load, end, seq_hint, chdp, tmpp, reloc, fmt
+):
+    """Yield ``(subtune_base, subtunes)`` candidates for the sequence-pointer table.
+
+    A code-located base (``p_subt1``) is offered first; then every position in
+    the scan window below ``inst_lo`` whose sequence pointers land in the
+    sequences region. The caller decodes each and keeps the first whose
+    orderlist pattern references all resolve, so a false-positive block is
+    skipped rather than mis-parsed.
+    """
+    seen = set()
+    for sb in _subtune_operands(image):
+        uppers = [x for x in ([inst_lo] + chdp + tmpp) if x > sb]
+        if not uppers:
+            continue
+        n = seq_hint or ((min(uppers) - sb) // fmt.subtune_block)
+        if n >= 1 and (sb, n) not in seen:
+            seen.add((sb, n))
+            yield sb, n
+    counts = [seq_hint] if seq_hint else list(range(8, 0, -1))
+    for n in counts:
+        if not n or n < 1:
+            continue
+        seq_amount = n * fmt.channels
+        top = inst_lo - fmt.subtune_block * n
+        floor = max(load, top - _SUBTUNE_SCAN_WINDOW)
+        for sb in range(top, floor - 1, -1):
+            if (sb, n) in seen:
+                continue
+            if _subtune_pointers_valid(byte, sb, seq_amount, load, min_pattern, fmt, end, reloc):
+                seen.add((sb, n))
+                yield sb, n
+
+def _image_accessors():
+
+    def chunk(addr: int, length: int) -> bytes:
+        if addr < 0 or addr + length > MEM_SIZE:
+            raise _LayoutError(f"slice at {addr:#06x}+{length} out of range")
+        return bytes(mem[addr : addr + length])

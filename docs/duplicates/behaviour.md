@@ -183,6 +183,18 @@ it ran before. What a task yields must be the same from run to run:
   child's verdict stands;
 - a reused child already over its budget is replaced before it is given a task.
 
+A spawned child is handed its parent's `multiprocessing` resource tracker. It gives
+that up before its first task, and one of its own starts when its code first needs
+one (a `multiprocessing.Lock`, queue or pool under the `spawn` start method is a
+named semaphore, registered with a tracker). The parent's tracker therefore never
+hears of what a child creates, and a callable that writes to a descriptor it was
+never given cannot reach it. A child that is killed leaves its semaphores to its own
+tracker, which unlinks them and exits when the child's end of its pipe closes.
+
+A child whose task failed is killed and joined. A child that is idle when the pool
+closes is not: the parent closes its pipe, the child leaves its loop and runs its
+finalizers, and only one still there after `runtime.LEAVE_S` is killed.
+
 Each call gets fresh inputs, so in-place mutation cannot leak into later probes.
 
 `tools/` holds the pool's debugging tools (see also

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from conftest import UNRELATED, launch, write_tree
-from pysayme import probe, runtime
+from pysayme import extract, probe, runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import check_links
 import compare_reports
 import compare_traces
+import corpus_pair
 import coverage_floor
 import explain_behaviour
 import explain_pair
@@ -256,3 +257,51 @@ def test_import_cost_names_what_a_module_loads(capsys):
     assert out.rstrip().endswith("heavy: colorsys")
     assert import_cost.main(["colorsys", "--runs", "1"]) == 0
     assert capsys.readouterr().out.rstrip().endswith("heavy: none")
+
+
+NESTED = """
+    import functools
+
+
+    class Reader:
+        size = 4
+
+        @functools.cache
+        def word(self, addr):
+            return self.mem[addr] | (self.mem[addr + 1] << 8)
+
+        def other(self):
+            return self.size
+
+
+    def accessors(data, load):
+        def byte(addr):
+            off = addr - load
+            if not 0 <= off < len(data):
+                raise ValueError(addr)
+            return data[off]
+
+        return byte
+"""
+
+
+def test_corpus_pair_keeps_each_function_under_its_qualified_name(tmp_path, capsys):
+    base = write_tree(tmp_path / "base", {"pkg/m.py": NESTED})
+    refs = ["pkg/m.py:Reader.word", "pkg/m.py:accessors.byte"]
+    assert corpus_pair.main([str(tmp_path / "out"), str(base), *refs]) == 0
+    written = tmp_path / "out/pkg/m.py.txt"
+    assert capsys.readouterr().out.split() == [str(written)]
+
+    def shingled(path):
+        tree = extract.parse(path)
+        return {
+            name: extract.shingles(node).tolist()
+            for name, node, _ in extract.walk_defs(tree)
+            if isinstance(node, extract.DEFS[:2]) and extract.body(node)
+        }
+
+    whole, cut = shingled(base / "pkg/m.py"), shingled(written)
+    assert set(cut) == {"Reader.word", "accessors", "accessors.byte"}
+    for name in ("Reader.word", "accessors.byte"):
+        assert cut[name] and cut[name] == whole[name]
+    assert "@functools.cache" in written.read_text(encoding="utf-8")

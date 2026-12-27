@@ -154,6 +154,7 @@ pysayme org OWNER --report shared.json
 |---|---|
 | `tools/explain_pair.py "a.py:f -> b.py:g"` | why the self-join keeps or drops a pair: sizes, Jaccard, calls between the sides, the shared-callee cut |
 | `tools/explain_behaviour.py "a.py:f -> module:g"` | why behaviour mode keeps or drops a function: each probe's inputs, both outputs, whether their digests agree |
+| `tools/corpus_pair.py DEST BASE path.py:qualname ...` | copies functions out of a checkout into the judged-pair corpus (`tests/corpus`), each under its qualified name |
 
 ### Developing pysayme
 

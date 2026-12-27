@@ -104,6 +104,50 @@ Runtime of `pysayme check` on 2 CPUs:
 On gravity-inversion, introspection takes a cold run from 2.5 s to 5.4 s. Warm runs
 take 1.1 s either way, and the findings above are unchanged.
 
+## Judged pairs
+
+`tests/corpus` holds pairs of functions from seven projects that met the gate at
+pysayme 0.15, each cut to the two functions (`tools/corpus_pair.py`), with the verdict
+of whoever dealt with the finding: fixed as a duplicate, or allowed with a reason that
+says it is not a copy. `tests/test_corpus.py` holds the gate to the first kind, and
+marks the second kind as expected failures.
+
+The pairs judged not to be copies, and their scores (set Jaccard for a copy, the
+helper's share for an inlined pair):
+
+| Project | Pair | Relation | Score |
+|---|---|---|---|
+| pyjch | `spec_binding` -> `pysidtracker:find_code_all` | copy | 0.50 |
+| pysidwizard | `binding` -> `labels` | copy | 0.45 |
+| pysidwizard | `_memory_accessors.chunk` -> `pysidtracker:SidImage.slice` | copy | 0.55 |
+| third-light | `em/capacitance.py:_assemble` -> `em/inductance.py:_assemble` | copy | 0.59 |
+| third-light | `filament.py:_assemble_mixed` -> `filament.py:_assemble` | inlined | 0.71 |
+| third-light | `_band_frame` -> `_moved` (a scalar form of `_moved` that was tried and not kept, rewritten from its description) | copy | 0.48 |
+
+The 27 pairs fixed as duplicates score 0.53 to 1.00 as copies and 0.70 to 0.83 as
+inlined, so the two kinds overlap: `EditorImage._byte` -> `read_editor_prg.byte`
+(0.53), `PreviewSink.write` -> `ScopeSink.write` (0.54) and `split` -> `_split`
+(0.56) were fixed, and `v0x_layout` is inlined in `v20_layout` at 0.70.
+
+Five other measures were scored on the same pairs, in the seven projects as they
+were before the gate was added. None separates the two kinds:
+
+| Measure | Pairs judged not copies | Copies it loses |
+|---|---|---|
+| Jaccard weighted by each shingle's information among the project's other functions | `binding` 0.33, `_assemble` pair 0.53, `_assemble_mixed` 0.65 | every score falls by about as much: `v0x_layout` 0.64, `scopecli.py:build_parser` 0.68 and seven more; six pairs appear |
+| a floor on the information a pair shares, in shingles of average information | `binding` shares 9.7 | copies share from 7.9 (`_real_defmon_sid_or_skip`) and 9.2 (`set_x`) |
+| the number of other functions each side is near (Jaccard 0.45 or more) | one each, among 1,000 to 3,400 functions | as many as a copy has |
+| multiset Jaccard, a repeated shingle counted each time | `spec_binding` 0.43, `binding` 0.45, `chunk` 0.56, `_assemble` pair 0.45, `_assemble_mixed` 0.67, `_band_frame` 0.31 | `set_jump` in `set_step` 0.67, one pair of tests |
+| the name a call names kept as a token when the function does not bind it | `spec_binding` 0.14, `binding` 0.41, `chunk` 0.44, `_assemble` pair 0.52, `_assemble_mixed` 0.66, `_band_frame` 0.48 | `decode_replay` -> `depack_replay` (the shared-callee cut then drops it), one pair of tests; `_bound_conductor` -> `_conductor_bound` appears at 0.55 |
+
+What the verdicts turn on is what differs, not how much is shared: the pairs fixed
+differ in a constant, an attribute or an argument, and the pairs allowed in the
+function called, the predicate or the formula. A token stream with every name erased
+does not carry that. Keeping called names tells `spec_binding` from
+`find_code_all` (0.50 to 0.14), and is the one measure that lost no copy when each
+pair was scored alone, but in whole projects it changes which pairs the
+shared-callee cut drops.
+
 ## Behavioural fingerprinting
 
 Both projects were checked with `pysayme check --behaviour --jobs 2`, pinned to 2

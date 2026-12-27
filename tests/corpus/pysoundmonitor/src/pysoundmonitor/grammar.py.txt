@@ -1,0 +1,11 @@
+class TrackTables:
+
+    def stream_ptr(self, voice: int, index: int) -> int:
+        """Voice ``voice``'s pattern stream address for section ``index``."""
+        first = voice * PAGES_PER_VOICE
+        return self._page(first, index) | (self._page(first + 1, index) << 8)
+
+    def header_ptr(self, index: int) -> int:
+        """The section-header address for section ``index``."""
+        first = 3 * PAGES_PER_VOICE
+        return self._page(first, index) | (self._page(first + 1, index) << 8)

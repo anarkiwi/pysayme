@@ -1,0 +1,8 @@
+@source
+def _band_frame(dr, dz, half, nr, nz):
+    """Tangential offset and perpendicular distance of a point, in band half-widths.
+
+    ``dr, dz`` is the point relative to the band centre and the band's meridian
+    tangent is (-nz, nr).
+    """
+    return (dz * nr - dr * nz) / half, abs(dr * nr + dz * nz) / half

@@ -1,0 +1,23 @@
+@host(parallel=True)
+def _assemble(f):
+    """Symmetric turn-level inductance matrix from stacked (a, z, n, rw) rows."""
+    a, z, n, rw = f[0], f[1], f[2], f[3]
+    count = a.shape[0]
+    out = np.empty((count, count))
+    for i in numba.prange(count):  # pylint: disable=not-an-iterable
+        out[i, i] = n[i] * n[i] * self_ring(a[i], rw[i])
+        for j in range(i + 1, count):
+            v = n[i] * n[j] * mutual_ring(a[i], a[j], z[i] - z[j])
+            out[i, j] = v
+            out[j, i] = v
+    return out
+
+def reduce_sections(matrix, groups):
+    """Block-sum ``matrix`` over contiguous ascending ``groups`` labels."""
+    groups = np.asarray(groups)
+    if groups.shape != matrix.shape[:1]:
+        raise ValueError(f"groups length {groups.shape} does not index {matrix.shape}")
+    starts = np.flatnonzero(np.concatenate(([True], np.diff(groups) != 0)))
+    if not np.array_equal(groups[starts], np.arange(starts.size)):
+        raise ValueError("groups must label contiguous ascending blocks from 0")
+    return np.add.reduceat(np.add.reduceat(matrix, starts, axis=0), starts, axis=1)

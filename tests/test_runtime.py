@@ -4,9 +4,12 @@
 
 import functools
 import math
+import multiprocessing.util
 import os
+import signal
 import time
 import types
+from multiprocessing import resource_tracker
 from pathlib import Path
 
 import numpy as np
@@ -242,6 +245,40 @@ def test_workers_raise_a_lanes_error_and_end_the_children(monkeypatch):
         assert pool._idle == [None, None]  # pylint: disable=protected-access
         assert not any(child.is_alive() for child in children)
         assert pool.map(tasks, 30, progress=False)[0]
+
+
+def leaving(task):
+    """Whether this child holds no resource tracker; with a path, write there as
+    the child leaves, after `task`'s seconds."""
+    path, seconds = task
+
+    def leave():
+        time.sleep(seconds)
+        Path(path).write_text("left", encoding="ascii")
+
+    if path:
+        multiprocessing.util.Finalize(None, leave, exitpriority=0)
+    # pylint: disable-next=protected-access
+    return resource_tracker._resource_tracker._fd is None
+
+
+def test_an_idle_child_leaves_by_itself_without_its_parents_tracker(tmp_path):
+    left = tmp_path / "left"
+    with runtime.Workers(leaving, 1) as pool:
+        assert pool.map([(str(left), 0.0)], 30, progress=False) == [True]
+        assert not left.exists()
+    assert left.read_text(encoding="ascii") == "left"
+
+
+def test_an_idle_child_that_does_not_leave_is_killed(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime, "LEAVE_S", 0.2)
+    left = tmp_path / "left"
+    with runtime.Workers(leaving, 2) as pool:
+        pool.map([(str(left), 60.0), ("", 0.0)], 30, progress=False)
+        children = [w[0] for w in pool._idle]  # pylint: disable=protected-access
+        start = time.monotonic()
+    assert time.monotonic() - start < 30 and not left.exists()
+    assert [child.exitcode for child in children] == [-signal.SIGKILL, 0]
 
 
 def test_workers_raise_when_a_child_cannot_start(monkeypatch):

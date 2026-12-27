@@ -1,0 +1,7 @@
+def _split(values, dtype):
+    """Design-major real and imaginary parts of one complex array per design."""
+    stacked = np.stack(values, axis=-1)
+    return (
+        np.ascontiguousarray(stacked.real, dtype=dtype),
+        np.ascontiguousarray(stacked.imag, dtype=dtype),
+    )

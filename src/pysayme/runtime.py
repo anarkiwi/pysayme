@@ -17,6 +17,7 @@ import threading
 import time
 import warnings
 from collections import defaultdict
+from multiprocessing import resource_tracker
 from pathlib import Path
 from typing import NamedTuple
 
@@ -26,6 +27,8 @@ from . import extract, probe, trace
 
 IMPORT_TIMEOUT = 60.0
 WATCH_S = 0.05
+#: Seconds a child whose pipe has closed is given to leave before it is killed.
+LEAVE_S = 5.0
 #: Where `status` reads and `reset_peak` writes each process's memory.
 PROC = "/proc"
 #: Where `cpu_total` reads the cgroup's CPU quota: v2's ``cpu.max``, v1's quota and period.
@@ -242,10 +245,23 @@ def reset_peak(pid="self") -> bool:
     return True
 
 
+def _own_tracker():
+    """Give up the resource tracker this spawned child was handed, its parent's: one
+    of this child's own starts when it first needs one. What the child registers,
+    or writes to that descriptor, then never reaches the parent's tracker, and is
+    cleaned up by its own when the child is killed."""
+    tracker = resource_tracker._resource_tracker  # pylint: disable=protected-access
+    fd = tracker._fd  # pylint: disable=protected-access
+    tracker._fd = tracker._pid = None  # pylint: disable=protected-access
+    if fd is not None:
+        os.close(fd)
+
+
 def _serve(fn, home, conn):
     devnull = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(devnull, fd)
+    _own_tracker()
     warnings.simplefilter("ignore")
     os.chdir(home)
     while True:
@@ -346,10 +362,15 @@ class Workers:
         return (None, None) if fresh else self._run(None, task, seconds)
 
     @staticmethod
-    def _stop(worker):
-        worker[0].kill()
-        worker[0].join()
-        worker[1].close()
+    def _stop(worker, leave=0.0):
+        """End `worker`: its pipe closed, which a child waiting for a task leaves
+        on, running its finalizers, given `leave` seconds; then killed."""
+        child, conn = worker
+        conn.close()
+        child.join(leave)
+        if child.is_alive():
+            child.kill()
+            child.join()
 
     def map(self, tasks, timeout, desc="work", progress=True, unit="task"):
         """[result or None] of each of `tasks`; `timeout` is seconds, or a function
@@ -388,10 +409,14 @@ class Workers:
         return out
 
     def _end(self):
-        for worker in self._idle:
-            if worker is not None:
-                self._stop(worker)
+        """End the idle children, which share `LEAVE_S` to leave in."""
+        idle = [w for w in self._idle if w is not None]
         self._idle = [None] * self.jobs
+        for _, conn in idle:
+            conn.close()
+        deadline = time.monotonic() + LEAVE_S
+        for worker in idle:
+            self._stop(worker, max(0.0, deadline - time.monotonic()))
 
     def close(self):
         self._end()

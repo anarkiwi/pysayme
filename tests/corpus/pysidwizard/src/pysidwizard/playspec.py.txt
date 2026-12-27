@@ -1,0 +1,13 @@
+def binding(view, entry: Optional[int] = None, variant: Optional[tuple] = None) -> dict:
+    """The playspec layout of the player whose PLAYER or MULPLY is ``entry`` (default: the
+    first PLAYER) in the memory ``view``, for ``variant`` ``(features, quirks)`` (default:
+    :func:`detect`'s): the facts the spec names, read from the image. Raises
+    :class:`ValueError` for a build the spec does not state.
+    """
+    found = _found(view, entry, variant)
+    return {k: v for k, v in found.items() if k in SPEC.layout}
+
+def labels(view, entry: Optional[int] = None) -> Dict[str, int]:
+    """Every address the binder finds in the player, by name."""
+    found = _found(view, entry)
+    return {k: v for k, v in found.items() if isinstance(v, int) and not isinstance(v, bool)}

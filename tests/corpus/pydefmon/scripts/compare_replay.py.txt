@@ -1,0 +1,3 @@
+def audible(registers) -> tuple:
+    """The 25 ``registers`` with the bits the chip ignores cleared."""
+    return tuple(r & UNUSED.get(i, 0xFF) for i, r in enumerate(registers))

@@ -1,0 +1,6 @@
+@source
+def _moved(exp_re, exp_im, g_re, g_im, y_re, y_im, ub_re, ub_im):
+    return (
+        exp_re * y_re - exp_im * y_im + g_re * ub_re - g_im * ub_im,
+        exp_re * y_im + exp_im * y_re + g_re * ub_im + g_im * ub_re,
+    )

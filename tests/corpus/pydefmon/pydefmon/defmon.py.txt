@@ -1,0 +1,114 @@
+class DefmonSong:
+
+    @property
+    def cia2_timer(self) -> int:
+        """``$715A``/``$715B`` -- the 16-bit CIA2 Timer-A reload interval;
+        the per-tune tempo (NMI period). Combined with
+        :attr:`sub_frame_count`, the main-tick rate is
+        ``cia2_timer × sub_frame_count`` cycles per player advance."""
+        lo = self.snapshot[CIA2_TIMER_LO]
+        hi = self.snapshot[CIA2_TIMER_HI]
+        return lo | (hi << 8)
+
+    @property
+    def sid2_base(self) -> int:
+        """``$7164``/``$7165`` -- the SID#2 register base as a 16-bit word
+        (``lo | hi << 8``); the legal mappings are ``$D4xx``/``$D5xx``/
+        ``$DExx``/``$DFxx`` with the low byte a ``$20`` multiple."""
+        lo = self.snapshot[SID2_BASE_LO]
+        hi = self.snapshot[SID2_BASE_HI]
+        return lo | (hi << 8)
+
+    def set_step(
+        self,
+        y: int,
+        *,
+        v1: int = 0,
+        v2: int = 0,
+        v3: int = 0,
+        v4: "int | None" = None,
+        v5: "int | None" = None,
+        v6: "int | None" = None,
+    ) -> None:
+        """Set song step ``y`` to play patterns on the six voices.
+
+        ``v1``/``v2``/``v3`` (SID#1 voices 1-3) default to 0 (silent
+        voice). ``v4``/``v5``/``v6`` (SID#2 voices 4-6, stereo) default
+        to ``None`` = leave those arranger bytes untouched, so editing
+        a mono step never clobbers stereo arranger data. Pattern
+        indices must be 0-127. To create a jump entry, call
+        ``set_jump`` instead.
+        """
+        if not 0 <= y <= 255:
+            raise ValueError(f"song step must be 0..255, got {y}")
+        for name, val in (
+            ("v1", v1),
+            ("v2", v2),
+            ("v3", v3),
+            ("v4", v4),
+            ("v5", v5),
+            ("v6", v6),
+        ):
+            if val is not None and not 0 <= val <= 0x7F:
+                raise ValueError(f"{name} pattern index must be 0..127, got {val}")
+        OFF_1B = 0x1B00 - LOAD_ADDRESS
+        OFF_1C = 0x1C00 - LOAD_ADDRESS
+        OFF_1D = 0x1D00 - LOAD_ADDRESS
+        self.snapshot[OFF_1B + y] = v1
+        self.snapshot[OFF_1C + y] = v2
+        self.snapshot[OFF_1D + y] = v3
+        for arr, val in (
+            (0x6E00, v4),
+            (0x6F00, v5),
+            (0x7000, v6),
+        ):
+            if val is not None:
+                self.snapshot[arr - LOAD_ADDRESS + y] = val
+
+    def set_jump(
+        self, y: int, *, target: int, count: int = 0, stereo: bool = False
+    ) -> None:
+        """Mark song step ``y`` as a jump command. The song will jump
+        to step ``target`` ``count`` times before falling through.
+        ``count == 0`` is unconditional (infinite loop).
+
+        On disk: ``$1B00,y = $FF`` (the arranger's jump marker),
+        with ``$1C00,y = target`` and ``$1D00,y = count``. Each chip's
+        arranger walker is independent, so a stereo song must carry the
+        same jump row in the SID#2 arrangers too; pass
+        ``stereo=True`` to mark that one as well (``$6E00,y = $FF``,
+        ``$6F00,y = target``, ``$7000,y = count``).
+        """
+        if not 0 <= y <= 255:
+            raise ValueError(f"song step must be 0..255, got {y}")
+        if not 0 <= target <= 255:
+            raise ValueError(f"jump target must be 0..255, got {target}")
+        if not 0 <= count <= 255:
+            raise ValueError(f"loop count must be 0..255, got {count}")
+        OFF_1B = 0x1B00 - LOAD_ADDRESS
+        OFF_1C = 0x1C00 - LOAD_ADDRESS
+        OFF_1D = 0x1D00 - LOAD_ADDRESS
+        self.snapshot[OFF_1B + y] = 0xFF
+        self.snapshot[OFF_1C + y] = target
+        self.snapshot[OFF_1D + y] = count
+        if stereo:
+            for arr, val in ((0x6E00, 0xFF), (0x6F00, target), (0x7000, count)):
+                self.snapshot[arr - LOAD_ADDRESS + y] = val
+
+class PatternEvent:
+
+    @classmethod
+    def delay(cls, duration: int = 1) -> "PatternEvent":
+        """Build a pure-delay event: no gates fired, a ``duration + 2``
+        tick wait before the next event."""
+        if not 0 <= duration <= 0x0F:
+            raise ValueError(f"duration must be 0..15, got {duration}")
+        return cls(duration & 0x0F, 0, 0, 0)
+
+    @classmethod
+    def alt_end(cls, duration: int = 0) -> "PatternEvent":
+        """Build a pattern-end / song-advance trigger (alt-event).
+        Place at event 31 to cleanly hand off to the next song step."""
+        if not 0 <= duration <= 0x0F:
+            raise ValueError(f"duration must be 0..15, got {duration}")
+        return cls(cls.FLAG_ALT | (duration & 0x0F), 0, 0, 0)

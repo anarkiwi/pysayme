@@ -1,0 +1,9 @@
+class VicIIDoubleBuffer:
+
+    def set_x(self, x):
+        self.asid.addr(VICII_BASE + VICII_CTRL2)
+        self.asid.load([self.default_ctrl2 + x])
+
+    def set_y(self, y):
+        self.asid.addr(VICII_BASE + VICII_CTRL1)
+        self.asid.load([self.default_ctrl1 + y])
