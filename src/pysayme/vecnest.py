@@ -5,7 +5,7 @@ loop nest into one array expression over all its axes (the inside-out idea of
 Liu, Liu and Wang, "Vectorizer", arXiv 2609.08088, specialised to this module's
 provenance and without masks). Two shapes are rewritten:
 
-MAP     ``for i..: for j..: out[i, j] = e``          ->  ``out[:, :] = e`` over (i, j)
+MAP     ``for i..: for j..: out[i, j] = e``          ->  ``out[:n, :m] = e`` over (i, j)
 REDUCE  ``for k..: acc = c; for n..: acc += e; out.append(acc)``  ->  a sum over axis n
 
 The rewrite is a hint with a stated size: it builds one intermediate array with an
@@ -23,6 +23,7 @@ from typing import NamedTuple
 from .vecexpr import (
     ARRAY,
     Src,
+    _EXTEND,
     _appended,
     _array,
     _assigned_name,
@@ -31,10 +32,14 @@ from .vecexpr import (
     _names,
     _offset,
     _Opaque,
+    _shifted,
+    _stop,
     _stores,
     _target,
     _text,
     _Vec,
+    _end,
+    _window,
 )
 
 
@@ -76,23 +81,11 @@ def _indices(node):
     return node, idx
 
 
-def _slice(ax, off=0):
-    """The slice of an array an axis (shifted by `off`) walks."""
-
-    def shift(e):
-        if off == 0:
-            return e
-        return ast.BinOp(e, ast.Add() if off > 0 else ast.Sub(), ast.Constant(abs(off)))
-
-    lo = (
-        None
-        if isinstance(ax.lo, ast.Constant) and ax.lo.value == 0 and off == 0
-        else shift(ax.lo)
-    )
-    stop = shift(ax.stop)
-    if lo is None and ax.array is not None and ast.dump(stop) == ast.dump(ax.stop):
-        return ast.Slice()
-    return ast.Slice(lo, stop)
+def _slice(ax):
+    """The slice of an output an axis walks."""
+    if isinstance(ax.lo, ast.Constant) and ax.lo.value == 0:
+        return ast.Slice() if ax.array is not None else ast.Slice(None, _stop(ax.stop))
+    return ast.Slice(ax.lo, _stop(ax.stop))
 
 
 class _VecN(_Vec):
@@ -139,10 +132,7 @@ class _VecN(_Vec):
             if used and k <= used[-1]:
                 raise _Opaque("axes out of order")
             used.append(k)
-            sl = _slice(self.axes[k], off)
-            if off == 0 and sl.lower is None and _text(sl.upper) == f"len({node.id})":
-                sl = ast.Slice()
-            out.append(sl)
+            out.append(self.axis_window(node, len(out), self.axes[k], off))
         if not used:
             return e
         self.dep = True
@@ -155,6 +145,19 @@ class _VecN(_Vec):
         ):
             whole = node
         return self.place(whole, used)
+
+    def axis_window(self, node, dim, ax, off):
+        """The slice of dimension `dim` of array `node` that `ax`, shifted by `off`,
+        reads. A start that is not a literal cannot be shown to stay at or above zero
+        once shifted down, and a slice from below zero would count from the end."""
+        lo = _shifted(ax.lo, off)
+        if off < 0 and not isinstance(lo, ast.Constant):
+            raise _Opaque("index may go below zero")
+        base, hi = self.scope.bound(ax.stop)
+        if base is None:
+            return _window(lo, _stop(ax.stop, off))
+        whole = dim == 0 and ast.dump(node) == ast.dump(base)
+        return _window(lo, _end(base, off - hi, whole))
 
     def axis_of(self, part):
         """(axis number, offset) when `part` is an axis variable plus a literal."""
@@ -256,7 +259,7 @@ def rewrite(scope, node, done):
     if not (isinstance(init, ast.Constant) and init.value == neutral):
         full = f"{ast.unparse(init)} {'+' if name == 'sum' else '*'} {full}"
     if outer_vars is None:
-        return "OUTER", name, f"{out} = {full}{note}"
+        return "OUTER", name, f"{_EXTEND(out, full)}{note}"
     return "OUTER", name, f"{_sliced(out, axes[:-1])} = {full}{note}"
 
 

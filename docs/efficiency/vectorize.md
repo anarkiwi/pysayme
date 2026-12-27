@@ -80,8 +80,8 @@ What a body expression may hold:
 - constants, the element variables, loop-invariant names (not written in the loop, not
   arrays), and `math`, `cmath` or `numpy` constants (`pi`, `e`, `tau`, `inf`, `nan`);
 - the index as a value, which becomes `np.arange` over the bounding array's length;
-- `A[i]`, `A[i + k]`, `A[i - k]` with a literal `k`, which become slices; `A[c]` with a
-  loop-invariant `c`;
+- `A[i]`, `A[i + k]`, `A[i - k]` with a literal `k`, which become
+  [slices](#slices); `A[c]` with a loop-invariant `c`;
 - arithmetic, bitwise and unary operators, and one comparison; `and` and `or` (to `&`
   and `|`); `x if c else y` (to `np.where`); `.real`, `.imag`;
 - calls to: a `math` or `cmath` function with a numpy ufunc (`hypot`, `atan2` to
@@ -96,12 +96,34 @@ name the loop writes are opaque. A `for` with an `else` is opaque. Since a match
 the body to be one of the shapes below, `break`, `continue`, `return`, `try`, `with`,
 I/O and stores to anything but the output are excluded too.
 
+## Slices
+
+A read `B[i + k]` under `for i in range(lo, len(A) - h)` touches `B[lo + k]` up to, not
+including, `B[len(A) - h + k]`, and the slice printed is exactly those elements:
+
+- Of the bounding array `A` itself the stop is counted from the end: `A[1:]`, `A[:-1]`,
+  `A` when it is all of it.
+- Any other array gets the absolute stop, since nothing says where it ends:
+  `B[:len(A)]`, `B[1:len(A) + 1]`. A stop below a length is clamped,
+  `B[:max(len(A) - 1, 0)]`, because a negative stop would count from the end of `B`
+  where the loop's range is empty. Nests clamp a stop that subtracts
+  (`out[:max(n - 1, 0)]`); a bare name such as `n` is taken to be a count.
+- `out[i] = e` assigns the same slice of `out` (`out[1:len(A)] = ...`), so elements the
+  loop never writes keep their values; `out.append(e)` becomes `out.extend(...)`, so
+  what the list already held stays.
+
+Refused, so the loop stays silent: a read that starts below zero (`A[i - 1]` from
+`range(len(A))` wraps to the last element), a read of the bounding array past its end,
+a nest index shifted down from a start that is not a literal, and a read of the stored
+array behind the index or at a fixed position (`out[i] = out[i - 2] + 1`, `out[i] =
+out[i] + out[0]`), which sees what an earlier iteration stored.
+
 ## Idioms
 
 | Idiom | Shape | Numpy form, as the finding shows it |
 |---|---|---|
 | `MAP` | `out.append(e)` or `out[i] = e`, one statement; `[e for v in A]`, bare or in `np.array`, `np.asarray`, `list`, `tuple`, `sorted` | the translated `e` |
-| `STENCIL` | a `MAP` whose reads sit at several offsets of `i` | `x[1:] - x[:-1]` (`numpy.diff`) for a difference of offsets 0 and 1, else the shifted-slice expression (`numpy.convolve`) |
+| `STENCIL` | a `MAP` whose reads sit at several offsets of `i` | `x[1:] - x[:-1]` (`numpy.diff`) for a difference of offsets 0 and 1, else the expression over shifted [slices](#slices) (`numpy.convolve`) |
 | `REDUCE` | `acc += e`, `*=`, `\|=`, `^=`, `&=`; `sum`, `min`, `max`, `any`, `all` of a comprehension; `len` of a filtered one; `if c: acc += ...` | `np.sum`, `np.dot` for a sum of products, `np.prod`, `np.bitwise_or.reduce`, ...; `np.count_nonzero(mask)`; `np.sum(e[mask])` |
 | `SCAN` | `acc += e; out.append(acc)` (or `*=`, or `out[i] = acc`); `out[i] = out[i - 1] + e` | `np.cumsum`, `np.cumprod`, seeded with the accumulator or `out[lo - 1]` |
 | `SELECT` | `if c: out.append(v)` or `.append(i)`; a filtered comprehension | `e[mask]` (`numpy.compress`); `np.flatnonzero(mask)`, shifted by a range's start |
@@ -141,10 +163,11 @@ and the body becomes one array expression. Each loop iterates `range(n)`, `range
 or an array. Two shapes are rewritten, to any depth:
 
 - `for i..: for j..: out[i, j] = e` (or `out[i][j]`), the store indexed by exactly the
-  loop variables in order, becomes `out[:, :] = e` over (i, j);
+  loop variables in order, becomes `out[:n, :m] = e` over (i, j);
 - `for k..: acc = c; for n..: acc += e; out.append(acc)` (or `*=`, or `out[k] = acc`)
   becomes `np.sum(..., axis=-1)` (or `np.prod`), with the seed `c` added (or multiplied)
-  back when it is not 0 (or 1). `append` is matched under one outer loop only.
+  back when it is not 0 (or 1). `append` is matched under one outer loop only, and
+  becomes `out.extend(...)`.
 
 Refused, so the nest stays silent: bounds that name another loop variable or a written
 name (triangular nests), subscripts using two loop variables at once (`x[i + j]`), axes
@@ -156,7 +179,7 @@ iteration of the whole nest; the finding states its shape
 ## Output and allowlist
 
 ```
-src/m.py:10 lp STENCIL: `for i in range(len(x) - 1): out.append(x[i + 1] - x[i])` -> `out = x[1:] - x[:-1]` (numpy.diff)
+src/m.py:10 lp STENCIL: `for i in range(len(x) - 1): out.append(x[i + 1] - x[i])` -> `out.extend(x[1:] - x[:-1])` (numpy.diff)
 ```
 
 Each finding is `path:line qualname IDIOM: \`source\` -> \`numpy form\` (numpy.target)`,
