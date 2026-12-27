@@ -13,6 +13,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 from . import extract, match
+from .sources import STDLIB
 from .pyproject import has_section  # pylint: disable=unused-import
 from .vecexpr import EXCLUDE
 from .trace import MIN_BYTES, OUTPUT
@@ -66,6 +67,8 @@ class Config:
     allow: dict = field(default_factory=dict)
     exclude: dict = field(default_factory=dict)
     ignore_dists: dict = field(default_factory=dict)
+    redundant: list = field(default_factory=list)
+    stdlib: bool = False
     strict_reasons: bool = False
     strict_roots: bool = False
     tests: dict = field(default_factory=dict)
@@ -266,10 +269,25 @@ def discover_dists(cfg, doc, base):
     return names, runtime, optional or []
 
 
+def redundant_ignores(cfg, project):
+    """The ``ignore-dists`` entries that drop nothing wherever the project is
+    installed: pysayme itself, and with discovered ``dists`` a ``tool-dists`` match
+    that is not a runtime dependency."""
+    declared = {
+        canonicalize_name(n) for n in project_dependencies(project, extras=False)
+    }
+    tools = () if "dists" in cfg else cfg.get("tool-dists", TOOL_DISTS)
+    return [
+        n
+        for n in cfg.get("ignore-dists", ())
+        if canonicalize_name(n) == SELF
+        or (canonicalize_name(n) not in declared and tooling(n, tools))
+    ]
+
+
+_DERIVED = ("base", "progress", "runtime", "optional", "project", "redundant")
 _KEYS = {
-    f.name.replace("_", "-"): f.name
-    for f in fields(Config)
-    if f.name not in ("base", "progress", "runtime", "optional", "project")
+    f.name.replace("_", "-"): f.name for f in fields(Config) if f.name not in _DERIVED
 }
 _KEYS["self"] = _KEYS.pop("self-join")
 _REASONED = ("exclude", "ignore-dists")
@@ -322,11 +340,15 @@ def load_config(pyproject="pyproject.toml", discover=True, **overrides):
     dists, runtime, optional = (
         discover_dists(cfg, doc, base) if discover else ([], None, [])
     )
+    if kw.get("stdlib"):
+        dists = [*dists, STDLIB]
+        runtime = runtime if runtime is None else [*runtime, STDLIB]
     return Config(
         base=base,
         dists=dists,
         runtime=runtime,
         optional=optional,
         project=doc.get("project", {}),
+        redundant=redundant_ignores(cfg, doc.get("project", {})),
         **kw,
     )

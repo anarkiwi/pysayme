@@ -281,6 +281,12 @@ def parser():
         help="also run functions to find ones behaving like library callables",
     )
     c.add_argument(
+        "--stdlib",
+        action="store_true",
+        default=None,
+        help="also match against the standard library",
+    )
+    c.add_argument(
         "--vectorize",
         action="store_true",
         default=None,
@@ -931,7 +937,7 @@ def main(argv=None):
     if a.command == "org":
         return org.run(a)
     over = {k: getattr(a, k, None) for k in ("dists", "jobs", "copy", "inlined")}
-    flags = ("private", "cache", "self_join", "behaviour", "vectorize")
+    flags = ("private", "cache", "self_join", "behaviour", "vectorize", "stdlib")
     over.update({k: getattr(a, k, None) for k in flags})
     over["introspect"] = a.introspect
     alone = {
@@ -943,7 +949,8 @@ def main(argv=None):
     if a.command in alone:
         return alone[a.command](a)
     cfg = load_config(a.config, roots=a.roots or None, **over)
-    if not cfg.dists:
+    inward = a.command == "check" and (cfg.self_join or cfg.vectorize)
+    if not cfg.dists and not inward:
         print("pysayme: no dependencies to check against", file=sys.stderr)
         return 2
     if a.command == "rank":

@@ -25,7 +25,17 @@ pysayme drops:
 
 Names from a `requirements` file lose pysayme, dependents and tooling too. Names
 in `dists` lose only pysayme and dependents, and `extra-dists` are always added.
-`ignore-dists` and the project's own name are always removed.
+`ignore-dists` and the project's own name are always removed. An `ignore-dists`
+entry for pysayme, or for a tooling distribution the list above already drops, drops
+nothing: the gate lists it as a notice, and fails on it with `strict-reasons = true`.
+
+With `stdlib = true` (`check --stdlib`) the standard library is indexed beside the
+distributions, under the name `stdlib`, and is in every file's scope. Its modules
+with Python source are matched by shape and by constant; a module that is only
+compiled (`math`, `itertools`) has no body to match. Behaviour mode never calls the
+standard library, since its callables act on files, processes and signals. Modules
+whose import acts (`antigravity`, `this`, `tkinter`, `turtle`, `idlelib`) and
+installer tooling (`ensurepip`, `venv`, `lib2to3`) are left out.
 
 Each project file is in one of two scopes:
 - **test and tool code**: a path matching a `test-paths` glob (default:

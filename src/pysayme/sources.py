@@ -11,6 +11,7 @@ import os
 import pickle
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import warnings
 from collections import defaultdict
@@ -28,6 +29,26 @@ INDEX_VERSION = 12
 SOURCE_SUFFIXES = (".py", ".pyi")
 PARALLEL_MIN_FILES = 64
 _SKIP_DIRS = frozenset(("tests", "test", "testing", "__pycache__"))
+#: The name the standard library is indexed under, beside the distributions.
+STDLIB = "stdlib"
+#: Top-level standard library names left out: importing them acts (a browser, a
+#: window, printed text), or they are tooling and not an API a project would copy.
+_STDLIB_SKIP = frozenset(
+    (
+        "__hello__",
+        "__phello__",
+        "antigravity",
+        "ensurepip",
+        "idlelib",
+        "lib2to3",
+        "pydoc_data",
+        "this",
+        "tkinter",
+        "turtle",
+        "turtledemo",
+        "venv",
+    )
+)
 
 
 def _skip_lib(rel):
@@ -67,9 +88,33 @@ def _top_level(dist):
             yield Path(spec.origin), Path(spec.origin).name
 
 
+def stdlib_files():
+    """(path, ``stdlib/rel``, module) of the standard library's importable non-test
+    .py files: its top-level modules and packages, less `_STDLIB_SKIP` and the
+    directories that are not packages (``site-packages``, ``lib-dynload``)."""
+    root = Path(sysconfig.get_paths()["stdlib"])
+    found = []
+    for top in sorted(root.iterdir()):
+        if not top.stem.isidentifier() or top.stem in _STDLIB_SKIP:
+            continue
+        if top.suffix == ".py":
+            found.append(top)
+        elif (top / "__init__.py").is_file():
+            found += sorted(top.rglob("*.py"))
+    rels = [(p, p.relative_to(root).as_posix()) for p in found]
+    return [
+        (p, f"{STDLIB}/{rel}", module_name(rel))
+        for p, rel in rels
+        if not _skip_lib(rel)
+    ]
+
+
 def dist_files(name):
     """(path, ``dist/rel``, module) of the importable non-test .py and .pyi files of
-    the installed distribution `name`, or None when it is not installed."""
+    the installed distribution `name`, or None when it is not installed; of the
+    standard library for `STDLIB`."""
+    if name == STDLIB:
+        return stdlib_files()
     try:
         dist = metadata.distribution(name)
     except metadata.PackageNotFoundError:
@@ -207,8 +252,9 @@ def _cache_key(name, entries, params):
 
 
 def canonical(name):
-    """The installed distribution `name`'s own spelling of its name."""
-    return metadata.distribution(name).metadata["Name"]
+    """The installed distribution `name`'s own spelling of its name; `STDLIB` is its
+    own."""
+    return name if name == STDLIB else metadata.distribution(name).metadata["Name"]
 
 
 def load(path):

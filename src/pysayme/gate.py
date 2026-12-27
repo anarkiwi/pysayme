@@ -166,7 +166,7 @@ def scan(cfg):
         narrow = None if allowed is None else _narrow(cfg, by_name, allowed)
         found = behaviour.find(
             project,
-            idx,
+            [i for n, i in by_name.items() if n != sources.STDLIB],
             kw["jobs"],
             cfg.cache,
             cfg.ambiguous,
@@ -187,15 +187,16 @@ def report(cfg):
     """{allowlist key: message} of every project function and constant that
     duplicates one in `cfg.dists` (in Config.package_scope for package code), if
     `cfg.self_join` another project one, and if `cfg.behaviour` every project
-    function that behaves like a library callable."""
+    function that behaves like a library callable. The standard library is matched
+    by shape only: behaviour mode never calls it."""
     return scan(cfg)[0]
 
 
 @dataclass
 class Result:
     """Outcome of checking a report against an allowlist, and the configuration's
-    narrowings that give no reason and project code no root checks: notices,
-    failures under `strict_reasons` and `strict_roots`."""
+    narrowings that give no reason or drop nothing, and project code no root checks:
+    notices, failures under `strict_reasons` and `strict_roots`."""
 
     found: dict
     new: dict
@@ -203,6 +204,8 @@ class Result:
     unreasoned: list
     invalid: list = field(default_factory=list)
     narrowing: list = field(default_factory=list)
+    #: ``ignore-dists`` entries that drop nothing (config.redundant_ignores).
+    redundant: list = field(default_factory=list)
     unchecked: list = field(default_factory=list)
     strict_reasons: bool = False
     strict_roots: bool = False
@@ -220,7 +223,7 @@ class Result:
             or self.stale
             or self.unreasoned
             or self.invalid
-            or (self.strict_reasons and self.narrowing)
+            or (self.strict_reasons and (self.narrowing or self.redundant))
             or (self.strict_roots and self.unchecked)
         )
 
@@ -251,6 +254,11 @@ class Result:
             "[tool.pysayme] narrowings need a reason: write the key as a table "
             f'{{"entry" = "reason"}}{how}:',
             self.narrowing,
+        )
+        parts += _section(
+            "remove from [tool.pysayme] ignore-dists, pysayme already leaves these "
+            f"out (tool-dists, or pysayme itself){how}:",
+            self.redundant,
         )
         how = "" if self.strict_roots else " (fails with strict-roots = true)"
         parts += _section(
@@ -330,6 +338,7 @@ def check(cfg, found=None, owners=None):
         found,
         claims.Verifier(cfg, owners),
         narrowing=narrowings(cfg),
+        redundant=[f'ignore-dists "{k}"' for k in cfg.redundant],
         unchecked=unchecked(cfg),
     )
 
