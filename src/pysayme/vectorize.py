@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from fnmatch import fnmatch
+from functools import partial
 
 from . import vecnest
 from .extract import import_map
@@ -41,6 +42,8 @@ from .vecexpr import (
     SCALARS,
     SCANS,
     Src,
+    _ASSIGN,
+    _EXTEND,
     _Opaque,
     _Vec,
     _appended,
@@ -486,17 +489,33 @@ class _Finder:
                 return t.value.id, s.value
         return None
 
+    def into(self, s, src, v):
+        """``(name, put, value)`` of the one-statement store `s`, where ``put(text)``
+        is the statement storing every iteration's value at once: ``out.append(e)``
+        extends ``out``, ``out[i] = e`` assigns the slice of `out` the loop writes,
+        which `v` then refuses to read behind. None when `s` is neither."""
+        ap = _appended(s)
+        if ap:
+            return ap[0], partial(_EXTEND, ap[0]), ap[1]
+        st = self.stored(s, src.idx) if src.idx else None
+        if st:
+            v.stored = st[0]
+            out = ast.Name(st[0], ast.Load())
+            where = ast.Subscript(out, v.window(out), ast.Load())
+            return st[0], partial(_ASSIGN, ast.unparse(where)), st[1]
+        return None
+
     def match(self, body, src, v):
         if len(body) == 2:
             return self.scan_pair(body, src, v)
         if len(body) != 1:
             return None
         s = body[0]
-        ap = _appended(s) or (self.stored(s, src.idx) if src.idx else None)
+        ap = self.into(s, src, v)
         if ap:
-            out, expr = ap
-            if src.idx and self.stored(s, src.idx):
-                rec = self.scan_recurrence(out, expr, src, v)
+            name, put, expr = ap
+            if v.stored:
+                rec = self.scan_recurrence(name, put, expr, src, v)
                 if rec:
                     return rec
             e = v.go(expr)
@@ -510,8 +529,8 @@ class _Finder:
                     and v.offsets == {0, 1}
                     else "convolve"
                 )
-                return "STENCIL", t, f"{out} = {ast.unparse(e)}"
-            return "MAP", _target(e), f"{out} = {ast.unparse(e)}"
+                return "STENCIL", t, put(ast.unparse(e))
+            return "MAP", _target(e), put(ast.unparse(e))
         if (
             isinstance(s, ast.AugAssign)
             and isinstance(s.target, ast.Name)
@@ -545,8 +564,8 @@ class _Finder:
             and type(a.op) in SCANS
         ):
             return None
-        out = _appended(b) or (self.stored(b, src.idx) if src.idx else None)
-        if not out or not (isinstance(out[1], ast.Name) and out[1].id == a.target.id):
+        out = self.into(b, src, v)
+        if not out or not (isinstance(out[2], ast.Name) and out[2].id == a.target.id):
             return None
         v.written.discard(a.target.id)
         v.written.discard(out[0])
@@ -557,28 +576,26 @@ class _Finder:
         return (
             "SCAN",
             fn,
-            f"{out[0]} = {a.target.id} {join} {ast.unparse(_call(fn, e))}",
+            out[1](f"{a.target.id} {join} {ast.unparse(_call(fn, e))}"),
         )
 
-    def scan_recurrence(self, out, expr, src, v):
+    def scan_recurrence(self, name, put, expr, src, v):
+        """``name[i] = name[i - 1] + e`` as a running sum (or product) seeded by the
+        element before the first one written, stored by `put`."""
         if not (isinstance(expr, ast.BinOp) and type(expr.op) in SCANS):
             return None
         for prev, rest in ((expr.left, expr.right), (expr.right, expr.left)):
             if (
                 isinstance(prev, ast.Subscript)
                 and isinstance(prev.value, ast.Name)
-                and prev.value.id == out
+                and prev.value.id == name
             ):
                 if _offset(src.idx, prev.slice) == -1:
-                    v.written.discard(out)
+                    v.written.discard(name)
                     e = v.go(rest)
                     fn, join = SCANS[type(expr.op)]
-                    seed = f"{out}[{src.lo - 1}]"
-                    return (
-                        "SCAN",
-                        fn,
-                        f"{out}[{src.lo}:] = {seed} {join} {ast.unparse(_call(fn, e))}",
-                    )
+                    seed = f"{name}[{src.lo - 1}]"
+                    return "SCAN", fn, put(f"{seed} {join} {ast.unparse(_call(fn, e))}")
         return None
 
     def guarded(self, s, src, v):
@@ -590,19 +607,12 @@ class _Finder:
                 m = v.go(s.test)
                 out, expr = ap
                 if isinstance(expr, ast.Name) and expr.id == src.idx:
-                    pick = _call("flatnonzero", m)
-                    return (
-                        "SELECT",
-                        "flatnonzero",
-                        f"{out} = {ast.unparse(pick)}"
-                        + (f" + {src.lo}" if src.lo else ""),
-                    )
+                    pick = ast.unparse(_call("flatnonzero", m))
+                    shift = f" + {src.lo}" if src.lo else ""
+                    return "SELECT", "flatnonzero", _EXTEND(out, pick + shift)
                 e = v.go(expr)
-                return (
-                    "SELECT",
-                    "compress",
-                    f"{out} = {ast.unparse(ast.Subscript(e, m, ast.Load()))}",
-                )
+                pick = ast.unparse(ast.Subscript(e, m, ast.Load()))
+                return "SELECT", "compress", _EXTEND(out, pick)
             if (
                 isinstance(t, ast.AugAssign)
                 and isinstance(t.target, ast.Name)

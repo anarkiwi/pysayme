@@ -63,6 +63,10 @@ CASTS = ("int", "float", "complex", "bool")
 COLLECTORS = ("numpy.array", "numpy.asarray", "list", "tuple", "sorted")
 #: The prefix scan of each running accumulation, and its operator's text.
 SCANS = {ast.Add: ("cumsum", "+"), ast.Mult: ("cumprod", "*")}
+#: The statements appending every element of an array expression to a list, and
+#: assigning one to a target, as text.
+_EXTEND = "{}.extend({})".format
+_ASSIGN = "{} = {}".format
 EXCLUDE = ("tests/*", "*/tests/*", "test_*.py", "*/test_*.py", "conftest.py")
 
 
@@ -137,6 +141,75 @@ def _np(name):
 
 def _call(name, *args):
     return ast.Call(_np(name), list(args), [])
+
+
+def _len(node):
+    return ast.Call(ast.Name("len", ast.Load()), [node], [])
+
+
+def _shifted(e, k):
+    """The expression ``e + k`` for a literal int `k`, folded when `e` is one too."""
+    if isinstance(e, ast.Constant) and isinstance(e.value, int):
+        return ast.Constant(e.value + k)
+    if k == 0:
+        return e
+    return ast.BinOp(e, ast.Add() if k > 0 else ast.Sub(), ast.Constant(abs(k)))
+
+
+def _counts(e):
+    """Whether `e` is taken to be a count, so never negative: a literal that is not, a
+    bare name, attribute, call or subscript (``n``, ``A.size``, ``len(A)``,
+    ``A.shape[0]``), or one of those plus such a literal. Anything computed otherwise,
+    a subtraction above all, may go below zero."""
+    if isinstance(e, ast.Constant):
+        return isinstance(e.value, int) and e.value >= 0
+    if isinstance(e, ast.BinOp):
+        return (
+            isinstance(e.op, ast.Add)
+            and not isinstance(e.left, ast.Constant)
+            and all(_counts(side) for side in (e.left, e.right))
+        )
+    return isinstance(e, (ast.Name, ast.Attribute, ast.Call, ast.Subscript))
+
+
+def _stop(e, k=0):
+    """``e + k`` as a slice stop. Below zero a stop would count from the end where the
+    loop's range is empty, so one that may get there is clamped."""
+    out = _shifted(e, k)
+    if _counts(out):
+        return out
+    if isinstance(out, ast.Constant):
+        raise _Opaque("range ends below zero")
+    return ast.Call(ast.Name("max", ast.Load()), [out, ast.Constant(0)], [])
+
+
+def _end(base, d, whole):
+    """The slice stop at position ``len(base) + d`` of an array.
+
+    `whole` says the array is `base` along that axis, so it ends at ``len(base)`` and
+    the stop may be counted from its end; any other array gets the absolute stop."""
+    if not whole:
+        return _stop(_len(base), d)
+    if d > 0:
+        raise _Opaque("index past the end")
+    return ast.Constant(d) if d else None
+
+
+def _window(lo, stop):
+    """The slice ``[lo:stop]``. A literal `lo` below zero would read from the end,
+    which no slice does."""
+    if isinstance(lo, ast.Constant):
+        if lo.value < 0:
+            raise _Opaque("index below zero wraps")
+        lo = lo if lo.value else None
+    return ast.Slice(lo, stop)
+
+
+def _sliced(array, sl):
+    """`array` cut to slice `sl`, or `array` itself when `sl` is all of it."""
+    if sl.lower is None and sl.upper is None:
+        return array
+    return ast.Subscript(array, sl, ast.Load())
 
 
 def _text(node, width=90):
@@ -253,6 +326,7 @@ class _Vec:
     def __init__(self, scope, src, written):
         self.scope, self.src, self.written = scope, src, written
         self.offsets = set()
+        self.stored = None  # array the loop stores into at the index, if any
         self.dep = False  # depends on an element or the index
 
     def go(self, e, depth=0):
@@ -267,12 +341,9 @@ class _Vec:
                 if src.base is None:
                     raise _Opaque("index as value without an array")
                 self.dep = True
-                n = ast.Call(ast.Name("len", ast.Load()), [_array(src.base)], [])
-                if src.lo == 0 and src.hi == 0:
-                    return _call("arange", n)
-                stop = (
-                    n if src.hi == 0 else ast.BinOp(n, ast.Sub(), ast.Constant(src.hi))
-                )
+                stop = _shifted(_len(src.base), -src.hi)
+                if src.lo == 0:
+                    return _call("arange", stop)
                 return _call("arange", ast.Constant(src.lo), stop)
             if e.id in self.written or sc.kind(e) in (ARRAY, LISTED):
                 raise _Opaque(f"{e.id} is not loop-invariant")
@@ -325,13 +396,15 @@ class _Vec:
         raise _Opaque("attribute")
 
     def subscript(self, e):
-        sc, src = self.scope, self.src
+        sc = self.scope
         if not isinstance(e.value, ast.Name) or e.value.id in self.written:
             raise _Opaque("subscript base")
         base = e.value
         if sc.kind(base) != ARRAY:
             raise _Opaque("subscript of a non-array")
         off = self.index_offset(e.slice)
+        if base.id == self.stored and (off is None or off < 0):
+            raise _Opaque("reads an element an earlier iteration may have stored")
         if off is None:
             # an index that does not involve the loop variable is a loop invariant
             if self.mentions(e.slice) or isinstance(e.slice, ast.Slice):
@@ -339,16 +412,16 @@ class _Vec:
             return e
         self.dep = True
         self.offsets.add(off)
-        lo, stop = src.lo + off, off - src.hi
-        if lo == 0 and stop == 0:
-            return base
-        return ast.Subscript(
-            base,
-            ast.Slice(
-                ast.Constant(lo) if lo else None, ast.Constant(stop) if stop else None
-            ),
-            ast.Load(),
-        )
+        return _sliced(base, self.window(base, off))
+
+    def window(self, array, off=0):
+        """The slice of `array` the loop touches through index ``idx + off``."""
+        src = self.src
+        if src.base is None:
+            raise _Opaque("index without a bounding array")
+        whole = ast.dump(array) == ast.dump(src.base)
+        stop = _end(src.base, off - src.hi, whole)
+        return _window(ast.Constant(src.lo + off), stop)
 
     def mentions(self, node):
         return bool(

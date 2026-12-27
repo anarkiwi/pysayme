@@ -480,7 +480,11 @@ def test_idiom_found_and_rewrite_equals_loop(name):
     want = ns["f"](*values)
     after = found[0].after.split("  #")[0]
     stmt = ast.parse(after).body[0]
-    if isinstance(stmt, ast.Expr):
+    if after.startswith("out.extend("):
+        scope.update(out=[], acc=0)
+        exec(after, scope)  # pylint: disable=exec-used
+        got = scope["out"]
+    elif isinstance(stmt, ast.Expr):
         got = eval(after, scope)  # pylint: disable=eval-used
     else:
         scope.setdefault("acc", 0)
@@ -685,7 +689,8 @@ def test_nested_loops_become_one_broadcast_expression(name):
     names = list(ns["f"].__code__.co_varnames[: len(values)])
     scope = {"np": np, **dict(zip(names, values))}
     want = np.asarray(ns["f"](*values))
-    scope["out"] = np.zeros(want.shape, dtype=want.dtype)
+    appends = found.after.startswith("out.extend(")
+    scope["out"] = [] if appends else np.zeros(want.shape, dtype=want.dtype)
     scope["N"] = (
         len(values[0]) if hasattr(values[0], "__len__") else 0
     )  # DFT: `N = len(x)`
@@ -878,7 +883,7 @@ def test_cli_vectorize(naive_project, capsys):
     cfg = str(naive_project / "pyproject.toml")
     assert main(["vectorize", "--config", cfg]) == 1
     out = capsys.readouterr().out
-    assert "src/fast.py:5 slow REDUCE" in out and "np.dot(x, y)" in out
+    assert "src/fast.py:5 slow REDUCE" in out and "np.dot(x, y[:len(x)])" in out
     assert "slow_energy" not in out and "[tool.pysayme.allow]" in out
     assert main(["vectorize", "--config", cfg, "--all"]) == 1
     assert "slow_energy" in capsys.readouterr().out
