@@ -1,5 +1,7 @@
 """The gate end to end on the fixture project, and the command line."""
 
+import dataclasses
+
 import pytest
 
 from conftest import KEYS, UNRELATED
@@ -227,6 +229,17 @@ def test_problems_keep_notices():
     )
     assert res.narrowing == ['ignore-dists "py65"']
     assert 'ignore-dists "py65"' in str(res.problems())
+
+
+def test_redundant_ignores_are_a_notice_that_strict_reasons_fails():
+    cfg = Config(ignore_dists={"pytest": "runner"}, redundant=["pytest"])
+    res = check(cfg, {})
+    assert res.redundant == ['ignore-dists "pytest"'] and res.ok
+    assert "pysayme already leaves these out" in res.notices()
+    assert "(fails with strict-reasons = true)" in res.notices()
+    strict = check(dataclasses.replace(cfg, strict_reasons=True), {})
+    assert not strict.ok and "strict-reasons" not in strict.notices()
+    assert not check(Config(strict_reasons=True), {}).redundant
 
 
 def traced_call(func, scope, inputs, tag="", params=""):

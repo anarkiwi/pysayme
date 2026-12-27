@@ -335,3 +335,16 @@ def test_unchecked_groups_by_highest_unchecked_directory(tmp_path, monkeypatch):
     got = sources.unchecked(["src/pkg"], base, ["gen/*"])
     assert got == [("src/other/", 2), ("top.py", 1)]
     assert not sources.unchecked(["."], base)
+
+
+def test_stdlib_files():
+    entries = sources.dist_files(sources.STDLIB)
+    found = {rel: mod for _, rel, mod in entries}
+    assert found["stdlib/textwrap.py"] == "textwrap"
+    assert found["stdlib/json/decoder.py"] == "json.decoder"
+    assert found["stdlib/json/__init__.py"] == "json"
+    tops = {mod.split(".", 1)[0] for mod in found.values()}
+    assert not tops & {"this", "antigravity", "idlelib", "test", "tkinter"}
+    assert not any("site-packages" in rel or "/test/" in rel for rel in found)
+    assert all(path.is_file() and path.suffix == ".py" for path, _, _ in entries)
+    assert sources.canonical(sources.STDLIB) == "stdlib"

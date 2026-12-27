@@ -1,0 +1,30 @@
+name: Cross-repository duplicates
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  org:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv sync
+      - run: uv run pysayme org "${{ github.repository_owner }}" --top 40 --report shared.json
+      - run: >
+          jq -r '"\(.groups | length) shared bodies across \(.repositories) repositories"'
+          shared.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: shared-bodies
+          path: shared.json

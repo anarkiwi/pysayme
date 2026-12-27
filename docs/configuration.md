@@ -12,10 +12,11 @@ override them for one run. [workflow.md](workflow.md) says which checks to turn 
 | `requirements` | | requirements file(s) to take `dists` from |
 | `extra-dists` | `[]` | add to the discovered `dists` |
 | `ignore-dists` | `{}` | remove from the discovered `dists`: `{"dist" = "reason"}` (a list is accepted, with a notice per entry) |
+| `stdlib` | `false` | also match against the standard library's Python source, by shape and by constant; behaviour mode never calls it (`check --stdlib`) |
 | `tool-dists` | pytest, black, pylint, build, ... | `fnmatch` patterns of tooling distributions not indexed unless runtime dependencies |
 | `test-paths` | `tests/*`, `test_*.py`, `tools/*`, ... | `fnmatch` globs of test and tool code, matched against every distribution |
 | `exclude` | `{}` | project paths to skip: `{"glob" = "reason"}` (a list is accepted, with a notice per entry) |
-| `strict-reasons` | `false` | fail on `exclude` and `ignore-dists` entries without a reason |
+| `strict-reasons` | `false` | fail on `exclude` and `ignore-dists` entries without a reason, and on `ignore-dists` entries that drop nothing |
 | `strict-roots` | `false` | fail on tracked `.py` files no root covers and no `exclude` names |
 | `allow` | `{}` | `"path:qualname -> module:qualname"` (or `-> path:qualname`) keys mapped to a reason, or to `{reason, claim, until}` |
 | `jobs` | the CPUs this process may use: affinity, capped by a cgroup quota (under xdist, CPUs / workers) | worker processes and join threads |
@@ -87,6 +88,7 @@ project roots as arguments (default `roots`), and these overrides:
 | `--no-cache` | `cache = false` | `check` |
 | `--no-self` | `self = false` | `check` |
 | `--behaviour`, `--vectorize`, `--trace` | `behaviour`, `vectorize`, `trace` | `check` |
+| `--stdlib` | `stdlib = true` | `check` |
 | `--likely` | `vectorize-confidence = "likely"` | `vectorize` |
 | `--min-trip N` | `vectorize-min-trip` | `vectorize`, `advise` |
 | `--all` | prints allowlisted findings too | `check`, `vectorize` |

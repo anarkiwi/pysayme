@@ -48,7 +48,20 @@ pytest -n auto
 The item runs once under pytest-xdist, with one worker's share of CPUs and memory.
 Dependency indexes are cached in `$PYSAYME_CACHE`, else `$XDG_CACHE_HOME/pysayme`, else
 `~/.cache/pysayme`. Keep that directory between CI runs so that only changed dependencies
-are reindexed.
+are reindexed. On GitHub Actions, before the step that runs the gate:
+
+```yaml
+- uses: actions/cache@v6
+  with:
+    path: ~/.cache/pysayme
+    key: pysayme-${{ runner.os }}-${{ hashFiles('pyproject.toml', 'uv.lock') }}
+    restore-keys: pysayme-${{ runner.os }}-
+```
+
+An index is keyed by its distribution's files, so a restored directory that is out of
+date costs only the changed distributions. A gate run by `docker run` needs the
+directory mounted from the runner (`-v "$HOME/.cache/pysayme:/root/.cache/pysayme"`)
+for the same step to cache it.
 
 ### A trace job
 
@@ -107,6 +120,17 @@ files hold no arrays or probes facts. `gate.check_facts` is the same judgement a
 
 The probes backend forks each test once for every change it makes, so collect its facts on
 a schedule.
+
+### A cross-repository survey
+
+`pysayme org OWNER` reads every repository's default branch through the GitHub CLI and
+imports nothing, so a scheduled job can run it and keep the report as an artifact. Its
+group count is the number to watch
+([duplicates/organization.md](duplicates/organization.md)):
+
+```
+pysayme org OWNER --report shared.json
+```
 
 ## Interactive tools
 

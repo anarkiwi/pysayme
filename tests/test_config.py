@@ -328,3 +328,38 @@ def test_trace_keys(tmp_path):
     pyproject(tmp_path, "[tool.pysayme]\ntrace-outptu = 'x'\n")
     with pytest.raises(ValueError, match="trace-outptu"):
         load_config(path, discover=False)
+
+
+@pytest.mark.parametrize(
+    "table, project, want",
+    [
+        ({"ignore-dists": {"pytest": "r", "PySayMe": "r", "numpy": "r"}}, {}, 2),
+        ({"ignore-dists": ["pytest-cov", "black"], "tool-dists": ["black"]}, {}, 1),
+        ({"ignore-dists": ["pytest"], "dists": ["pytest"]}, {}, 0),
+        ({"ignore-dists": ["pytest"]}, {"dependencies": ["pytest>=8"]}, 0),
+        ({}, {}, 0),
+    ],
+)
+def test_redundant_ignores(table, project, want):
+    got = config.redundant_ignores(table, project)
+    assert len(got) == want and "numpy" not in got
+
+
+@pytest.mark.usefixtures("site")
+def test_stdlib_joins_dists_and_runtime(tmp_path):
+    text = """
+        [project]
+        dependencies = ["fakelib"]
+        [tool.pysayme]
+        stdlib = true
+        ignore-dists = {pylint = "linter"}
+        """
+    cfg = load_config(pyproject(tmp_path, text))
+    assert cfg.dists == ["fakelib", "stdlib"] == cfg.runtime
+    assert cfg.redundant == ["pylint"]
+    assert "stdlib" in cfg.package_scope(set(), {})
+    off = load_config(pyproject(tmp_path, text.replace("stdlib = true", "")))
+    assert off.dists == ["fakelib"] and not off.stdlib
+    listed = pyproject(tmp_path, '[tool.pysayme]\ndists = ["fakelib"]\n')
+    assert load_config(listed, stdlib=True).dists == ["fakelib", "stdlib"]
+    assert load_config(listed, stdlib=True).runtime is None
