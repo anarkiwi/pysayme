@@ -72,3 +72,13 @@ jobs:
       - run: uv build
       - run: uvx twine check --strict dist/*
       - run: uvx --from dist/*.whl pysayme --version
+
+  ci:
+    if: always()
+    needs: [lint, test, arrays, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
