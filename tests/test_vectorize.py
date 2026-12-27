@@ -1,16 +1,15 @@
 """Vectorize mode: loops numpy should replace, the rewrites it proposes, and the gate."""
 
 # pylint: disable=redefined-outer-name,use-implicit-booleaness-not-comparison
-import ast
 import textwrap
 
 import numpy as np
 import pytest
 
+from vecrun import HEAD, both, same, scan
+
 from pysayme import Config, check, load_config, report, vectorize
 from pysayme.cli import main
-
-HEAD = "import math, cmath\nimport numpy as np\n"
 
 # (name, source, idiom, numpy target, args) -- each rewrite is run against its loop.
 CASES = {
@@ -463,41 +462,12 @@ QUIET = {
 }
 
 
-def scan(source, **kw):
-    return vectorize.scan(HEAD + textwrap.dedent(source), "m.py", Config(**kw))
-
-
 @pytest.mark.parametrize("name", CASES)
 def test_idiom_found_and_rewrite_equals_loop(name):
     source, idiom, target, args = CASES[name]
-    found = scan(source)
+    found, want, got = both(source, lambda: args(np.random.default_rng(0)))
     assert [(f.idiom, f.target) for f in found] == [(idiom, target)]
-    ns = {}
-    exec(HEAD + textwrap.dedent(source), ns)  # pylint: disable=exec-used
-    values = args(np.random.default_rng(0))
-    names = list(ns["f"].__code__.co_varnames[: len(values)])
-    scope = {"np": np, **dict(zip(names, values))}
-    want = ns["f"](*values)
-    after = found[0].after.split("  #")[0]
-    stmt = ast.parse(after).body[0]
-    if after.startswith("out.extend("):
-        scope.update(out=[], acc=0)
-        exec(after, scope)  # pylint: disable=exec-used
-        got = scope["out"]
-    elif isinstance(stmt, ast.Expr):
-        got = eval(after, scope)  # pylint: disable=eval-used
-    else:
-        scope.setdefault("acc", 0)
-        scope.setdefault("n", 0)
-        first = values[0]
-        scope["out"] = np.zeros(len(first), dtype=first.dtype)
-        scope["out"][0] = first[0]
-        exec(after, scope)  # pylint: disable=exec-used
-        tgt = stmt.target if isinstance(stmt, ast.AugAssign) else stmt.targets[0]
-        got = scope[tgt.id] if isinstance(tgt, ast.Name) else scope[tgt.value.id]
-    np.testing.assert_allclose(
-        np.asarray(got, dtype=complex), np.asarray(want, dtype=complex)
-    )
+    same(got, want)
 
 
 @pytest.mark.parametrize("name", QUIET)
@@ -680,24 +650,10 @@ NESTS = {
 @pytest.mark.parametrize("name", NESTS)
 def test_nested_loops_become_one_broadcast_expression(name):
     source, target, args = NESTS[name]
-    (found,) = scan(source)
-    assert (found.idiom, found.target) == ("OUTER", target)
-    assert "builds an array of shape" in found.after
-    ns = {}
-    exec(HEAD + textwrap.dedent(source), ns)  # pylint: disable=exec-used
-    values = args(np.random.default_rng(1))
-    names = list(ns["f"].__code__.co_varnames[: len(values)])
-    scope = {"np": np, **dict(zip(names, values))}
-    want = np.asarray(ns["f"](*values))
-    appends = found.after.startswith("out.extend(")
-    scope["out"] = [] if appends else np.zeros(want.shape, dtype=want.dtype)
-    scope["N"] = (
-        len(values[0]) if hasattr(values[0], "__len__") else 0
-    )  # DFT: `N = len(x)`
-    if "m" in scope:  # the reduction forms read the array's shape, as the loop did
-        scope["m"] = values[0]
-    exec(found.after.split("  #")[0], scope)  # pylint: disable=exec-used
-    np.testing.assert_allclose(scope["out"], want)
+    found, want, got = both(source, lambda: args(np.random.default_rng(1)))
+    assert [(f.idiom, f.target) for f in found] == [("OUTER", target)]
+    assert "builds an array of shape" in found[0].after
+    same(got, want)
 
 
 def test_triangular_and_dependent_nests_are_left_alone():
@@ -780,7 +736,9 @@ def test_helper_is_inlined_one_level():
         def f(x: np.ndarray):
             return np.array([gain(v) for v in x])
         """)
-    assert [(f.idiom, f.after) for f in found] == [("MAP", "np.sqrt(x * x + 1.0)")]
+    assert [(f.idiom, f.after) for f in found] == [
+        ("MAP", "np.sqrt(np.asarray(x * x + 1.0, float))")
+    ]
 
 
 @pytest.mark.parametrize(

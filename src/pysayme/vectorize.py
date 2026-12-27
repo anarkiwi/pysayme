@@ -22,7 +22,7 @@ from collections import defaultdict
 from fnmatch import fnmatch
 from functools import partial
 
-from . import vecnest
+from . import veclive, vecnest
 from .extract import import_map
 from .vecexpr import (
     ARRAY,
@@ -33,6 +33,7 @@ from .vecexpr import (
     COLLECTORS,
     DEMOTED,
     Finding,
+    FRESH,
     GROWERS,
     LIKELY,
     NUMBA,
@@ -52,6 +53,8 @@ from .vecexpr import (
     _call,
     _dotted,
     _is_array_annotation,
+    _len,
+    _names,
     _np,
     _offset,
     _own,
@@ -61,24 +64,88 @@ from .vecexpr import (
 )
 
 
-class _Scope:
+class _Scope(veclive.Bindings):
     """Provenance and loop recognition for one function (or module body)."""
 
     def __init__(self, aliases, helpers, cfg, params=(), body=()):
         self.al, self.helpers, self.cfg = aliases, helpers, cfg
         self.env, self.lens, self.small = {}, {}, set()
         self.roots = tuple(cfg.array_libs)
-        self.params = list(params)
-        self.body = list(body)
+        super().__init__(params, body)
+        self.like = False  # an `ArrayLike` parameter is taken to be an array
+        self.settle()
+
+    def settle(self):
+        """Give each name its kind; three passes settle names defined from each
+        other."""
         for _ in range(3):
             self._pass()
 
     @classmethod
-    def of(cls, fn, aliases, helpers, cfg):
-        """The scope of def `fn`'s body, its parameters typed by their annotations."""
+    def of(cls, fn, aliases, helpers, cfg, like=False):
+        """The scope of def `fn`'s body, its parameters typed by their annotations;
+        `like` takes an `ArrayLike` parameter to be an array, not possibly a list."""
         a = fn.args
-        return cls(
-            aliases, helpers, cfg, a.posonlyargs + a.args + a.kwonlyargs, fn.body
+        sc = cls(aliases, helpers, cfg, a.posonlyargs + a.args + a.kwonlyargs, fn.body)
+        sc.local, sc.like = True, like
+        if like:
+            sc.settle()
+        return sc
+
+    # -- bindings -----------------------------------------------------------------
+    def counted(self, name):
+        """Whether `name` only ever holds the length of an array."""
+        return self.single(name) and name in self.lens
+
+    def _is_list(self, e):
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Mult):
+            return any(isinstance(side, ast.List) for side in (e.left, e.right))
+        if isinstance(e, ast.Call):
+            return self.res(e.func) in ("list", "sorted") or (
+                isinstance(e.func, ast.Attribute) and e.func.attr == "tolist"
+            )
+        return isinstance(e, (ast.List, ast.ListComp))
+
+    def _is_fresh(self, e):
+        """Whether `e` makes a new list or array, sharing no memory with another."""
+        if self._is_list(e):
+            return True
+        if isinstance(e, ast.Call):
+            if any(k.arg in (None, "copy", "out") for k in e.keywords):
+                return False
+            full = self.res(e.func) or ""
+            head, _, last = full.rpartition(".")
+            return (head.split(".")[0] == "numpy" and last in FRESH) or (
+                isinstance(e.func, ast.Attribute) and e.func.attr == "copy"
+            )
+        return (
+            isinstance(e, (ast.BinOp, ast.UnaryOp, ast.Compare))
+            and self.kind(e) == ARRAY
+        )
+
+    def storable(self, name):
+        """Whether ``name[lo:stop] = array`` stores what ``name[i] = element`` does
+        over the same positions: `name` is an array or a list."""
+        node = ast.Name(name, ast.Load())
+        return self.kind(node) in ARRAYISH or self.made(name, self._is_list)
+
+    def apart(self, out, reads):
+        """Whether storing into `out` cannot change what the arrays named in `reads`
+        hold. An array made in this scope overlaps nothing older than it, and two
+        parameters are their caller's to keep apart; a view taken here may overlap."""
+        others = {
+            n for n in reads - {out} if self.kind(ast.Name(n, ast.Load())) in ARRAYISH
+        }
+        if not others or self.made(out, self._is_fresh):
+            return True
+        params = {p.arg for p in self.params}
+        return (
+            out in params
+            and self.once(out)
+            and all(
+                self.made(n, self._is_fresh) or (n in params and self.once(n))
+                for n in others
+            )
         )
 
     # -- names --------------------------------------------------------------------
@@ -139,7 +206,9 @@ class _Scope:
     def _pass(self):
         sets = defaultdict(set)
         for p in self.params:
-            if p.annotation is not None and _is_array_annotation(p.annotation):
+            if p.annotation is not None and _is_array_annotation(
+                p.annotation, self.like
+            ):
                 sets[p.arg].add(ARRAY)
         lens, small = {}, set()
         for n in _own(self.body):
@@ -206,8 +275,16 @@ class _Scope:
         arr = self.length_of(e)
         if arr is not None:
             return arr, 0
-        if isinstance(e, ast.Name) and e.id in self.lens:
-            return self.lens[e.id], 0
+        if isinstance(e, ast.Name) and self.counted(e.id):
+            arr = self.lens[e.id]
+            if (
+                isinstance(arr, ast.Name)
+                and self.once(arr.id)
+                and self.kind(arr) == ARRAY
+                and not self.resized(arr.id)
+            ):
+                return arr, 0
+            return None, 0
         if (
             isinstance(e, ast.BinOp)
             and isinstance(e.op, ast.Sub)
@@ -218,12 +295,21 @@ class _Scope:
                 return arr, off + e.right.value
         return None, 0
 
+    def resized(self, name):
+        return any(
+            isinstance(n, ast.Attribute)
+            and n.attr == "resize"
+            and isinstance(n.value, ast.Name)
+            and n.value.id == name
+            for n in _own(self.body)
+        )
+
     # -- loops --------------------------------------------------------------------
     def source(self, it, target, check_small=True):
         src = self._source(it, target)
         if src is None or not check_small:
             return src
-        arrays = list(src.elems.values()) + ([src.base] if src.base is not None else [])
+        arrays = list(src.elems.values()) + [root for root, _ in src.bounds]
         if any(
             isinstance(_array(a), ast.Name) and _array(a).id in self.small
             for a in arrays
@@ -235,6 +321,10 @@ class _Scope:
         if isinstance(it, ast.Call):
             full = self.res(it.func)
             args = it.args
+            if full == "zip" and len(args) >= 2:
+                return self._zip(it, target)
+            if full in ("enumerate", "range") and it.keywords:
+                return None
             if (
                 full == "enumerate"
                 and len(args) == 1
@@ -246,23 +336,7 @@ class _Scope:
                     and all(isinstance(t, ast.Name) for t in target.elts)
                 ):
                     i, v = target.elts
-                    return Src(i.id, {v.id: args[0]}, _array(args[0]))
-                return None
-            if (
-                full == "zip"
-                and len(args) >= 2
-                and any(self.kind(a) == ARRAY for a in args)
-            ):
-                ok = all(self.kind(_array(a)) in ARRAYISH for a in args)
-                if (
-                    ok
-                    and isinstance(target, ast.Tuple)
-                    and len(target.elts) == len(args)
-                ):
-                    if all(isinstance(t, ast.Name) for t in target.elts):
-                        return Src(
-                            None, {t.id: a for t, a in zip(target.elts, args)}, None
-                        )
+                    return Src(i.id, {v.id: args[0]}, ((_array(args[0]), 0),))
                 return None
             if full == "range" and 1 <= len(args) <= 2 and isinstance(target, ast.Name):
                 lo = 0
@@ -276,14 +350,70 @@ class _Scope:
                 stop = args[-1]
                 arr, hi = self.bound(stop)
                 if arr is not None and self.kind(arr) in ARRAYISH:
-                    return Src(target.id, {}, _array(arr), lo, hi)
+                    return Src(target.id, {}, ((_array(arr), hi),), lo)
                 if isinstance(stop, ast.Constant) and isinstance(stop.value, int):
                     if stop.value - lo < self.cfg.vectorize_min_trip:
                         return None
-                return Src(target.id, {}, None, lo, 0)
+                return Src(target.id, {}, (), lo)
         if self.kind(_array(it)) in ARRAYISH and isinstance(target, ast.Name):
-            return Src(None, {target.id: it}, None)
+            return Src(None, {target.id: it})
         return None
+
+    def _zip(self, it, target):
+        """The `Src` of ``zip(A, B, ...)``, which stops with its shortest operand.
+        Operands cut from one array (``A``, ``A[1:]``, ``A[:-1]``) bound the loop
+        together, by the most any of them leaves out. ``strict=True`` raises unless
+        the operands are equally long, so there nothing is cut."""
+        args = it.args
+        strict = False
+        for k in it.keywords:
+            if k.arg != "strict" or not isinstance(k.value, ast.Constant):
+                return None
+            strict = bool(k.value.value)
+        if not (
+            any(self.kind(a) == ARRAY for a in args)
+            and all(self.kind(_array(a)) in ARRAYISH for a in args)
+            and isinstance(target, ast.Tuple)
+            and len(target.elts) == len(args)
+            and all(isinstance(t, ast.Name) for t in target.elts)
+        ):
+            return None
+        names = [t.id for t in target.elts]
+        elems = dict(zip(names, args))
+        if strict:
+            return Src(None, elems)
+        spans = [self._span(_array(a)) for a in args]
+        short = {}
+        for root, k, h in spans:
+            key = ast.dump(root)
+            short[key] = (root, max(k + h, short.get(key, (root, 0))[1]))
+        starts = {name: (root, k) for name, (root, k, _) in zip(names, spans)}
+        return Src(None, elems, tuple(short.values()), 0, starts)
+
+    def _span(self, e):
+        """``(A, k, h)`` when `e` is ``A[k:]``, ``A[:-h]`` or ``A[k:-h]`` of an array
+        name with literal bounds, the elements `e` leaves out at each end; else
+        ``(e, 0, 0)``."""
+        if (
+            isinstance(e, ast.Subscript)
+            and isinstance(e.slice, ast.Slice)
+            and e.slice.step is None
+            and isinstance(e.value, ast.Name)
+            and self.kind(e.value) == ARRAY
+        ):
+            ends = []
+            for part, sign in ((e.slice.lower, 1), (e.slice.upper, -1)):
+                if part is None:
+                    ends.append(0)
+                    continue
+                if isinstance(part, ast.UnaryOp) and isinstance(part.op, ast.USub):
+                    part, sign = part.operand, -sign
+                if not (isinstance(part, ast.Constant) and isinstance(part.value, int)):
+                    return e, 0, 0
+                ends.append(sign * part.value)
+            if ends[0] >= 0 and ends[1] >= 0 and (ends[1] or e.slice.upper is None):
+                return e.value, ends[0], ends[1]
+        return e, 0, 0
 
 
 class _Finder:
@@ -292,7 +422,7 @@ class _Finder:
     def __init__(self, scope, rel, qualname):
         self.sc, self.rel, self.qual = scope, rel, qualname
         self.out = []
-        self.seen = set()
+        self.node = None  # the statement loop being matched
 
     def add(self, node, idiom, target, after, tier=PROVED, source=None):
         src = source if source is not None else _text(node)
@@ -350,7 +480,7 @@ class _Finder:
         done.add(id(c))
         v = _Vec(sc, src, set())
         try:
-            masks = [v.go(t) for t in g.ifs]
+            masks = [v.mask(t) for t in g.ifs]
             mask = None
             for m in masks:
                 mask = m if mask is None else ast.BinOp(mask, ast.BitAnd(), m)
@@ -372,7 +502,7 @@ class _Finder:
                     self.add(whole, "SELECT", "flatnonzero", ast.unparse(pick))
                 return
             e = v.go(c.elt)
-            if not v.dep:
+            if not v.varies(e):
                 return
         except _Opaque as o:
             if o.why == "call-scalar" and any(
@@ -413,25 +543,24 @@ class _Finder:
                 return
             self.add(whole, idiom, target, after)
         elif consumer == "sum":
-            self.reduce(whole, "sum", pick, e, mask)
+            self.add(whole, "REDUCE", *self.total(v, e, mask))
         elif consumer in ("min", "max", "any", "all"):
             self.add(whole, "REDUCE", consumer, ast.unparse(_call(consumer, pick)))
 
-    def reduce(self, node, op, pick, e, mask):
+    @staticmethod
+    def total(v, e, mask=None):
+        """``(numpy callable, text)`` of the sum of translated `e`, where `mask`
+        holds if given: a dot product when `e` is a product of two arrays."""
         if (
-            op == "sum"
-            and mask is None
+            mask is None
             and isinstance(e, ast.BinOp)
             and isinstance(e.op, ast.Mult)
+            and v.varies(e.left)
+            and v.varies(e.right)
         ):
-            if not isinstance(e.left, ast.Constant) and not isinstance(
-                e.right, ast.Constant
-            ):
-                self.add(
-                    node, "REDUCE", "dot", ast.unparse(_call("dot", e.left, e.right))
-                )
-                return
-        self.add(node, "REDUCE", op, ast.unparse(_call(op, pick)))
+            return "dot", ast.unparse(_call("dot", e.left, e.right))
+        pick = e if mask is None else ast.Subscript(e, mask, ast.Load())
+        return "sum", ast.unparse(_call("sum", pick))
 
     # -- statement loops --------------------------------------------------------------
     def loop(self, node, done):
@@ -451,10 +580,20 @@ class _Finder:
         ):
             return self.outer(body, done)
         v = _Vec(sc, src, _stores(body))
+        self.node = node
         try:
-            return self.match(body, src, v)
+            found = self.match(body, src, v)
         except _Opaque:
             return None
+        if found is None or not all(sc.dead(node, n) for n in _names(node.target)):
+            return None
+        if v.stored and not sc.apart(v.stored, v.reads):
+            return None
+        return found
+
+    def live(self, name):
+        """Whether the loop being matched must leave accumulator `name` as it does."""
+        return not self.sc.dead(self.node, name, exported=True)
 
     def outer(self, body, done):
         inner = [s for s in body if isinstance(s, ast.For)]
@@ -499,6 +638,8 @@ class _Finder:
             return ap[0], partial(_EXTEND, ap[0]), ap[1]
         st = self.stored(s, src.idx) if src.idx else None
         if st:
+            if not self.sc.storable(st[0]):
+                raise _Opaque("stores into what may not take a slice")
             v.stored = st[0]
             out = ast.Name(st[0], ast.Load())
             where = ast.Subscript(out, v.window(out), ast.Load())
@@ -540,18 +681,20 @@ class _Finder:
             if not v.dep:
                 return None
             op = REDUCE_OPS[type(s.op)]
-            if op == "sum" and isinstance(e, ast.BinOp) and isinstance(e.op, ast.Mult):
-                return (
-                    "REDUCE",
-                    "dot",
-                    f"{s.target.id} += {ast.unparse(_call('dot', e.left, e.right))}",
-                )
+            if op == "sum":
+                op, text = self.total(v, e)
+                return "REDUCE", op, f"{s.target.id} += {text}"
             fn = (
                 _call(op, e)
-                if op in ("sum", "prod")
+                if op == "prod"
                 else ast.Call(ast.Attribute(_np(op), "reduce", ast.Load()), [e], [])
             )
-            return "REDUCE", op, ast.unparse(ast.AugAssign(s.target, s.op, fn))
+            after = ast.unparse(ast.AugAssign(s.target, s.op, fn))
+            if isinstance(s.op, ast.BitAnd):
+                # of no elements the reduction is all ones of the dtype, which for
+                # bool is 1 and clears the accumulator's other bits
+                after = f"if {ast.unparse(_len(e))}: {after}"
+            return "REDUCE", op, after
         if isinstance(s, ast.If) and not s.orelse and len(s.body) in (1, 2):
             return self.guarded(s, src, v)
         return None
@@ -564,24 +707,26 @@ class _Finder:
             and type(a.op) in SCANS
         ):
             return None
+        acc = a.target.id
         out = self.into(b, src, v)
-        if not out or not (isinstance(out[2], ast.Name) and out[2].id == a.target.id):
+        if not out or not (isinstance(out[2], ast.Name) and out[2].id == acc):
             return None
-        v.written.discard(a.target.id)
-        v.written.discard(out[0])
         e = v.go(a.value)
         if not v.dep:
             return None
         fn, join = SCANS[type(a.op)]
-        return (
-            "SCAN",
-            fn,
-            out[1](f"{a.target.id} {join} {ast.unparse(_call(fn, e))}"),
-        )
+        after = out[1](f"{acc} {join} {ast.unparse(_call(fn, e))}")
+        if self.live(acc):
+            if out[0] in v.reads:
+                raise _Opaque("the store changes what the accumulator's total reads")
+            total = _call(REDUCE_OPS[type(a.op)], e)
+            after += f"; {acc} {join}= {ast.unparse(total)}"
+        return "SCAN", fn, after
 
     def scan_recurrence(self, name, put, expr, src, v):
         """``name[i] = name[i - 1] + e`` as a running sum (or product) seeded by the
-        element before the first one written, stored by `put`."""
+        element before the first one written, stored by `put`. The seed is a slice,
+        which is empty where the loop's range is."""
         if not (isinstance(expr, ast.BinOp) and type(expr.op) in SCANS):
             return None
         for prev, rest in ((expr.left, expr.right), (expr.right, expr.left)):
@@ -594,7 +739,9 @@ class _Finder:
                     v.written.discard(name)
                     e = v.go(rest)
                     fn, join = SCANS[type(expr.op)]
-                    seed = f"{name}[{src.lo - 1}]"
+                    seed = (
+                        f"{name}[{src.lo - 1}:{src.lo}]" if src.lo else f"{name}[-1:]"
+                    )
                     return "SCAN", fn, put(f"{seed} {join} {ast.unparse(_call(fn, e))}")
         return None
 
@@ -604,13 +751,15 @@ class _Finder:
             t = inner[0]
             ap = _appended(t)
             if ap:
-                m = v.go(s.test)
+                m = v.mask(s.test)
                 out, expr = ap
                 if isinstance(expr, ast.Name) and expr.id == src.idx:
                     pick = ast.unparse(_call("flatnonzero", m))
                     shift = f" + {src.lo}" if src.lo else ""
                     return "SELECT", "flatnonzero", _EXTEND(out, pick + shift)
                 e = v.go(expr)
+                if not v.varies(e):
+                    raise _Opaque("appends one value, not an element")
                 pick = ast.unparse(ast.Subscript(e, m, ast.Load()))
                 return "SELECT", "compress", _EXTEND(out, pick)
             if (
@@ -618,23 +767,25 @@ class _Finder:
                 and isinstance(t.target, ast.Name)
                 and isinstance(t.op, ast.Add)
             ):
-                m = v.go(s.test)
-                if isinstance(t.value, ast.Constant):
-                    return (
-                        "REDUCE",
-                        "count_nonzero",
-                        f"{t.target.id} += {ast.unparse(_call('count_nonzero', m))}",
-                    )
+                m = v.mask(s.test)
                 e = v.go(t.value)
+                if v.varies(e):
+                    return "REDUCE", "sum", f"{t.target.id} += {self.total(v, e, m)[1]}"
+                count = _call("count_nonzero", m)
+                if not (isinstance(e, ast.Constant) and e.value == 1):
+                    count = ast.BinOp(e, ast.Mult(), count)
                 return (
                     "REDUCE",
-                    "sum",
-                    f"{t.target.id} += "
-                    + ast.unparse(_call("sum", ast.Subscript(e, m, ast.Load()))),
+                    "count_nonzero",
+                    f"{t.target.id} += {ast.unparse(count)}",
                 )
         return self.argext(s, src, v)
 
     def argext(self, s, src, v):
+        """A running extreme, ``if x > best: best = x`` with or without ``pos = i``,
+        as one test and the assignments of its last update. The loop updates when an
+        element beats `best`, never on a NaN, and to the first of equal extremes
+        under a strict comparison, else the last."""
         t = s.test
         if not (
             isinstance(t, ast.Compare)
@@ -671,11 +822,25 @@ class _Finder:
         ]
         if len(assigns) != 1 + len(pos) or len(pos) > 1:
             return None
-        fn = "argmax" if isinstance(op, (ast.Gt, ast.GtE)) else "argmin"
+        ext = "max" if isinstance(op, (ast.Gt, ast.GtE)) else "min"
         e = v.go(x)
-        who = pos[0] if pos else "i"
-        shift = f"{src.lo} + " if src.lo else ""
-        return "ARGEXT", fn, f"{who} = {shift}int({ast.unparse(_call(fn, e))})"
+        if not v.varies(e):
+            return None
+        hit = ast.Compare(e, [op], [ast.Name(best, ast.Load())])
+        sets = []
+        if pos:
+            where = f"int({ast.unparse(_call(f'nanarg{ext}', e))})"
+            if isinstance(op, (ast.GtE, ast.LtE)):
+                back = ast.Subscript(e, ast.Slice(None, None, ast.Constant(-1)))
+                where = f"int({ast.unparse(_call(f'nanarg{ext}', back))})"
+                where = f"{ast.unparse(_len(e))} - 1 - {where}"
+            sets.append(f"{pos[0]} = {f'{src.lo} + ' if src.lo else ''}{where}")
+        sets.append(f"{best} = {ast.unparse(_call(f'nan{ext}', e))}")
+        return (
+            "ARGEXT",
+            f"arg{ext}",
+            f"if {ast.unparse(_call('any', hit))}: {'; '.join(sets)}",
+        )
 
     def grow(self, loop):
         if isinstance(loop, ast.For):

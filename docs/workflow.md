@@ -153,6 +153,7 @@ pysayme org OWNER --report shared.json
 | Tool | Shows |
 |---|---|
 | `tools/explain_pair.py "a.py:f -> b.py:g"` | why the self-join keeps or drops a pair: sizes, Jaccard, calls between the sides, the shared-callee cut |
+| `tools/vectorize_forms.py FILE [--apply]` | a module's vectorize findings with no project or allowlist, or the module with each loop replaced by its numpy form |
 | `tools/explain_behaviour.py "a.py:f -> module:g"` | why behaviour mode keeps or drops a function: each probe's inputs, both outputs, whether their digests agree |
 | `tools/corpus_pair.py DEST BASE path.py:qualname ...` | copies functions out of a checkout into the judged-pair corpus (`tests/corpus`), each under its qualified name |
 
