@@ -183,13 +183,61 @@ it ran before. What a task yields must be the same from run to run:
   child's verdict stands;
 - a reused child already over its budget is replaced before it is given a task.
 
-A spawned child is handed its parent's `multiprocessing` resource tracker. It gives
-that up before its first task, and one of its own starts when its code first needs
-one (a `multiprocessing.Lock`, queue or pool under the `spawn` start method is a
-named semaphore, registered with a tracker). The parent's tracker therefore never
-hears of what a child creates, and a callable that writes to a descriptor it was
-never given cannot reach it. A child that is killed leaves its semaphores to its own
-tracker, which unlinks them and exits when the child's end of its pipe closes.
+### What a child holds and what the parent trusts
+
+A probed callable runs inside its child with everything the child's interpreter
+holds, so the parent treats what a child sends as untrusted input and the child
+keeps as little as it can.
+
+Before its first task a child closes every descriptor but its result socket and
+puts stdio on `/dev/null`. That removes what `multiprocessing` hands a spawned
+child or opens in it:
+
+| descriptor | what it was | after |
+| --- | --- | --- |
+| 0, 1, 2 | the parent's stdio | `/dev/null` |
+| result socket | one end of a socket pair: tasks in, answers out | kept |
+| resource tracker pipe | the parent's tracker | closed; the child's own tracker starts when its code first needs one (a `multiprocessing.Lock`, queue or pool under `spawn` is a named semaphore, registered with a tracker) |
+| sentinel pipe, write end | readable in the parent when the child exits | closed |
+| sentinel pipe, read end | tells the child its parent is gone | closed |
+| `multiprocessing`'s stdin | a second `/dev/null` | closed; `sys.stdin` reads descriptor 0 |
+| anything else inherited | | closed |
+
+`multiprocessing` starts a spawned child with only the descriptors it passes, so
+the parent's other files and sockets never reach it. The parent's tracker never
+hears of what a child creates, and a child that is killed leaves its semaphores to
+its own tracker, which unlinks them and exits when the child's end of its pipe
+closes. Because the sentinel says nothing once the child has closed or written to
+it, the parent waits for a child to leave on a pidfd, which only the process's
+exit makes readable.
+
+The result socket cannot be taken from the callable: it runs in the process that
+must answer, and whatever that process knows (a descriptor number, a token) the
+callable can read too. So the parent bounds what the socket can do to it instead:
+
+- Reads and writes on the parent's end never block. A task and its answer are
+  each a 4-byte length and a body, and the whole exchange (writing the task,
+  reading the length, reading the body) is held to the task's one deadline, with
+  the child's memory watched between reads. Killing the child is not what ends a
+  read: a process the callable forked would keep the socket open.
+- An answer is JSON, decoded to the values `runtime._pack` writes (None, bools,
+  numbers, str, bytes, lists, tuples, sets, dicts, and the `Spec` and
+  `Fingerprint` records) and nothing else. The parent never unpickles bytes from
+  a child, so no answer can run code in the parent. Tasks are still pickled, by
+  the parent for the child.
+- An answer over `runtime.FRAME_MAX` bytes, one that ends early because the child
+  exited or closed its end, one that is not such JSON, one that does not carry
+  the token the parent sent with the task (an answer left over from an earlier
+  task, or made up), and one whose value does not have the shape the task's
+  function returns (`probe.answered`, `runtime.exported`) each fail the task like
+  a timeout: no result, the child killed, the next task on a fresh child.
+
+What remains is what running code in a reused process implies. A callable that
+reads the token out of its interpreter can answer its own task with any value of
+the right shape, which only changes its own fingerprint, as returning those
+values would. One that leaves a thread behind can do the same to the tasks its
+child runs after it, until that child is ended. Processes a callable starts are
+not followed: the parent kills the child, not its descendants.
 
 A child whose task failed is killed and joined. A child that is idle when the pool
 closes is not: the parent closes its pipe, the child leaves its loop and runs its

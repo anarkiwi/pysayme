@@ -104,6 +104,79 @@ def test_spec_errors(monkeypatch):
     ]
 
 
+class Misnamed:
+    """A class whose ``__module__`` is no name at all."""
+
+
+Misnamed.__module__ = 5
+
+
+def choosy(x, mode=None):
+    """Summary.
+
+    Parameters
+    ----------
+    x : int
+    mode : {'wrap', ...}, optional
+    """
+    return x, mode
+
+
+def test_exports_leave_out_what_cannot_cross_to_the_pool():
+    assert (probe.spec(choosy).bindings[1:]) == ((("mode", "wrap"),), (("mode", ...),))
+    mod = types.SimpleNamespace(__name__="m", Misnamed=Misnamed, choosy=choosy, f=plain)
+    got = runtime.exports(mod)
+    assert got == [
+        ("choosy", runtime.describe(choosy), None),
+        ("f", runtime.describe(plain), probe.spec(plain)),
+    ]
+    assert runtime.exported("m", got)
+
+
+def test_exported_takes_only_the_shape_module_exports_answers_in():
+    spec = probe.Spec((frozenset(("int",)), probe.UNKNOWN), ((), (("mode", "wrap"),)))
+    records = [
+        ("module", "math"),
+        ("def", "/m.py", "f"),
+        ("class", "m", "C", None, None),
+        ("class", "m", "C", "/m.py", "C"),
+        ("compiled", None, "add", "ufunc", None, ""),
+        ("compiled", "numpy", "add", "ufunc", "(x)", "Add."),
+    ]
+    assert runtime.exported("m", [])
+    assert runtime.exported("m", [("n", rec, None) for rec in records])
+    assert runtime.exported("m", [("n", records[1], spec)])
+    for rec in (
+        None,
+        (),
+        ("def",),
+        ("def", "/m.py", 5),
+        ("def", "/m.py", "f", "extra"),
+        ["def", "/m.py", "f"],
+        ("module", None),
+        ("other", "x"),
+        (5, "x"),
+        ("class", "m", "C", None),
+        ("compiled", "numpy", "add", "ufunc", "(x)", None),
+    ):
+        assert not runtime.exported("m", [("n", rec, None)]), rec
+    for bad in (
+        tuple(spec),
+        spec._replace(kinds=[frozenset()]),
+        spec._replace(kinds=({"int"},)),
+        spec._replace(kinds=(frozenset((5,)),)),
+        spec._replace(bindings=[()]),
+        spec._replace(bindings=([],)),
+        spec._replace(bindings=(("mode",),)),
+        spec._replace(bindings=(((5, True),),)),
+        spec._replace(bindings=((("mode", True, 1),),)),
+        spec._replace(bindings=((("mode", []),),)),
+    ):
+        assert not runtime.exported("m", [("n", records[1], bad)]), bad
+    for out in (None, {}, (), [5], [("n", records[0])], [(5, records[0], None)]):
+        assert not runtime.exported("m", out), out
+
+
 @pytest.fixture(name="rt")
 def fixture_rt(tmp_path, monkeypatch):
     path = write_tree(
