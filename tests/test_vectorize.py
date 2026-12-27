@@ -778,6 +778,17 @@ def test_helper_is_inlined_one_level():
     assert [(f.idiom, f.after) for f in found] == [("MAP", "np.sqrt(x * x + 1.0)")]
 
 
+@pytest.mark.parametrize(
+    "body", ['"$%04X" % a', 'b"-" * a', 'f"{a}" + "x"', '(a + 1) % "%d"']
+)
+def test_operator_on_text_is_no_arithmetic(body):
+    found = scan(f"""
+        def f(x: np.ndarray):
+            return [{body} for a in x.tolist()]
+        """)
+    assert not [f for f in found if f.idiom == "MAP"]
+
+
 def test_python_call_per_element_is_likely_only(tmp_path):
     src = """
         def gate(n):
