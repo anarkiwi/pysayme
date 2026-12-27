@@ -63,6 +63,27 @@ def test_report_self(project, capsys):
     assert "elsewhere" not in capsys.readouterr().out
 
 
+def test_one_run_reports_constants_whatever_functions_it_also_reports(project, capsys):
+    copy = UNRELATED.replace("def unrelated(", "def elsewhere(")
+    (project / "proj" / "other.py").write_text(copy)
+    (project / "proj" / "consts.py").write_text("STEPS = (1, 2, 3, 4)\n")
+    cfg = load_config(project / "pyproject.toml", progress=False)
+    const = "proj/consts.py:STEPS -> fakelib:STEPS"
+    copied = "proj/mod.py:unrelated -> proj/other.py:elsewhere"
+    found = report(cfg)
+    assert set(found) - KEYS == {const, copied}
+    assert found[const] == (
+        "proj/consts.py:1 STEPS = (1, 2, 3, 4) redefines fakelib:STEPS "
+        "(fakelib/fakelib/__init__.py:10)"
+    )
+    assert main(["--config", str(project / "pyproject.toml")]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert found[const] in lines and found[copied] in lines
+    (project / "proj" / "other.py").unlink()
+    (project / "proj" / "mod.py").write_text("")
+    assert report(cfg) == {const: found[const]}
+
+
 def test_check():
     found = {"a": "A dup", "b": "B dup"}
     res = check(Config(allow={"a": "why", "gone": "old", "c": " "}), found)
