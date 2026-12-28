@@ -29,6 +29,11 @@ jobs:
       - run: uv sync --group dev
       - run: uv run black --check src tests tools
       - run: uv run pylint src tests tools
+      - name: Check optional type adapters
+        run: |
+          npm install --prefix .work --ignore-scripts --no-audit --no-fund pyright-typeserver@1.1.414
+          export PATH="$PWD/.work/node_modules/.bin:$PATH"
+          uv run --with mypy==2.5.0 --with python-lsp-jsonrpc==1.1.2 pytest -n auto --dist=worksteal --no-cov tests/test_type_trial.py
       - name: Compare scalar invariant detectors
         run: uv run --with xdsl==0.81.0 pytest -n auto --dist=worksteal --no-cov tests/test_invariant_trial.py
 
