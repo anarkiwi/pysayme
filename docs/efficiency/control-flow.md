@@ -1,6 +1,6 @@
 # Loop structure and control flow
 
-The [scope pass manager](vectorize.md#analysis-passes) provides three cached
+The [scope pass manager](vectorize.md#analysis-passes) provides these cached
 queries. The static scans share the first. The others run on demand, including
 during corpus validation. They do not change gate decisions or advice scores.
 
@@ -9,6 +9,8 @@ during corpus validation. They do not change gate decisions or advice scores.
 | `scope.iterations()` | Synchronous loop nodes in breadth-first order with their [iteration descriptions](../../src/pysayme/iteration.py) |
 | `scope.graph()` | [Control-flow graph](../../src/pysayme/controlflow.py), statement entry blocks and loop regions |
 | `scope.flow()` | [Dataflow facts](../../src/pysayme/dataflow.py) for a complete graph |
+| `scope.scalar_hints()` | [Scalar annotations](../../src/pysayme/annotations.py) by reachable name load |
+| `scope.effects(loop)` | [Effects](../../src/pysayme/effects.py) and explicit dependencies of repeated steps |
 
 The iteration description retains the original AST, ordered target names,
 input expressions, explicit bounds and zip strictness. Recognized forms include
@@ -67,3 +69,25 @@ context managers, nested definitions, lambdas, suspension and deferred
 generators, mark the graph incomplete. Inspect `graph.unsupported` for the AST
 kinds. The iteration inventory remains available. Requesting dataflow on an
 incomplete graph raises `ValueError`.
+
+## Advisory facts
+
+`tools/numerical_baseline.py --flow` reports `scalar_reads` across functions
+containing loops and `dependencies` once per loop. A direct `int`, `float` or
+`bool` parameter annotation follows simple name copies when all incoming paths
+supply the same hint. A possibly unbound read, conflicting definition or incomplete
+graph suppresses the hint. Imports and module bindings can obscure builtin
+spellings. Nested scopes and runtime rebinding may also change their meaning.
+These hints never establish an exact runtime type or exclude overloaded operators.
+
+Effects cover the target or condition and body. Initial iterable evaluation and
+the loop's own `else` run outside the repeated steps. Memory roots describe
+syntax and may alias. Calls, including I/O and random number generation, remain
+unresolved. `may_raise` includes implicit iteration and name access.
+
+- `carried` means a local write can reach a backedge and a subsequent iteration
+  can read that name before overwriting it.
+- `unknown` includes incomplete graphs, unreachable headers, calls, explicit
+  control transfers, mutations and memory accesses without a known carried name.
+- `independent` means no explicit dependency was found in the model. Implicit
+  exceptions and operator dispatch can still prevent motion or reordering.

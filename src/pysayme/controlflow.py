@@ -11,7 +11,8 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import NamedTuple
 
-from . import dataflow, iteration, veclive
+from . import dataflow, effects, iteration, veclive
+from .annotations import infer
 from .passes import PassManager, analysis
 from .vecexpr import _dotted, _own
 
@@ -59,6 +60,7 @@ class FlowScope(veclive.Bindings):
     def __init__(self, aliases, params, body):
         super().__init__(params, body)
         self.al = aliases
+        self.module_bindings = frozenset()
         self.passes = PassManager()
         self.parameters = tuple(p.arg for p in self.params)
 
@@ -91,6 +93,14 @@ class FlowScope(veclive.Bindings):
     @analysis
     def flow(self):
         return dataflow.analyze(self.graph())
+
+    @analysis
+    def scalar_hints(self):
+        return infer(self)
+
+    @analysis
+    def effects(self, loop):
+        return effects.summarize(self, loop)
 
 
 class _Builder:
