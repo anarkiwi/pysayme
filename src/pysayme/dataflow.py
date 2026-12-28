@@ -91,9 +91,8 @@ class Facts(NamedTuple):
     definitions: _Sites
     reads: _Sites
     arriving: tuple[int, ...]
-    before: tuple[int, ...]
     after: tuple[int, ...]
-    writes: tuple[frozenset[str], ...]
+    blocks: tuple
 
     def dominates(self, a, b):
         """Does every path to reachable block b visit a?"""
@@ -105,12 +104,16 @@ class Facts(NamedTuple):
 
     def uses(self, block, name):
         """Blocks that may read the value written to name by block."""
-        if name not in self.writes[block]:
+        if name not in self.blocks[block].writes:
             return frozenset()
         return self.reads.select(self.after[block], name)
 
     def live_in(self, block, name):
-        return bool(self.before[block] & self.reads.masks.get(name, 0))
+        step = self.blocks[block]
+        return block in self.reachable and (
+            name in step.reads
+            or (name not in step.writes and self.live_out(block, name))
+        )
 
     def live_out(self, block, name):
         return bool(self.after[block] & self.reads.masks.get(name, 0))
@@ -125,7 +128,7 @@ def analyze(graph):
     definitions, gen, kill = _sites(blocks, "writes")
     arriving, _ = _propagate(reversed(order), graph.succ, gen, kill)
     reads, gen, kill = _sites(blocks, "reads")
-    after, before = _propagate(order, graph.pred, gen, kill)
+    after, _ = _propagate(order, graph.pred, gen, kill)
 
     # At entry every block except entry can be bypassed. Visiting a block
     # removes its own bit from the set of blocks the path has avoided.
@@ -139,7 +142,6 @@ def analyze(graph):
         definitions,
         reads,
         arriving,
-        before,
         after,
-        tuple(block.writes for block in blocks),
+        blocks,
     )
