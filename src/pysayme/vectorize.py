@@ -24,6 +24,7 @@ from functools import partial
 
 from . import veclive, vecnest
 from .extract import import_map
+from .passes import PassManager, analysis
 from .vecexpr import (
     ARRAY,
     ELEM,
@@ -74,8 +75,19 @@ class _Scope(veclive.Bindings):
         self.env, self.lens, self.small, self.num = {}, {}, set(), set()
         self.roots = tuple(cfg.array_libs)
         super().__init__(params, body)
+        self.passes = PassManager()
         self.like = False  # an `ArrayLike` parameter is taken to be an array
         self.settle()
+
+    @analysis
+    def nodes(self):
+        """Breadth-first nodes excluding the contents of nested scopes."""
+        return tuple(_own(self.body))
+
+    @analysis
+    def findings(self, rel, qual):
+        """Ordered vectorization findings after provenance has settled."""
+        return tuple(_Finder(self, rel, qual).run())
 
     def settle(self):
         """Give each name its kind; three passes settle names defined from each
@@ -213,7 +225,7 @@ class _Scope(veclive.Bindings):
             ):
                 sets[p.arg].add(ARRAY)
         lens, small = {}, set()
-        for n in _own(self.body):
+        for n in self.nodes():
             name = _assigned_name(n)
             if name is not None:
                 sets[name].add(self.kind(n.value))
@@ -226,7 +238,7 @@ class _Scope(veclive.Bindings):
                 sets[n.target.id].add(self.kind(ast.BinOp(n.target, n.op, n.value)))
             elif isinstance(n, ast.For):
                 src = self.source(n.iter, n.target, check_small=False)
-                for v in (src.elems if src else {}):
+                for v in src.elems if src else {}:
                     sets[v].add(ELEM)
                 if src and src.idx:
                     sets[src.idx].add(None)
@@ -304,7 +316,7 @@ class _Scope(veclive.Bindings):
             and n.attr == "resize"
             and isinstance(n.value, ast.Name)
             and n.value.id == name
-            for n in _own(self.body)
+            for n in self.nodes()
         )
 
     # -- loops --------------------------------------------------------------------
@@ -434,8 +446,7 @@ class _Finder:
         )
 
     def run(self):
-        sc = self.sc
-        nodes = list(_own(sc.body))
+        nodes = self.sc.nodes()
         done = set()
         for n in nodes:
             if isinstance(n, ast.Call):
@@ -941,9 +952,7 @@ def _defs(body, prefix=""):
 
 
 def scopes(tree, cfg, aliases=None):
-    """``("<module>", None, scope)`` of `tree`'s body, then ``(qualname, def, scope)``
-    of each def not compiled by a decorator (`_decorated`). `aliases` defaults to
-    `tree`'s `import_map`."""
+    """Yield (qualname, definition, scope) for the module and uncompiled functions."""
     aliases = import_map(tree) if aliases is None else aliases
     helpers = _helpers(tree)
     yield "<module>", None, _Scope(aliases, helpers, cfg, (), tree.body)
@@ -963,7 +972,7 @@ def scan(source, rel, cfg):
         return []
     out = []
     for qual, _, sc in scopes(tree, cfg, aliases):
-        out += _Finder(sc, rel, qual).run()
+        out.extend(sc.findings(rel, qual))
     return out
 
 
