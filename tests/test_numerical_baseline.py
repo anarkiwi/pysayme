@@ -53,10 +53,32 @@ def test_committed_package_baseline(tmp_path, monkeypatch, capsys):
     assert changed["findings"] == changed["advice"] == 1
     assert changed["digest"] != first["digest"]
     monkeypatch.setattr(
-        sys, "argv", ["baseline", str(repo), "pkg", "--revision", "HEAD~1"]
+        sys, "argv", ["baseline", str(repo), "pkg", "--revision", "HEAD~1", "--flow"]
     )
     main()
     previous = json.loads(capsys.readouterr().out)
     assert previous["digest"] == first["digest"]
     assert previous["tiers"] == {"proved": 1}
     assert previous["kinds"] == {"VECTORIZE": 1}
+    assert previous["flow"]["forms"] == {"range": 1}
+    assert previous["flow"]["coverage"] == {"reachable": 1}
+
+
+def test_flow_coverage(tmp_path):
+    source = """def suspended(xs):
+    for x in xs:
+        yield x
+
+
+def unreachable():
+    while False:
+        for item in source:
+            pass
+"""
+    repo = write_tree(tmp_path / "repo", {"pkg/loops.py": source})
+    git(repo, "init", "-q")
+    _commit(repo)
+    flow = measure(repo, "pkg", flow=True)["flow"]
+    assert flow["forms"] == {"predicate": 1, "direct": 2}
+    assert flow["unsupported"] == {"Yield": 1}
+    assert flow["coverage"] == {"incomplete": 1, "reachable": 1, "unreachable": 1}

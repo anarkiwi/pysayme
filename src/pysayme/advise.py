@@ -299,6 +299,7 @@ class _Advisor:
         self.passes = PassManager()
         self.measured = measured
         self.out, self.marked = [], {}
+        self.iterations = scope.iterations()
         self.listish, self.strs = self.containers()
 
     @analysis
@@ -446,7 +447,7 @@ class _Advisor:
                 continue
             self.algorithmic(s, chain)
             gil.threads(s, chain)
-            if isinstance(s, (ast.For, ast.While)):
+            if s in self.iterations:
                 self.loop(s, chain)
                 self.walk(s.body + s.orelse, chain + [s], gil)
             else:

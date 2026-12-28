@@ -154,15 +154,12 @@ def trials(tree, query=None):
                 return "$" + expr.id
             return None
 
-        for loop in scope.nodes():
-            if isinstance(loop, (ast.For, ast.While)):
-                reason = _reason(loop, available)
-                ops, nodes = (
-                    ([], []) if reason else _slice(loop, env, lookup if query else None)
-                )
-                yield loop, reason or (
-                    "eligible" if ops else "no scalar slice"
-                ), ops, nodes
+        for loop in scope.iterations():
+            reason = _reason(loop, available)
+            ops, nodes = (
+                ([], []) if reason else _slice(loop, env, lookup if query else None)
+            )
+            yield loop, reason or ("eligible" if ops else "no scalar slice"), ops, nodes
 
 
 def measure(repo, package, revision, backend):

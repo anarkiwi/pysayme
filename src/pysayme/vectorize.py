@@ -22,9 +22,10 @@ from collections import defaultdict
 from fnmatch import fnmatch
 from functools import partial
 
-from . import veclive, vecnest
+from . import vecnest
+from .controlflow import FlowScope
 from .extract import import_map
-from .passes import PassManager, analysis
+from .passes import analysis
 from .vecexpr import (
     ARRAY,
     ELEM,
@@ -67,22 +68,16 @@ from .vecexpr import (
 )
 
 
-class _Scope(veclive.Bindings):
+class _Scope(FlowScope):
     """Provenance and loop recognition for one function (or module body)."""
 
     def __init__(self, aliases, helpers, cfg, params=(), body=()):
-        self.al, self.helpers, self.cfg = aliases, helpers, cfg
+        self.helpers, self.cfg = helpers, cfg
         self.env, self.lens, self.small, self.num = {}, {}, set(), set()
         self.roots = tuple(cfg.array_libs)
-        super().__init__(params, body)
-        self.passes = PassManager()
+        super().__init__(aliases, params, body)
         self.like = False  # an `ArrayLike` parameter is taken to be an array
         self.settle()
-
-    @analysis
-    def nodes(self):
-        """Breadth-first nodes excluding the contents of nested scopes."""
-        return tuple(_own(self.body))
 
     @analysis
     def findings(self, rel, qual):
@@ -101,6 +96,7 @@ class _Scope(veclive.Bindings):
         `like` takes an `ArrayLike` parameter to be an array, not possibly a list."""
         a = fn.args
         sc = cls(aliases, helpers, cfg, a.posonlyargs + a.args + a.kwonlyargs, fn.body)
+        sc.parameters += tuple(p.arg for p in (a.vararg, a.kwarg) if p)
         sc.local, sc.like = True, like
         if like:
             sc.settle()
@@ -163,14 +159,6 @@ class _Scope(veclive.Bindings):
         )
 
     # -- names --------------------------------------------------------------------
-    def res(self, node):
-        d = _dotted(node)
-        if not d:
-            return None
-        head, _, rest = d.partition(".")
-        full = self.al.get(head, head)
-        return f"{full}.{rest}" if rest else full
-
     def kind(self, e):
         if isinstance(e, ast.Name):
             return self.env.get(e.id)
@@ -455,9 +443,8 @@ class _Finder:
             if isinstance(n, (ast.ListComp, ast.GeneratorExp)) and id(n) not in done:
                 if isinstance(n, ast.ListComp):
                     self.comp(n, None, n, done)
-        for n in nodes:
-            if isinstance(n, (ast.For, ast.While)):
-                self.grow(n)
+        for n in self.sc.iterations():
+            self.grow(n)
             if isinstance(n, ast.For) and id(n) not in done:
                 f = self.loop(n, done)
                 if f:
