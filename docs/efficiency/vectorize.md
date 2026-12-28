@@ -461,3 +461,20 @@ output is not read. An unreadable profile exits 2.
 
 `--config` and roots apply too; `--dist`, `--jobs` and `--no-introspect` are accepted and
 ignored.
+
+## Analysis passes
+
+Each scope owns a pass manager. Provenance, container detection, thread-pool analysis
+and vectorization share one breadth-first node sequence. Advice requests proved
+findings when it reaches an eligible loop. Its own manager caches statement costs
+by AST node so an inner loop can reuse the cost computed for an outer loop.
+
+Use `@analysis` on a method whose result depends only on stable owner state and
+hashable positional arguments. Request dependencies by calling other analysis
+methods. Treat returned values as read-only. A recursive request for the same
+pass and arguments raises an error. Failed requests can be retried. Use a new
+owner for a different tree or configuration.
+
+For diagnostics, `owner.passes.stats()` maps each pass name to its execution count
+(including failed attempts), cache hits and inclusive nanoseconds. Nested timings
+overlap. Results and counters live only as long as their owner.

@@ -37,6 +37,7 @@ from typing import NamedTuple
 
 from . import vectorize
 from .extract import COMMUTATIVE, DEFS, SCOPES
+from .passes import LOOPS, PassManager, analysis, function_index
 from .vecexpr import (
     ARRAY,
     ARRAYISH,
@@ -45,7 +46,6 @@ from .vecexpr import (
     _assigned_name,
     _dotted,
     _names,
-    _own,
     _stores,
     _text,
 )
@@ -92,7 +92,6 @@ POOL_MAPS = frozenset("map imap imap_unordered starmap map_async starmap_async".
 #: Pool methods that run their first argument once.
 POOL_CALLS = frozenset(("submit", "apply", "apply_async"))
 JOBLIB_THREADS = "joblib.Parallel(threads)"
-LOOPS = (ast.For, ast.While, ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)
 COLLECT = frozenset(("append", "extend", "add", "update"))
 MUTATE = frozenset(("pop", "remove", "clear", "insert", "sort", "reverse", "discard"))
 CONCURRENCY = (
@@ -297,14 +296,15 @@ class _Advisor:
 
     def __init__(self, scope, rel, qual, ctx, measured=None):
         self.sc, self.rel, self.qual, self.ctx = scope, rel, qual, ctx
-        self.measured, self.fn_cost = measured, None
+        self.passes = PassManager()
+        self.measured = measured
         self.out, self.marked = [], {}
         self.listish, self.strs = self.containers()
-        self.gil = _Gil(self)
-        self.vec = {
-            f.line: f
-            for f in vectorize._Finder(scope, rel, qual).run()
-            if f.tier == PROVED
+
+    @analysis
+    def _proved(self):
+        return {
+            f.line: f for f in self.sc.findings(self.rel, self.qual) if f.tier == PROVED
         }
 
     # -- names --------------------------------------------------------------------
@@ -321,7 +321,7 @@ class _Advisor:
                 "Tuple",
             ):
                 lists.add(p.arg)
-        for n in _own(self.sc.body):
+        for n in self.sc.nodes():
             name = _assigned_name(n)
             if name is not None:
                 v = n.value
@@ -418,6 +418,7 @@ class _Advisor:
     def block_cost(self, stmts):
         return sum(self.stmt_cost(s) for s in stmts)
 
+    @analysis
     def stmt_cost(self, s):
         if isinstance(s, (ast.For, ast.While)):
             head = self.expr_cost(s.iter if isinstance(s, ast.For) else s.test)
@@ -435,21 +436,25 @@ class _Advisor:
 
     # -- walking ------------------------------------------------------------------
     def run(self):
-        self.walk(self.sc.body, [])
+        self.walk(self.sc.body, [], _Gil(self))
         pairs = {a.line for a in self.out if a.kind == "PAIRWISE"}
         return [a for a in self.out if a.kind == "PAIRWISE" or a.line not in pairs]
 
-    def walk(self, stmts, chain):
+    def walk(self, stmts, chain, gil):
         for s in stmts:
             if isinstance(s, DEFS):
                 continue
             self.algorithmic(s, chain)
-            self.gil.threads(s, chain)
+            gil.threads(s, chain)
             if isinstance(s, (ast.For, ast.While)):
                 self.loop(s, chain)
-                self.walk(s.body + s.orelse, chain + [s])
+                self.walk(s.body + s.orelse, chain + [s], gil)
             else:
-                self.walk(_children(s), chain)
+                self.walk(_children(s), chain, gil)
+
+    @analysis
+    def _function_cost(self):
+        return max(self.block_cost(self.sc.body), 1.0)
 
     def add(self, node, kind, cost, why, action=None, source=None):
         score = 10 * math.log10(1 + cost * MULT[kind] / 1000)
@@ -460,11 +465,9 @@ class _Advisor:
                 score = 0.0  # no measurement: below everything measured
                 why += "; not seen running in the profile"
             else:
-                if self.fn_cost is None:
-                    self.fn_cost = max(self.block_cost(self.sc.body), 1.0)
                 total, own, calls = self.measured
                 seconds = total if kind in CUMULATIVE_KINDS else own
-                share = min(1.0, cost / self.fn_cost)
+                share = min(1.0, cost / self._function_cost())
                 score = 10 * math.log10(1 + seconds * share * 1e6 * MULT[kind] / 1000)
                 basis = (
                     "cumulative"
@@ -487,7 +490,7 @@ class _Advisor:
         cost = self.stmt_cost(node)
         if any(self.marked.get(id(c)) for c in chain):
             return  # the outermost loop already carries the advice
-        found = self.vec.get(node.lineno)
+        found = self._proved().get(node.lineno)
         if found:
             self.marked[id(node)] = "VECTORIZE"
             self.add(
@@ -755,7 +758,7 @@ class _Gil:
     def __init__(self, advisor):
         self.adv, self.sc, self.fns = advisor, advisor.sc, advisor.ctx["fns"]
         self.local, self.pools = {}, {}
-        for n in _own(self.sc.body):
+        for n in self.sc.nodes():
             if isinstance(n, ast.FunctionDef):
                 self.local.setdefault(n.name, n)
             elif isinstance(n, ast.withitem) and n.optional_vars is not None:
@@ -928,24 +931,6 @@ def _libs(texts):
     return [k for k in CONCURRENCY if any(k in t for t in texts)]
 
 
-def _defs_cost(tree):
-    """{name: whether the function contains a loop} for the module's functions."""
-    out = {}
-    for n in ast.walk(tree):
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            out[n.name] = any(isinstance(x, LOOPS) for x in ast.walk(n))
-    return out
-
-
-def _functions(tree):
-    """{name: def} of the module's functions, a top-level def winning over a nested one."""
-    out = {}
-    for n in ast.walk(tree):
-        if isinstance(n, ast.FunctionDef):
-            out.setdefault(n.name, n)
-    return out
-
-
 def scan(
     source, rel, cfg, libs=(), serial_cost=50_000, profile=None, keep_unprofiled=False
 ):
@@ -954,9 +939,10 @@ def scan(
         tree = ast.parse(source)
     except SyntaxError:
         return []
+    defs, fns = function_index(tree)
     ctx = {
-        "defs": _defs_cost(tree),
-        "fns": _functions(tree),
+        "defs": defs,
+        "fns": fns,
         "min_trip": cfg.vectorize_min_trip,
         "libs": list(libs),
         "profile": profile,

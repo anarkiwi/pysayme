@@ -6,6 +6,7 @@ which turns a loop-body expression into a numpy one or raises `_Opaque`."""
 from __future__ import annotations
 
 import ast
+from collections import deque
 from functools import partial
 from typing import NamedTuple
 
@@ -382,9 +383,9 @@ def _array(node):
 
 def _own(body):
     """Nodes of `body` not inside a nested function, class or lambda."""
-    todo = list(body)
+    todo = deque(body)
     while todo:
-        n = todo.pop(0)
+        n = todo.popleft()
         yield n
         if not isinstance(n, SCOPES):
             todo.extend(ast.iter_child_nodes(n))
