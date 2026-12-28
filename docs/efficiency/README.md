@@ -13,6 +13,7 @@ belong in CI and which to run by hand.
   measured) waste: vectorize, parallelize, JIT, or fix an algorithmic trap. As cheap as
   parsing, plus a cProfile run for `--profile`.
 - Detail: [vectorize.md](vectorize.md).
+- [xDSL evaluation](xdsl.md) covers numerical passes and the AST benchmark.
 
 ## Is the same work computed twice at runtime?
 
