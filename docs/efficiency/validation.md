@@ -86,3 +86,25 @@ The survey's cost is its input count at each project call: a metadata accessor t
 on every attribute lookup walks its object's fields each time. A focus rerun of a test
 that calls the focused function thousands of times takes a `tracemalloc` snapshot in each
 call; `--no-focus` skips the reruns.
+
+## Loop graph coverage
+
+Run the [pinned AST control](xdsl.md#ast-control) commands with `--flow` to
+include the [loop inventory](control-flow.md). The tool checks that every loop
+in a complete graph has a region and that each reachable loop header dominates
+its reachable region. The three scanner digests matched the control.
+
+| Package | All synchronous loops | Loops in selected functions | Complete and reachable | Incomplete scope |
+|---|---:|---:|---:|---:|
+| sigmfalyzer | 1,621 | 1,470 | 792 | 678 |
+| tactira_torchsig | 745 | 690 | 462 | 228 |
+| pysayme | 533 | 533 | 259 | 274 |
+| Total | 2,899 | 2,693 | 1,513 | 1,180 |
+
+The selected column counts loops inside functions visited by the scans,
+excluding module bodies and skipped definitions. Every selected loop has an
+iteration description, including 417 opaque iterator calls. A complete graph
+allows name-flow queries. Eligibility for a numerical rewrite requires
+additional checks. Unsupported reasons overlap because any unsupported node
+can exclude a whole function. Generator expressions affected 613 loops and
+lambdas affected 334.

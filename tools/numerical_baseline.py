@@ -38,19 +38,51 @@ def sources(repo, package, commit):
             yield name, source
 
 
-def measure(repo: Path, package: str, revision: str = "HEAD") -> dict:
+def inventory(tree, cfg, report):
+    """Count loop kinds and validate the graph on every supported function."""
+    for _, fn, scope in vectorize.scopes(tree, cfg):
+        if fn is None:
+            continue
+        iterations = scope.iterations()
+        if not iterations:
+            continue
+        report["forms"].update(i.kind for i in iterations.values())
+        graph = scope.graph()
+        if not graph.complete:
+            report["coverage"]["incomplete"] += len(iterations)
+            report["unsupported"].update(
+                {kind: len(iterations) for kind in graph.unsupported}
+            )
+            continue
+        facts = scope.flow()
+        assert iterations.keys() == graph.loops.keys()
+        for loop in graph.loops.values():
+            if loop.header not in facts.reachable:
+                report["coverage"]["unreachable"] += 1
+                continue
+            report["coverage"]["reachable"] += 1
+            assert all(
+                facts.dominates(loop.header, block)
+                for block in loop.blocks
+                if block in facts.reachable
+            )
+
+
+def measure(repo: Path, package: str, revision: str = "HEAD", *, flow=False) -> dict:
     """Hash complete ordered records and time the scan calls separately."""
     commit = resolve(repo, revision)
     cfg, digest = Config(), sha256()
     loops, costs = 0, Counter()
     kinds, tiers = Counter(), Counter()
+    report = {key: Counter() for key in ("forms", "coverage", "unsupported")}
     count = 0
     for name, source in sources(repo, package, commit):
         count += 1
-        loops += sum(
-            isinstance(n, (ast.For, ast.While))
-            for n in ast.walk(ast.parse(source, name))
-        )
+        tree = ast.parse(source, name)
+        loops += sum(isinstance(n, (ast.For, ast.While)) for n in ast.walk(tree))
+        if flow:
+            inventory(tree, cfg, report)
+        del tree
         start = perf_counter()
         advice = advise.scan(source, name, cfg)
         middle = perf_counter()
@@ -63,6 +95,7 @@ def measure(repo: Path, package: str, revision: str = "HEAD") -> dict:
             json.dumps([name, advice, findings], separators=(",", ":")).encode()
         )
     return {
+        **({"flow": report} if flow else {}),
         "commit": commit,
         "package": package,
         "python": platform.python_version(),
@@ -87,12 +120,12 @@ def snapshot_parser(description):
 
 
 def main():
-    args = snapshot_parser(__doc__).parse_args()
-    print(
-        json.dumps(
-            measure(args.repo, args.package, args.revision), indent=2, sort_keys=True
-        )
+    parser = snapshot_parser(__doc__)
+    parser.add_argument(
+        "--flow", action="store_true", help="validate loop graphs and count coverage"
     )
+    args = parser.parse_args()
+    print(json.dumps(measure(**vars(args)), indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":

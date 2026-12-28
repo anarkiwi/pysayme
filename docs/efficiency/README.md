@@ -15,6 +15,7 @@ belong in CI and which to run by hand.
 - Detail: [vectorize.md](vectorize.md).
 - [xDSL evaluation](xdsl.md) covers numerical passes and the AST benchmark.
 - [Type inference comparison](type-inference.md) measures how much more loop analysis type information enables.
+- [Loop structure and control flow](control-flow.md) describes graph and dataflow queries.
 
 ## Is the same work computed twice at runtime?
 
