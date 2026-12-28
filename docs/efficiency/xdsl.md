@@ -1,6 +1,6 @@
 # Evaluating xDSL for numerical advice
 
-**Decision** — Keep xDSL experimental. Its loop-invariant code motion and common
+**Decision** — Keep scalar invariant detection Python-native. [The trial](#scalar-invariant-trial) found no extra opportunities with xDSL. Its loop-invariant code motion and common
 subexpression elimination work on typed scalar arithmetic. The largest open
 question for PySayMe is whether different iterations can touch the same memory.
 The audited release offers little direct help with that proof. Keep the AST
@@ -75,12 +75,85 @@ names and complete result records, including scores and source text.
 | tactira_torchsig | `e6917e510d8578cfd66748f5d5ffcf923c99c42c954d6d3ee19e9998c93fc214` |
 | pysayme | `da2abed5cc09e9c85f619888a6368a53c9755a4590d558b0b76c0b498619eaea` |
 
-## Next experiment
+## Scalar invariant trial
 
-Compare scalar invariant detection in the AST and in a disposable `scf.for`
-module built for the same eligible loops. Keep the pass manager's cached input
-immutable. Track the fraction lowered, reasons for rejection, verified new advice,
-false positives, scan time and peak RSS. Include zero trips, mutable views,
-throwing expressions and overloaded arithmetic as negative controls. Keep new
-diagnostics separate so the control digests remain comparable. Stop if the
-AST implementation finds the same opportunities with less machinery.
+**Stop here for this analysis.** Both detectors agreed on all 65 supported
+operations. None was invariant on these snapshots. The shared extraction step
+limited the experiment to 29 of 2,899 loops (1.0%). More useful coverage would
+require richer Python type and effect analysis before either detector runs.
+
+### Method
+
+[The trial](../../tools/invariant_trial.py) uses the cached nodes and binding
+facts of each function returned by `vectorize.scopes`. For a simple `range`
+loop it follows straight-line assignments and collects integer additions,
+subtractions and multiplications, including subexpressions of opaque operations.
+Inputs come from the induction variable, integer literals, earlier scalar
+expressions and single-assignment locals initialized outside loops by integer
+literals or calls to unshadowed `len` or `int`. Literal-only subtrees do not
+generate candidates. Control flow or assignment expressions stop the slice.
+The extractor conservatively screens builtin shadowing across the whole file.
+
+Both backends receive the same operations in definition order.
+
+- The native detector propagates a single invariant flag per expression.
+- [The xDSL adapter](../../tools/invariant_xdsl.py) builds a disposable
+  `scf.for`, maps external inputs to function arguments and the changing
+  input to the induction variable, then checks which operations LICM moved.
+  It verifies the module before and after the pass. Index types model data
+  dependencies only. The module is never executed.
+
+Agreement is expected for pure arithmetic with these inputs. The experiment
+tests the cost and utility of reusing LICM, with both detectors relying on
+the same Python assumptions. It cannot validate those assumptions independently.
+A hit means the value is invariant **if evaluated**. Dynamic ranges can be empty,
+and an expression can occur on a conditional path. Neither backend proves safe
+speculation or emits advice. No production scanner calls these tools.
+
+### Results
+
+| Package | All loops | Considered | Eligible | Operations | Native ms | xDSL ms |
+|---|---:|---:|---:|---:|---:|---:|
+| sigmfalyzer | 1,621 | 1,470 | 15 | 25 | 0.030 | 8.29 |
+| tactira_torchsig | 745 | 690 | 14 | 40 | 0.033 | 8.54 |
+| pysayme | 533 | 533 | 0 | 0 | 0 | 0 |
+
+Of the 2,899 synchronous loops, 206 fell outside the selected function scopes,
+1,141 had an unsupported loop form, 1,216 failed the iterator check and 307
+had no supported scalar slice. Neither backend produced new advice. The
+[controls](../../tests/test_invariant_trial.py) exercise three known invariant
+expressions feeding an index-dependent store, a varying dependency chain,
+empty and single-trip ranges, mutable reads, potentially throwing division,
+overloaded operands, rebinding and nested scopes. The three original AST
+control digests matched after sharing the Git snapshot reader.
+
+| Package | Native scan s | xDSL scan s | xDSL import s | Native peak KiB | xDSL peak KiB |
+|---|---:|---:|---:|---:|---:|
+| sigmfalyzer | 3.31 | 3.27 | 0.140 | 77,220 | 84,488 |
+| tactira_torchsig | 2.11 | 2.16 | 0.108 | 70,296 | 77,760 |
+| pysayme | 0.68 | 0.69 | 0.124 | 61,976 | 69,620 |
+
+One fresh CPython 3.13.18 process per row and backend. Detector times include
+IR construction and verification for xDSL. Scan times include snapshot reading,
+parsing, extraction and detection. Import times cover loading the optional
+adapter separately. Peak RSS covers the whole process. These small samples
+do not establish a difference in overall scan speed.
+
+### Reproduce
+
+Use the repositories and environment from [the AST control](#ast-control).
+Each invocation emits JSON with rejection counts, source coordinates of hits,
+timings and memory. Compare `counts` and `hits` for each pair. Only the xDSL
+runs and the optional comparison test require the extra package.
+
+```sh
+export PYTHONHASHSEED=0
+compare_invariants() {
+    uv run python tools/invariant_trial.py "$@" --backend native
+    uv run --with xdsl==0.81.0 python tools/invariant_trial.py "$@" --backend xdsl
+}
+compare_invariants "$SIGMFALYZER" sigmfalyzer --revision a08f329232e00da5563a6018768bb14309ba0501
+compare_invariants "$TORCHSIG" tactira_torchsig --revision 358d2cbee81de7c69ed4d85fbc4777f9e4ad035b
+compare_invariants . src/pysayme --revision 006b69f604f9e51103f7d1b01a9d326bb333f0fa
+uv run --with xdsl==0.81.0 pytest -n auto --dist=worksteal --no-cov tests/test_invariant_trial.py
+```
