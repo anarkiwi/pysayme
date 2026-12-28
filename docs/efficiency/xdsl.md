@@ -155,5 +155,5 @@ compare_invariants() {
 compare_invariants "$SIGMFALYZER" sigmfalyzer --revision a08f329232e00da5563a6018768bb14309ba0501
 compare_invariants "$TORCHSIG" tactira_torchsig --revision 358d2cbee81de7c69ed4d85fbc4777f9e4ad035b
 compare_invariants . src/pysayme --revision 006b69f604f9e51103f7d1b01a9d326bb333f0fa
-uv run --with xdsl==0.81.0 pytest -o "addopts=-p no:pysayme" tests/test_invariant_trial.py
+uv run --with xdsl==0.81.0 pytest -n auto --dist=worksteal --no-cov tests/test_invariant_trial.py
 ```

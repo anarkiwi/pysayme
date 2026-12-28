@@ -30,7 +30,7 @@ jobs:
       - run: uv run black --check src tests tools
       - run: uv run pylint src tests tools
       - name: Compare scalar invariant detectors
-        run: uv run --with xdsl==0.81.0 pytest -o "addopts=-p no:pysayme" tests/test_invariant_trial.py
+        run: uv run --with xdsl==0.81.0 pytest -n auto --dist=worksteal --no-cov tests/test_invariant_trial.py
 
   test:
     runs-on: ubuntu-latest
