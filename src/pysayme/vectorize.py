@@ -18,11 +18,10 @@ the allowlist, its reasons, and its shrink-only rule apply unchanged.
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
 from fnmatch import fnmatch
 from functools import partial
 
-from . import vecnest
+from . import provenance, vecnest
 from .controlflow import FlowScope
 from .extract import import_map
 from .passes import analysis
@@ -54,7 +53,6 @@ from .vecexpr import (
     _assigned_name,
     _call,
     _dotted,
-    _is_array_annotation,
     _len,
     _names,
     _np,
@@ -63,7 +61,6 @@ from .vecexpr import (
     _stores,
     _target,
     _text,
-    numbers,
     numeric,
 )
 
@@ -71,35 +68,29 @@ from .vecexpr import (
 class _Scope(FlowScope):
     """Provenance and loop recognition for one function (or module body)."""
 
-    def __init__(self, aliases, helpers, cfg, params=(), body=()):
+    def __init__(self, aliases, helpers, cfg, params=(), body=(), like=False):
         self.helpers, self.cfg = helpers, cfg
         self.env, self.lens, self.small, self.num = {}, {}, set(), set()
         self.roots = tuple(cfg.array_libs)
         super().__init__(aliases, params, body)
-        self.like = False  # an `ArrayLike` parameter is taken to be an array
-        self.settle()
+        self.like = like  # an `ArrayLike` parameter is taken to be an array
+        provenance.settle(self)
 
     @analysis
     def findings(self, rel, qual):
         """Ordered vectorization findings after provenance has settled."""
         return tuple(_Finder(self, rel, qual).run())
 
-    def settle(self):
-        """Give each name its kind; three passes settle names defined from each
-        other."""
-        for _ in range(3):
-            self._pass()
-
     @classmethod
     def of(cls, fn, aliases, helpers, cfg, like=False):
         """The scope of def `fn`'s body, its parameters typed by their annotations;
         `like` takes an `ArrayLike` parameter to be an array, not possibly a list."""
         a = fn.args
-        sc = cls(aliases, helpers, cfg, a.posonlyargs + a.args + a.kwonlyargs, fn.body)
+        sc = cls(
+            aliases, helpers, cfg, a.posonlyargs + a.args + a.kwonlyargs, fn.body, like
+        )
         sc.parameters += tuple(p.arg for p in (a.vararg, a.kwarg) if p)
-        sc.local, sc.like = True, like
-        if like:
-            sc.settle()
+        sc.local = True
         return sc
 
     # -- bindings -----------------------------------------------------------------
@@ -204,37 +195,6 @@ class _Scope(FlowScope):
             a, b = self.kind(e.body), self.kind(e.orelse)
             return a if a == b else None
         return None
-
-    def _pass(self):
-        sets = defaultdict(set)
-        for p in self.params:
-            if p.annotation is not None and _is_array_annotation(
-                p.annotation, self.like
-            ):
-                sets[p.arg].add(ARRAY)
-        lens, small = {}, set()
-        for n in self.nodes():
-            name = _assigned_name(n)
-            if name is not None:
-                sets[name].add(self.kind(n.value))
-                arr = self.length_of(n.value)
-                if arr is not None:
-                    lens[name] = arr
-                if self.is_small(n.value):
-                    small.add(name)
-            elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
-                sets[n.target.id].add(self.kind(ast.BinOp(n.target, n.op, n.value)))
-            elif isinstance(n, ast.For):
-                src = self.source(n.iter, n.target, check_small=False)
-                for v in src.elems if src else {}:
-                    sets[v].add(ELEM)
-                if src and src.idx:
-                    sets[src.idx].add(None)
-        self.env = {
-            k: next(iter(v)) for k, v in sets.items() if len(v) == 1 and None not in v
-        }
-        self.lens, self.small = lens, small
-        self.num = numbers(self)
 
     # -- sizes --------------------------------------------------------------------
     def is_small(self, e):
@@ -942,10 +902,14 @@ def scopes(tree, cfg, aliases=None):
     """Yield (qualname, definition, scope) for the module and uncompiled functions."""
     aliases = import_map(tree) if aliases is None else aliases
     helpers = _helpers(tree)
-    yield "<module>", None, _Scope(aliases, helpers, cfg, (), tree.body)
+    module = _Scope(aliases, helpers, cfg, (), tree.body)
+    module_names = frozenset(module.binds)
+    yield "<module>", None, module
     for qual, fn in _defs(tree.body):
         if not _decorated(fn, aliases):
-            yield qual, fn, _Scope.of(fn, aliases, helpers, cfg)
+            scope = _Scope.of(fn, aliases, helpers, cfg)
+            scope.module_bindings = module_names
+            yield qual, fn, scope
 
 
 def scan(source, rel, cfg):

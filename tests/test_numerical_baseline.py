@@ -60,6 +60,7 @@ def test_committed_package_baseline(tmp_path, monkeypatch, capsys):
     assert previous["digest"] == first["digest"]
     assert previous["tiers"] == {"proved": 1}
     assert previous["kinds"] == {"VECTORIZE": 1}
+    assert previous["flow"]["dependencies"] == {"carried": 1}
     assert previous["flow"]["forms"] == {"range": 1}
     assert previous["flow"]["coverage"] == {"reachable": 1}
 
@@ -70,7 +71,8 @@ def test_flow_coverage(tmp_path):
         yield x
 
 
-def unreachable():
+def unreachable(flag: bool):
+    marker = flag
     while False:
         for item in source:
             pass
@@ -79,6 +81,7 @@ def unreachable():
     git(repo, "init", "-q")
     _commit(repo)
     flow = measure(repo, "pkg", flow=True)["flow"]
+    assert flow["scalar_reads"] == {"bool": 1}
     assert flow["forms"] == {"predicate": 1, "direct": 2}
     assert flow["unsupported"] == {"Yield": 1}
     assert flow["coverage"] == {"incomplete": 1, "reachable": 1, "unreachable": 1}

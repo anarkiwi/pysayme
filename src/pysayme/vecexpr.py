@@ -234,7 +234,7 @@ def numeric(scope, e):
     return isinstance(e, ast.Call) and _numeric_call(scope, e)
 
 
-def numbers(scope):
+def numbers(scope, users):
     """The names of `scope` proved to hold no bool: a parameter nothing rebinds whose
     array annotation names a number type, and a name every binding of which assigns
     what `numeric` proves."""
@@ -246,7 +246,13 @@ def numbers(scope):
         and _number_type(scope, _annotated_dtype(p.annotation), False)
     }
     made = partial(numeric, scope)
-    return typed | {name for name in list(scope.values) if scope.made(name, made)}
+    scope.num.update(typed)
+    pending = set(scope.values)
+    while pending:
+        name = pending.pop()
+        if scope.made(name, made):
+            scope.num.add(name)
+            pending.update(users[name] - scope.num)
 
 
 def _numeric_call(scope, e):

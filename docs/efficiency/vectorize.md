@@ -66,8 +66,11 @@ Each scope gives every local name one kind, or none:
 - a conditional expression whose branches agree.
 
 Indexing an array with anything but a slice or mask gives `elem`, as does indexing a
-`listed`. A name assigned more than once keeps a kind only when every assignment agrees;
-three passes settle names defined from each other. A name with no kind never produces a
+`listed`. A name assigned more than once keeps a kind only when every assignment agrees.
+[Provenance](../../src/pysayme/provenance.py) processes strongly connected groups
+in dependency order. Within a cycle, each new kind triggers reconsideration of
+its users. A conflicting kind becomes permanently unknown for that group.
+A name with no kind never produces a
 finding. A `listed` name is a list, so the numpy form reads it through `np.asarray`
 (`xs * 2` would repeat the list).
 
@@ -224,8 +227,8 @@ An operand holds no bool when it is:
   `np.ndarray[S, np.dtype[np.int32]]`, an abstract one (`np.integer`, `np.floating`,
   `np.number`, ...), with or without `| None`. A union of element types, `np.bool_`,
   `np.generic`, `Any` and a bare `np.ndarray` prove nothing;
-- a name every binding of which assigns one of these, settled in the three passes
-  that settle kinds;
+- a name every binding of which assigns one of these, computed by a worklist after
+  array kinds settle;
 - `.astype(T)`, or `np.asarray`, `np.array`, `np.zeros`, `np.ones` or `np.empty` given
   a dtype `T`, for `T` one of `int`, `float`, `complex`, a numpy number type or its name
   as a string; `np.zeros`, `np.ones` and `np.empty` of a shape alone; `np.arange`
