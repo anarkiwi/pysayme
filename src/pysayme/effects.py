@@ -4,6 +4,7 @@ import ast
 from collections import defaultdict, deque
 from typing import NamedTuple
 
+from . import containers
 from .vecexpr import _own
 
 _CONTROL = (
@@ -25,7 +26,7 @@ class Effects(NamedTuple):
     """Syntactic memory roots and graph-local dependencies.
 
     A root of '?' denotes an indirect expression. Different roots may alias.
-    Calls are unresolved even when their dotted spelling is known. Mutations
+    Calls retain their spelling separately from resolved effects. Mutations
     include possible in-place operators, method receivers and call arguments.
     """
 
@@ -40,6 +41,7 @@ class Effects(NamedTuple):
     calls: frozenset[str]
     control: frozenset[str]
     may_raise: bool
+    containers: containers.ContainerEffects
     unsupported: frozenset[str]
 
     @property
@@ -47,14 +49,16 @@ class Effects(NamedTuple):
         """Explicit dependence only. Independence cannot justify code motion."""
         if self.carried:
             return "carried"
+        if self.containers.shared_writes:
+            return "shared-write"
         if any(
             (
                 self.unsupported,
                 self.mutations,
-                self.calls,
+                self.containers.unresolved,
                 self.control,
                 self.item_reads,
-                self.attribute_reads,
+                self.containers.other_attributes,
             )
         ):
             return "unknown"
@@ -108,7 +112,9 @@ def _syntax(scope, loop):
     accesses = defaultdict(set)
     mutations, calls, control = set(), set(), set()
     may_raise = isinstance(loop, ast.For)
-    for node in _own([head, *loop.body]):
+    nodes = tuple(_own([head, *loop.body]))
+    resolved = containers.analyze(loop, nodes, scope.origins())
+    for node in nodes:
         if not isinstance(
             node,
             (
@@ -134,8 +140,12 @@ def _syntax(scope, loop):
                 accesses[type(node.target), False].add(_root(node.target))
         elif isinstance(node, ast.Call):
             calls.add(scope.res(node.func) or "?")
+            if node in resolved.observers:
+                continue
             if isinstance(node.func, ast.Attribute):
                 mutations.add(_root(node.func.value))
+            if node in resolved.appends:
+                continue
             mutations.update(map(_root, node.args))
             mutations.update(_root(kw.value) for kw in node.keywords)
         elif isinstance(node, _CONTROL):
@@ -145,6 +155,7 @@ def _syntax(scope, loop):
         yield frozenset(accesses[kind, True])
     yield from map(frozenset, (mutations, calls, control))
     yield may_raise
+    yield resolved
 
 
 def summarize(scope, loop: ast.For | ast.While) -> Effects:

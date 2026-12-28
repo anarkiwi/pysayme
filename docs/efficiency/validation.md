@@ -108,3 +108,20 @@ allows name-flow queries. Eligibility for a numerical rewrite requires
 additional checks. Unsupported reasons overlap because any unsupported node
 can exclude a whole function. Generator expressions affected 613 loops and
 lambdas affected 334.
+
+### Container effects on the pinned snapshots
+
+| Package | Carried | Shared write | Unknown | Resolved append calls | Resolved observers |
+|---|---:|---:|---:|---:|---:|
+| sigmfalyzer | 220 | 190 | 1,060 | 173 | 4 |
+| tactira_torchsig | 145 | 78 | 467 | 108 | 0 |
+| pysayme | 40 | 55 | 438 | 46 | 0 |
+
+Against the [AST control](xdsl.md#ast-control), 323 previously unknown loops
+write an outer container. No loop in these snapshots qualified as independent.
+Gate findings matched on all three snapshots. Only sigmfalyzer advice changed,
+from 610 to 608 records. Two `PARALLEL` recommendations disappeared.
+In `waterfall.py:402`, each pyramid level depends on the last. In
+`wifi.py:1081`, grouping inspects the last group before appending.
+The resulting sigmfalyzer digest is
+`c00a0ef420a194761b6ecbdb18f7e977cd5a8c393010a66355ea1e186b520b56`.

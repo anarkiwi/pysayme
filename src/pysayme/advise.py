@@ -516,6 +516,8 @@ class _Advisor:
             return
         if fl.shared or fl.early or per_iter < PER_ITER or cost < MIN_COST:
             return
+        if fl.collect and self.sc.effects(node).containers.reused_outputs:
+            return
         io = self.has_io(node)
         kind = "CONCURRENT" if io else "PARALLEL"
         self.marked[id(node)] = kind
@@ -587,6 +589,12 @@ class _Advisor:
         if isinstance(s, ast.For):
             self.pairwise(s, chain)
 
+    def _linear(self, node):
+        site = self.sc.origins().get(node)
+        return (
+            isinstance(site, ast.List) if site is not None else node.id in self.listish
+        )
+
     def pattern(self, n, s, stored, chain_trip, seen):
         """Advice on node `n` of statement `s`, inside loops that store `stored`."""
         if isinstance(n, ast.Compare) and any(
@@ -595,7 +603,7 @@ class _Advisor:
             right = n.comparators[-1]
             if (
                 isinstance(right, ast.Name)
-                and right.id in self.listish
+                and self._linear(right)
                 and ("m", right.id) not in seen
             ):
                 seen.add(("m", right.id))
@@ -614,7 +622,7 @@ class _Advisor:
             name, attr = n.func.value.id, n.func.attr
             if (
                 attr in ("index", "count", "remove")
-                and name in self.listish
+                and self._linear(n.func.value)
                 and ("m", name) not in seen
             ):
                 seen.add(("m", name))

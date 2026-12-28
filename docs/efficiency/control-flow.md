@@ -1,8 +1,9 @@
 # Loop structure and control flow
 
 The [scope pass manager](vectorize.md#analysis-passes) provides these cached
-queries. The static scans share the first. The others run on demand, including
-during corpus validation. They do not change gate decisions or advice scores.
+queries. The scans share iteration descriptions. Other queries run on demand.
+The advisor uses container origins and effects for list scans and concurrency
+recommendations. The vectorization gate does not depend on these queries.
 
 | Query | Result |
 |---|---|
@@ -10,6 +11,7 @@ during corpus validation. They do not change gate decisions or advice scores.
 | `scope.graph()` | [Control-flow graph](../../src/pysayme/controlflow.py), statement entry blocks and loop regions |
 | `scope.flow()` | [Dataflow facts](../../src/pysayme/dataflow.py) for a complete graph |
 | `scope.scalar_hints()` | [Scalar annotations](../../src/pysayme/annotations.py) by reachable name load |
+| `scope.origins()` | [Literal allocation sites](../../src/pysayme/origins.py) by reachable name load |
 | `scope.effects(loop)` | [Effects](../../src/pysayme/effects.py) and explicit dependencies of repeated steps |
 
 The iteration description retains the original AST, ordered target names,
@@ -87,7 +89,31 @@ unresolved. `may_raise` includes implicit iteration and name access.
 
 - `carried` means a local write can reach a backedge and a subsequent iteration
   can read that name before overwriting it.
+- `shared-write` means the loop can append to a list or assign an item in a
+  list or dictionary allocated outside its repeated steps. A carried name
+  takes precedence. This classification does not establish a read dependency.
 - `unknown` includes incomplete graphs, unreachable headers, calls, explicit
-  control transfers, mutations and memory accesses without a known carried name.
+  control transfers, unresolved mutations and other memory accesses.
 - `independent` means no explicit dependency was found in the model. Implicit
   exceptions and operator dispatch can still prevent motion or reordering.
+
+### Container aliases and calls
+
+The same copy analysis tracks scalar annotations and list, dictionary and set
+literals. A load must resolve to one allocation site along every incoming
+path. A site within a loop can create a different object on each iteration.
+An unknown origin implies no separation guarantee.
+
+[Container effects](../../src/pysayme/containers.py) distinguish list
+`append(value)`, zero-argument shallow copies and dictionary view methods.
+An append writes the list and can retain the argument. Evaluating that
+argument can have separate effects. Other calls remain unresolved, including
+methods with ambiguous receivers, argument unpacking or unsupported signatures.
+The inventory counts calls per loop, so nested calls can contribute to more
+than one loop summary.
+
+The advisor uses literal origins to identify linear membership scans through
+aliases. It withholds parallel and concurrent advice when an outer list used
+for append also appears elsewhere in the repeated steps or is the loop's
+direct iterable. This guard is conservative about extra references. Indirect
+aliases through object fields, views and arbitrary callees remain unmodeled.

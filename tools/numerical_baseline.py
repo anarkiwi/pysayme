@@ -48,9 +48,15 @@ def inventory(tree, cfg, report):
             continue
         report["forms"].update(i.kind for i in iterations.values())
         report["scalar_reads"].update(scope.scalar_hints().values())
-        report["dependencies"].update(
-            scope.effects(loop).dependency for loop in iterations
-        )
+        for loop in iterations:
+            effects = scope.effects(loop)
+            report["dependencies"][effects.dependency] += 1
+            calls = effects.containers
+            report["calls"].update(
+                observe=len(calls.observers),
+                append=len(calls.appends),
+                unresolved=len(calls.unresolved),
+            )
         graph = scope.graph()
         if not graph.complete:
             report["coverage"]["incomplete"] += len(iterations)
@@ -80,7 +86,14 @@ def measure(repo: Path, package: str, revision: str = "HEAD", *, flow=False) -> 
     kinds, tiers = Counter(), Counter()
     report = {
         key: Counter()
-        for key in ("forms", "coverage", "unsupported", "scalar_reads", "dependencies")
+        for key in (
+            "forms",
+            "coverage",
+            "unsupported",
+            "scalar_reads",
+            "dependencies",
+            "calls",
+        )
     }
     count = 0
     for name, source in sources(repo, package, commit):
