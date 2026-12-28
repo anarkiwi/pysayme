@@ -14,6 +14,7 @@ belong in CI and which to run by hand.
   parsing, plus a cProfile run for `--profile`.
 - Detail: [vectorize.md](vectorize.md).
 - [xDSL evaluation](xdsl.md) covers numerical passes and the AST benchmark.
+- [Type inference comparison](type-inference.md) measures how much more loop analysis type information enables.
 
 ## Is the same work computed twice at runtime?
 

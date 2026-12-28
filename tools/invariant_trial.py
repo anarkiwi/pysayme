@@ -43,14 +43,21 @@ def _builtin(node, names):
     )
 
 
-def _slice(loop, env):
+def _slice(loop, env, lookup):
     """Extract integer arithmetic and its source locations from straight-line code."""
     values = {**env, loop.target.id: "varying"}
     operations, nodes = [], []
 
     def visit(expr):
         if isinstance(expr, ast.Name):
-            return values.get(expr.id)
+            value = values.get(expr.id)
+            if (
+                lookup is not None
+                and isinstance(expr.ctx, ast.Load)
+                and expr.id not in values
+            ):
+                value = lookup(expr)
+            return value
         if _literal(expr):
             return f"#{expr.value}"
         if not isinstance(expr, ast.BinOp) or type(expr.op) not in OPS:
@@ -126,7 +133,7 @@ def _bindings(tree):
     return reserved - hidden, hidden
 
 
-def trials(tree):
+def trials(tree, query=None):
     """Yield each considered loop, its exclusion reason or its dependency slice."""
     available, hidden = _bindings(tree)
     for _, fn, scope in vectorize.scopes(tree, Config()):
@@ -141,10 +148,18 @@ def trials(tree):
                 and (_literal(values[0]) or _builtin(values[0], available - {"range"}))
             ):
                 env[name] = "$" + name
+
+        def lookup(expr, current=scope):
+            if expr.id not in hidden and current.once(expr.id) and query(expr) == "int":
+                return "$" + expr.id
+            return None
+
         for loop in scope.nodes():
             if isinstance(loop, (ast.For, ast.While)):
                 reason = _reason(loop, available)
-                ops, nodes = ([], []) if reason else _slice(loop, env)
+                ops, nodes = (
+                    ([], []) if reason else _slice(loop, env, lookup if query else None)
+                )
                 yield loop, reason or (
                     "eligible" if ops else "no scalar slice"
                 ), ops, nodes
