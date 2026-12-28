@@ -47,7 +47,9 @@ def outer(xs):
         return 1
 """
     tree = ast.parse(source)
-    _, (_, fn, scope), (_, inner, nested) = vectorize.scopes(tree, Config())
+    scopes = {name: (fn, sc) for name, fn, sc in vectorize.scopes(tree, Config())}
+    fn, scope = scopes["outer"]
+    inner, nested = scopes["outer.inner"]
     advisor = _Advisor(scope, "a.py", "outer", {"fns": {}, "defs": {}})
     assert "findings" not in scope.passes.stats()
     assert inner.body[0] not in scope.nodes()
