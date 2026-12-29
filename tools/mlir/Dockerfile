@@ -1,4 +1,4 @@
-FROM ubuntu:24.04 AS runtime
+FROM ubuntu:26.04 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends libmlir-19 mlir-19-tools \
     && rm -rf /var/lib/apt/lists/*
 
