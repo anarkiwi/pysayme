@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, call
 
 import numpy as np
+import psutil
 import pytest
 
 from conftest import write_tree
@@ -349,8 +350,7 @@ def leaving(task):
     if path:
         multiprocessing.util.Finalize(None, leave, exitpriority=0)
     tracker = resource_tracker._resource_tracker._pid  # pylint: disable=W0212
-    with open(f"/proc/{tracker}/stat", encoding="ascii") as stat:
-        parent = int(stat.read().rpartition(")")[2].split()[1])
+    parent = psutil.Process(tracker).ppid()
     return parent == os.getpid() and os.getsid(tracker) != os.getsid(0) == os.getpid()
 
 
@@ -662,11 +662,12 @@ def test_exit_notification_without_pidfd(monkeypatch):
     # pylint: disable=protected-access
     monkeypatch.delattr(os, "pidfd_open")
     events = MagicMock()
-    queue = events.kqueue.return_value.__enter__.return_value
+    queue = events.kqueue.return_value
     with subprocess.Popen(
         [sys.executable, "-c", "input()"], stdin=subprocess.PIPE
     ) as child:
         runtime._wait_exit(child.pid, PATIENCE, events)
+        queue.close.assert_called_once_with()
         events.kevent.assert_called_once_with(
             child.pid, filter=events.KQ_FILTER_PROC, fflags=events.KQ_NOTE_EXIT
         )
@@ -675,3 +676,15 @@ def test_exit_notification_without_pidfd(monkeypatch):
             call(None, 1, PATIENCE),
         ]
         child.communicate(b"done\n")
+
+
+def test_group_signal_permission_requires_a_dead_leader(monkeypatch):
+    # pylint: disable=protected-access
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "kill", MagicMock())
+    monkeypatch.setattr(os, "killpg", MagicMock(side_effect=PermissionError))
+    monkeypatch.setattr(runtime, "_left", lambda pid: False)
+    with pytest.raises(PermissionError):
+        runtime._kill(42)
+    monkeypatch.setattr(runtime, "_left", lambda pid: True)
+    runtime._kill(42)

@@ -23,6 +23,7 @@ import threading
 import time
 import warnings
 from collections import defaultdict
+from contextlib import closing
 from multiprocessing import resource_tracker
 from pathlib import Path
 from typing import NamedTuple
@@ -379,7 +380,7 @@ def _wait_exit(pid, seconds, events=select):
             finally:
                 os.close(watch)
         elif hasattr(events, "kqueue"):
-            with events.kqueue() as queue:
+            with closing(events.kqueue()) as queue:
                 with _LOCK:
                     if _left(pid) is not False:
                         return
@@ -406,6 +407,10 @@ def _kill(pid):
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # Darwin reports EPERM for a group containing only a zombie.
+        if sys.platform != "darwin" or not _left(pid):
+            raise
 
 
 _TAGS = {
