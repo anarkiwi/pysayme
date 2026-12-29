@@ -321,6 +321,7 @@ class _Advisor:
         if self.trace is not None:
             for node in self.iterations:
                 self.trace[node] = {"reason": "not visited", "findings": []}
+        self.dict_literals = {}
         self.listish, self.strs = self.containers()
 
     @analysis
@@ -347,6 +348,8 @@ class _Advisor:
             name = _assigned_name(n)
             if name is not None:
                 v = n.value
+                if isinstance(v, ast.Dict):
+                    self.dict_literals[n.targets[0]] = v
                 call = self.sc.res(v.func) if isinstance(v, ast.Call) else None
                 if isinstance(v, (ast.List, ast.ListComp, ast.Tuple)) or call in (
                     "list",
@@ -368,6 +371,24 @@ class _Advisor:
     def trip(self, node):
         if isinstance(node, ast.While):
             return UNKNOWN_TRIP
+        it = node.iter
+        if (
+            isinstance(it, ast.Call)
+            and isinstance(it.func, ast.Attribute)
+            and it.func.attr in ("items", "values", "keys")
+            and not it.args
+            and not it.keywords
+        ):
+            it = it.func.value
+        if isinstance(it, ast.Name) and self.dict_literals:
+            graph = self.sc.graph()
+            start = graph.starts.get(node)
+            if start is not None and len(graph.pred[start]) == 1:
+                previous = graph.blocks[graph.pred[start][0]]
+                if it.id in previous.writes:
+                    it = self.dict_literals.get(previous.node, it)
+        if isinstance(it, ast.Dict) and None not in it.keys:
+            return len(it.keys)
         return self.iter_trip(node.iter)
 
     def iter_trip(self, it):
@@ -1063,14 +1084,17 @@ def trace_loops(
         "serial_cost": serial_cost,
     }
     out = []
+    profile_path = rel
+    if profile and rel.startswith("../"):
+        profile_path = (cfg.base / rel).resolve().as_posix()
     for qual, fn, sc in scopes:
         if not profile:
             measured = None
         elif fn is None:
-            measured = profile.find(rel, "<module>", 1, 1)
+            measured = profile.find(profile_path, "<module>", 1, 1)
         else:
             first = min([d.lineno for d in fn.decorator_list] + [fn.lineno])
-            measured = profile.find(rel, fn.name, first, fn.lineno)
+            measured = profile.find(profile_path, fn.name, first, fn.lineno)
         out += _Advisor(sc, rel, qual, ctx, measured).run()
     return out
 

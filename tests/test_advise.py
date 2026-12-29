@@ -635,7 +635,8 @@ def test_advise_ranks_and_filters(project):
 def test_cli_advise_never_fails(project, capsys):
     cfg = str(project / "pyproject.toml")
     assert main(["advise", "--config", cfg, "--min-score", "0"]) == 0
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
+    assert "static estimates" in err and "--profile" in err
     assert "  1." in out and "PAIRWISE" in out
     assert main(["advise", "--config", cfg, "--kind", "PARALLEL"]) == 0
     assert "nothing worth refactoring" in capsys.readouterr().out
@@ -745,3 +746,22 @@ def test_cli_profile(profiled, capsys):
         == 2
     )
     assert "cannot read profile" in capsys.readouterr().err
+
+
+def test_cli_profile_external_checkout(profiled, capsys):
+    checkout = profiled / "tool"
+    checkout.mkdir()
+    args = [
+        "advise",
+        "--config",
+        str(checkout / "pyproject.toml"),
+        "--min-score",
+        "0",
+        "--profile",
+        str(profiled / "out.prof"),
+        str(profiled / "src"),
+    ]
+    assert main(args) == 0
+    out, err = capsys.readouterr()
+    assert "measured function times" in err and "estimated loop shares" in err
+    assert "../src/work.py" in out and "hot" in out and "cold" not in out

@@ -410,8 +410,12 @@ in another function, is not seen. Under `--profile` both kinds score on cumulati
 
 ### Score
 
+Without `--profile`, `advise` ranks code by static estimates. A loop formatting a
+small dictionary can score highly when the size is unknown. The CLI identifies
+the ranking method on stderr and writes ranked findings to stdout.
+
 Cost is a static proxy:
-- trip count: a literal list, tuple or set's length, a literal `range`'s, 1 000 for an
+- trip count: a literal list, tuple, set or dictionary's length, a literal `range`'s, 1 000 for an
   array, 100 for anything else and for a `while`;
 - weight per node: 1 per operator, subscript or attribute; 3 for a cheap builtin or
   `math` call; 30 for an `array-libs` call; 15 for another method (25 for an I/O one);
@@ -432,12 +436,16 @@ callee that writes a global or a file is invisible); "unknown means 100" oversta
 short lists; and a project that already parallelizes at a higher level sees advice there
 that it has taken. The ranking says where to look first; a profiler confirms it.
 
-### `advise --profile`: measured time instead of a guess
+### `advise --profile` with measured function times
 
 ```
 python -m cProfile -o out.prof -m pytest tests/test_hot_path.py
 pysayme advise --profile out.prof
 ```
+
+For a root outside the config directory, use the same checkout that produced
+the profile. PySayMe matches its absolute source filenames and displays paths
+relative to the config directory.
 
 A pstats file records time per function. `advise` matches each function by file (equal, or
 a path ending in it), name, and a definition line between its first decorator and its

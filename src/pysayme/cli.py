@@ -300,7 +300,10 @@ def parser():
         "identical input (also on with trace = true)",
     )
     c.add_argument("--all", action="store_true", help="include allowlisted matches")
-    d = sub.add_parser("advise", help="rank loops worth refactoring (never fails)")
+    d = sub.add_parser(
+        "advise",
+        help="rank loops by static estimates or --profile function times (never fails)",
+    )
     _common(d)
     d.add_argument("--top", type=int, default=20, help="items to show (0: all)")
     d.add_argument(
@@ -347,6 +350,13 @@ def _advise(a):
     found = advise.advise(
         files, cfg, a.top, a.min_score, tuple(a.kind or ()), prof, a.include_unprofiled
     )
+    if found:
+        basis = (
+            "measured function times with estimated loop shares"
+            if prof
+            else "static estimates only. Use --profile with cProfile data to rank by function time"
+        )
+        print(f"pysayme: ranking by {basis}", file=sys.stderr)
     for i, item in enumerate(found, 1):
         print(f"{i:3d}. {item}")
     if not found:

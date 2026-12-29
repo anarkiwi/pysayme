@@ -18,7 +18,7 @@ here: whether an array is dead, half unread or wider than its tests need is a po
 (`pysayme.policy`).
 
 The children are forked after collection and after the test's session and module fixtures
-are set up, so nothing a probe does reaches the parent or another probe. A test is probed
+are set up. External effects can escape the child. A test is probed
 only when its observed run passed (a ``probe_skip`` says ``failed`` or ``skipped``
 otherwise). Forking while other threads run can deadlock the child (a thread pool's lock,
 held by a thread the child does not have): a test is not probed, and ``probe_skip`` says
@@ -50,6 +50,7 @@ from . import arraylike, churn, naming, policy, trace
 from .arraylike import isa
 from .arrays import returned
 
+_THREAD_START = threading.Thread.start.__code__
 ENV = "PYSAYME_PROBES"
 BACKEND = "probes"
 #: Smallest array, in bytes, probed.
@@ -273,6 +274,24 @@ class Watch(trace.Tool):
         self.applied = 0
         self.tool = None
         self.names = naming.Names()
+        self.owner = threading.get_ident()
+        self.skip = None
+
+    def audit(self, event, args):
+        """Intercept Python file writes from project code in the disposable child."""
+        if self.tool is None or event != "open":
+            return
+        path, _, flags = args
+        if isinstance(path, int) or not flags & (
+            os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC
+        ):
+            return
+        frame = sys._getframe(1)
+        while frame:
+            if self.name(frame.f_code):
+                self.skip = "file_write"
+                raise PermissionError("file output during a PySayMe probe")
+            frame = frame.f_back
 
     def name(self, code) -> str:
         """The project-relative path of `code`'s file, test code included
@@ -281,6 +300,10 @@ class Watch(trace.Tool):
 
     def returned(self, code, _offset, value):
         try:
+            if threading.get_ident() != self.owner or code is _THREAD_START:
+                self.skip = "threaded"
+            if self.skip:
+                return None
             rel = self.name(code)
             if not rel or trace.accessor(code):
                 return sys.monitoring.DISABLE
@@ -402,6 +425,7 @@ def _child(item, target, min_bytes, write) -> None:
     signal.alarm(TIMEOUT)
     single_threaded()
     watch = Watch(target, min_bytes)
+    sys.addaudithook(watch.audit)
     watch.start()
     try:
         reports = runtestprotocol(item, log=False, nextitem=item)
@@ -409,6 +433,7 @@ def _child(item, target, min_bytes, write) -> None:
         watch.stop()
     payload = pickle.dumps(
         {
+            "skip": watch.skip,
             "outcome": tuple((r.when, r.outcome) for r in reports),
             "passed": all(r.outcome == "passed" for r in reports),
             "prints": watch.prints,
@@ -419,6 +444,10 @@ def _child(item, target, min_bytes, write) -> None:
     view = memoryview(payload)
     while view:
         view = view[os.write(write, view) :]
+
+
+class _Inconclusive(Exception):
+    """One run invalidates the test's entire set of counterfactuals."""
 
 
 def run(item, target=None, min_bytes=MIN_BYTES):
@@ -453,9 +482,12 @@ def run(item, target=None, min_bytes=MIN_BYTES):
     os.close(out)
     os.waitpid(pid, 0)
     try:
-        return pickle.loads(b"".join(chunks))
+        result = pickle.loads(b"".join(chunks))
     except Exception:  # pylint: disable=broad-exception-caught
         return None
+    if result["skip"]:
+        raise _Inconclusive(result["skip"])
+    return result
 
 
 def unstable(one, two):
@@ -523,6 +555,14 @@ class Prober:
                  "threads": running}
             )  # fmt: skip
             return
+        try:
+            self._probe(item)
+        except _Inconclusive as exc:
+            self.rows.append(
+                {"kind": "probe_skip", "test": item.nodeid, "why": str(exc)}
+            )
+
+    def _probe(self, item):
         base = self.run(item, None, self.min_bytes)
         if base is None or not base["passed"]:
             why = "died" if base is None else _not_passed(base["outcome"])
@@ -545,9 +585,13 @@ class Prober:
                 {"kind": "probe_skip", "test": item.nodeid, "why": "unstable"}
             )
             return
-        for (func, at), got in chosen:
-            self.counts[(func, at)] += 1
-            self.rows.append(self._array(item, base, left_out, func, at, got))
+        rows = [
+            self._array(item, base, left_out, func, at, got)
+            for (func, at), got in chosen
+        ]
+        self.rows.extend(rows)
+        for key, _ in chosen:
+            self.counts[key] += 1
 
     def _array(self, item, base, left_out, func, at, got) -> dict:
         after = [
