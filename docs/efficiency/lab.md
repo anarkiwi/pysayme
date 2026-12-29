@@ -2,7 +2,7 @@
 
 The development lab separates source collection, representation choice and
 MLIR pass experiments. It runs from the repository root. Install the optional
-lab group for DuckDB and [Stoneburner MLIR](https://github.com/anarkiwi/stoneburner-mlir), then build the [MLIR image](../../tools/mlir/Dockerfile).
+lab group for xDSL, DuckDB and [Stoneburner MLIR](https://github.com/anarkiwi/stoneburner-mlir), then build the [MLIR image](../../tools/mlir/Dockerfile).
 
 ```sh
 uv sync --group dev --group lab
@@ -10,6 +10,7 @@ docker build -t pysayme-mlir:19 tools/mlir
 source .venv/bin/activate
 python -m tools.lab extract tools/lab/corpus.toml
 python -m tools.lab lower
+python -m tools.lab represent
 python -m tools.lab --opt docker trial scalar canonicalize cse loop-invariant-code-motion
 python -m tools.lab --opt docker trial index canonicalize cse
 python -m tools.lab --opt docker trial fold canonicalize
@@ -23,6 +24,41 @@ snapshot and writes `train.json` and `holdout.json` with IR, per-loop exclusions
 expectations and whole-program regression verdicts. Trial runs only the training
 split. The result includes observations keyed by IR symbol, a state digest
 and elapsed nanoseconds including process startup.
+
+## Structural coverage
+
+Run `represent` after `lower`. Repeat `--project NAME` to restrict the report
+to selected projects. Add `--emit` to write program-local xDSL modules in
+`ir/<program_id>.mlir`. These contain source literals. Keep private inputs
+and their artifacts local.
+
+Each `py.syntax` occurrence has a source ID, slot, AST kind, coordinates and
+literal fields. Regions group ordered children by field, including loop
+alternatives and lazy operands. The iterator protocol is recorded as a tag.
+`py.cfg` carries a scope's entry, exit and unsupported constructs. Each
+`py.step` links to its syntax occurrence where available and branches to
+ordered successors. The lab verifies the module and recovers syntax records
+and graph edges from it before counting coverage. This IR describes structure.
+No Python evaluation order or executable transformation is implied by region
+order. Unmodeled syntax remains opaque.
+
+`representation.json` includes the summary and loop rows keyed by
+`program_id:op_id`. Join gap IDs to `facts/operations.parquet` using the
+program ID and occurrence ID. The denominator is the loop inventory from
+the fact store across both splits. The command checks that lowering accounts
+for the same loops. Comprehensions and async iteration outside that inventory
+remain in the syntax tree. Each expression counts once in its nearest loop,
+including the header and else suite. Nested definitions reset ownership.
+
+`representation.md` ranks gaps by affected loops. A sole gap can occur
+multiple times. Its removal would clear the recorded expression gaps in
+that loop, without guaranteeing projection eligibility. Value hints exclude
+assignment and deletion targets. Effects describe individual expressions,
+excluding children, implicit iteration, statement effects and exceptions.
+Calls, descriptors and indexing retain unknown dispatch even with a result
+hint. An array access tag identifies a hinted base only. Read the separate
+validation report for measured pass outcomes. Neither report proves Python
+equivalence.
 
 ## Inputs and replay
 

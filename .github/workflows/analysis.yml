@@ -47,6 +47,9 @@ jobs:
           python -m tools.lab --work build/before diagnose
           python -m tools.lab --work build/before recommend
           python -m tools.lab lower
+          python -m tools.lab represent
+          cp build/lab/representation.{json,md} build/analysis/
+          cat build/lab/representation.md >> "$GITHUB_STEP_SUMMARY"
           python -m tools.lab diagnose
           python -m tools.lab recommend
           python -m tools.lab --opt docker explore

@@ -13,7 +13,7 @@ def read(work, name):
     return json.loads((work / f"{name}.json").read_text(encoding="utf-8"))
 
 
-def _save(work, name, data):
+def save(work, name, data):
     (work / f"{name}.json").write_text(
         json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -35,7 +35,7 @@ def explore(work, depth, opt):
         for task in projections.KINDS
         if task in labeled
     }
-    _save(
+    save(
         work,
         "graphs",
         {
@@ -69,7 +69,7 @@ def minimize(work, costs):
         plan["paired"] = paired.compare(directory, task, graph, steps, context)
         plan["study"] = str(directory.relative_to(work))
         plans[task] = plan
-    _save(
+    save(
         work,
         "plans",
         {
@@ -108,7 +108,7 @@ def validate(work, opt):
     for splits in results.values():
         for result in splits.values():
             failures.extend(result["missed"] + result["excluded"])
-    _save(
+    save(
         work,
         "validation",
         {
@@ -212,7 +212,7 @@ def _judgments(holdout, results):
 def diagnose(work, projects):
     holdout = read(work, "holdout")
     data = discovery.diagnose(holdout, projects)
-    _save(work, "diagnosis", {"input": _id(holdout), **data})
+    save(work, "diagnosis", {"input": _id(holdout), **data})
     return {
         "loops": len(data["loops"]),
         "covered": data["covered"],
@@ -230,7 +230,7 @@ def _diagnosis(work, holdout):
 def recommend(work, costs):
     data = _diagnosis(work, read(work, "holdout"))
     plan = discovery.recommend(data, costs)
-    _save(work, "recommendations", {"input": _id(data), **plan})
+    save(work, "recommendations", {"input": _id(data), **plan})
     return {
         "frontier": [
             {k: v for k, v in point.items() if k != "loops"}
@@ -250,9 +250,7 @@ def verify(work, baseline):
     if not old < new:
         raise ValueError("verification requires additional capabilities")
     result = verification.compare(data, plan, holdout, new - old)
-    _save(
-        work, "verification", {"input": _id(holdout), "forecast": _id(plan), **result}
-    )
+    save(work, "verification", {"input": _id(holdout), "forecast": _id(plan), **result})
     return {
         "predicted": len(result["predicted"]),
         "gained": len(result["gained"]),

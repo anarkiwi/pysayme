@@ -24,6 +24,9 @@ def _arguments():
     actions.add_parser("diagnose").add_argument(
         "--project", action="append", default=[]
     )
+    represent = actions.add_parser("represent")
+    represent.add_argument("--project", action="append", default=[])
+    represent.add_argument("--emit", action="store_true")
     actions.add_parser("recommend").add_argument("--costs", type=Path)
     trial = actions.add_parser("trial")
     trial.add_argument("task", choices=projections.KINDS)
@@ -52,6 +55,10 @@ def main():
                 json.dumps(data, sort_keys=True), encoding="utf-8"
             )
             summary[split] = {k: len(data[k]) for k in ("cases", "checks", "rejected")}
+    elif args.command == "represent":
+        from . import representation  # pylint: disable=import-outside-toplevel
+
+        summary = representation.run(args.work, args.project, args.emit)
     elif args.command == "verify":
         summary = experiment.verify(args.work, args.baseline)
     elif args.command == "explore":
