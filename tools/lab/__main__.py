@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import pipeline, projections, store
+from . import experiment, pipeline, projections, store
 
 
 def main():
@@ -19,6 +19,10 @@ def main():
     trial = actions.add_parser("trial")
     trial.add_argument("task", choices=projections.KINDS)
     trial.add_argument("passes", nargs="*")
+    actions.add_parser("explore").add_argument("--depth", type=int, default=3)
+    actions.add_parser("minimize").add_argument("--costs", type=Path)
+    actions.add_parser("validate")
+    actions.add_parser("report")
     args = parser.parse_args()
     directory = args.work / "facts"
     if args.command == "extract":
@@ -31,6 +35,15 @@ def main():
                 json.dumps(data, sort_keys=True), encoding="utf-8"
             )
             summary[split] = {k: len(data[k]) for k in ("cases", "checks", "rejected")}
+    elif args.command == "explore":
+        summary = experiment.explore(args.work, args.depth, args.opt)
+    elif args.command == "minimize":
+        costs = json.loads(args.costs.read_text(encoding="utf-8")) if args.costs else {}
+        summary = experiment.minimize(args.work, costs)
+    elif args.command == "validate":
+        summary = experiment.validate(args.work, args.opt)
+    elif args.command == "report":
+        summary = experiment.report(args.work)
     else:
         data = json.loads((args.work / "train.json").read_text(encoding="utf-8"))
         functions = pipeline.initial(data, args.task)
@@ -42,6 +55,8 @@ def main():
             "observed": pipeline.observe(args.task, outputs),
         }
     print(json.dumps(summary, sort_keys=True, indent=2))
+    if summary.get("failures"):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

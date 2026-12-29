@@ -93,3 +93,19 @@ def test_mlir_trial(tmp_path, monkeypatch, capsys):
             expected = data["cases"][name]["expected"]
             if expected is not None:
                 assert outcome == expected
+
+
+def test_zero_budget_reports_unsatisfied_objectives(tmp_path, monkeypatch):
+    opt = os.getenv("LAB_OPT")
+    if not opt:
+        pytest.skip("MLIR lab integration")
+    _command(monkeypatch, tmp_path, "extract", MANIFEST)
+    _command(monkeypatch, tmp_path, "lower")
+    _command(monkeypatch, tmp_path, "--opt", opt, "explore", "--depth", 0)
+    _command(monkeypatch, tmp_path, "minimize")
+    with pytest.raises(SystemExit, match="1"):
+        _command(monkeypatch, tmp_path, "--opt", opt, "validate")
+    with pytest.raises(SystemExit, match="1"):
+        _command(monkeypatch, tmp_path, "report")
+    text = (tmp_path / "report.md").read_text()
+    assert "empty pipeline" in text and "pointwise/inplace" in text

@@ -133,3 +133,16 @@ def f(a, n):
         a[0] = i
 """
 expected = { affine = false }
+
+[[case]]
+family = "copies"
+name = "literal"
+split = "train"
+source = """
+def f(a, n):
+    factor = 1
+    unit = factor
+    for i in range(n):
+        a[i] = i*unit
+"""
+expected = { scalar = {inside = 0, total = 0} }

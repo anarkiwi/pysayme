@@ -80,3 +80,92 @@ modules. MLIR failures abort a trial. Costs include serialization and startup.
   [memory-only model](analysis-coverage.md). These pipelines exclude dead
   code elimination because the projection omits data values. A serial result
   alone cannot establish a dependence.
+
+## Choosing a pipeline
+
+After extraction and lowering, run these commands in order. Only exploration
+and validation need the MLIR executable.
+
+```sh
+python -m tools.lab --opt docker explore --depth 3
+python -m tools.lab minimize
+python -m tools.lab --opt docker validate
+python -m tools.lab report
+```
+
+Read `build/lab/report.md` first. The
+[analysis workflow](../../.github/workflows/analysis.yml) includes it in the
+job summary and publishes the three evidence files below. Application source
+and Parquet data remain in the local work directory.
+
+| File | Contents |
+|---|---|
+| `graphs.json` | MLIR version, registry, state digests, observations and measured transitions |
+| `plans.json` | Selected sequences, tradeoffs, alternate orderings, ablations and minimum capability cover |
+| `validation.json` | End-to-end results for training and holdout, missing or excluded objectives and scanner regressions |
+
+### Interpreting a recommendation
+
+1. [Explore](../../tools/lab/search.py) runs each eligible pass from every
+   reachable training state through the chosen depth. Empty sequences and
+   repeated passes are legal. The cache key is the digest of all printed
+   modules in stable symbol order. Equal states share subsequent transitions.
+   Textually different but semantically equivalent modules can remain separate.
+2. Minimize discards candidates that parallelize a labeled dependent loop.
+   It maximizes exact objective matches, then minimizes distinct capability
+   cost, then sequence length. Pass names break remaining ties. The Pareto
+   frontier preserves alternatives on these three axes. Each capability
+   costs one by default. Use `minimize --costs weights.json` with a mapping
+   such as `{"cse": 2, "canonicalize": 3}` to model relative implementation
+   costs. Measured subprocess times are diagnostic and never break ties.
+3. Paths reaching the same state via a superset of capabilities in at
+   least as many steps cannot improve the objective. The search retains
+   incomparable paths. The cover calculation considers unions of their
+   capability sets, maximizing the number of attainable matches across
+   safe pipelines and then minimizing total cost. This is an upper bound
+   on what a single fixed arrangement can match. It assumes a different
+   pipeline can be chosen for each example.
+4. The lab removes all occurrences of each selected pass and records which
+   objectives are lost. It checks adjacent swaps for counterexamples. A
+   dynamic program over the state and remaining pass multiset counts all
+   orders preserving the selected matches and identifies required precedence
+   among those orders. This last result only applies to the selected multiset.
+5. [Validate](../../tools/lab/experiment.py) replays the chosen pipeline as
+   one composition in MLIR, checks the training matches, then evaluates the
+   held-out labels. Missed or excluded labels and scanner regressions fail
+   validation. The report remains available on failure. Artifact digests
+   guard against stale inputs. Unlabeled examples contribute coverage and
+   observations only. Add newly judged counterexamples as separate families
+   and keep an untouched validation split for the next experiment.
+
+The search is exact for the registered passes and depth under deterministic
+printed-IR transitions. Each projection is scored separately. The same
+integer counts can arise from different transformations. They are structural
+targets, not proof of semantic equivalence. Scanner tests provide an
+independent regression check and do not vote for MLIR passes. Use the
+[measured results](validation.md#compiler-experiment) to decide which
+capabilities warrant a Python experiment.
+
+### Adding an objective
+
+Append a case with one synchronous loop. Choose `train` or `holdout` for
+the whole family. Use a fresh work directory after changing inputs.
+
+```toml
+[[case]]
+family = "scaled-index"
+name = "double"
+split = "holdout"
+source = """
+def f(a, n):
+    for i in range(n):
+        a[i] = 2*i
+"""
+expected = { scalar = { inside = 1, total = 1 }, affine = true }
+```
+
+Scalar eligibility is rechecked with integer hints and literal propagation
+disabled separately. Memory models record whether their access expressions
+use a symbolic extent, displacement or non-unit coefficient. These facts
+identify frontend requirements of the current projections. They cannot
+establish that a particular implementation is uniquely necessary.

@@ -144,3 +144,31 @@ had independent stores and carried scalar state. None received parallel
 advice. The small eligible subset limits conclusions about the whole corpus.
 The generated suite additionally compares bounded read/write pairs with
 concrete traces and checks symbolic examples.
+
+### Compiler experiment
+
+The [public manifest](../../tools/lab/corpus.toml) includes 130 programs.
+The lab checks 61 scanner fixtures, eight training projections and four
+held-out projections. The application run appended the same 459 pinned
+source files used in the [affine cross-check](#affine-memory-cross-check).
+It recorded 1,376,836 operation rows across 589 programs. The 2,821 loops
+include module-level loops and fixtures. Only three of the application
+loops qualified for the memory projection and none for the scalar projection.
+The application snapshots add no ground-truth optimization labels.
+
+With MLIR 19.1.1, depth three and unit costs, all 73 expectations matched.
+The scalar search reached 13 distinct IR states with 27 measured transitions.
+Two orders preserved all six scalar training objectives. Both required
+canonicalization before common-subexpression elimination and loop-invariant
+code motion. The latter two passes could run in either order. Removing
+canonicalization lost four matches, removing CSE lost two, and removing
+loop-invariant code motion lost three. Four matched scalar cases required
+integer hints and one required literal propagation. The affine search
+reached two states in six transitions. Only `affine-parallelize` contributed
+a required match.
+
+For PySayMe, this supports testing simplification before expression reuse
+and invariance queries in the integer subset. The corpus gives no reason to
+force a relative order between those two queries. Broader lowering and
+independently judged application cases would provide stronger evidence
+than adding more MLIR passes to this search space.
