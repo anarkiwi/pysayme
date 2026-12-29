@@ -63,6 +63,8 @@ jobs:
         with:
           python-version: "3.12"
       - name: Smoke test checkout discovery, indexing and worker isolation
+        env:
+          AGENT_GUARDS_WORKSTEAL_EXEMPT: Six smoke tests exercise native worker pools with runtime dependencies only.
         run: >-
           uv run --locked --no-dev pytest -o addopts= -p no:pysayme
           tests/test_gate_cli.py::test_cli_check
