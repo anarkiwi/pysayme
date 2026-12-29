@@ -20,7 +20,7 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.13"
-      - run: uv sync --group dev
+      - run: uv sync --group dev --group lab
       - run: docker build -t pysayme-mlir:19 tools/mlir
       - name: Compare the pinned PySayMe snapshot
         run: |
@@ -34,10 +34,11 @@ jobs:
       - name: Compare affine models against MLIR and concrete access traces
         env:
           PYSAYME_MLIR_ORACLE: docker
+          LAB_OPT: docker
         run: |
-          uv run pytest -n auto --dist=worksteal --no-cov \
+          uv run --group lab pytest -n auto --dist=worksteal --no-cov \
             --junitxml=build/analysis/differential.xml \
-            tests/test_affine_model.py tests/test_affine_oracle.py tests/test_analysis_coverage.py
+            tests/test_affine_model.py tests/test_affine_oracle.py tests/test_analysis_coverage.py tests/test_lab*.py
       - uses: actions/upload-artifact@v7
         if: always()
         with:

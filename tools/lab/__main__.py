@@ -1,0 +1,48 @@
+"""Extract a reusable corpus and evaluate MLIR pipelines."""
+
+import argparse
+import json
+from pathlib import Path
+
+from . import pipeline, projections, store
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--work", type=Path, default=Path("build/lab"))
+    parser.add_argument(
+        "--opt", default="mlir-opt-19", help="MLIR 19 executable or docker"
+    )
+    actions = parser.add_subparsers(dest="command", required=True)
+    actions.add_parser("extract").add_argument("manifest", type=Path)
+    actions.add_parser("lower")
+    trial = actions.add_parser("trial")
+    trial.add_argument("task", choices=projections.KINDS)
+    trial.add_argument("passes", nargs="*")
+    args = parser.parse_args()
+    directory = args.work / "facts"
+    if args.command == "extract":
+        summary = store.extract(args.manifest, directory)
+    elif args.command == "lower":
+        summary = {}
+        for split in ("train", "holdout"):
+            data = projections.project(directory, split)
+            (args.work / f"{split}.json").write_text(
+                json.dumps(data, sort_keys=True), encoding="utf-8"
+            )
+            summary[split] = {k: len(data[k]) for k in ("cases", "checks", "rejected")}
+    else:
+        data = json.loads((args.work / "train.json").read_text(encoding="utf-8"))
+        functions = pipeline.initial(data, args.task)
+        outputs, ns = pipeline.run(args.task, functions, args.passes, args.opt)
+        summary = {
+            "pipeline": args.passes,
+            "elapsed_ns": ns,
+            "state": pipeline.digest(outputs),
+            "observed": pipeline.observe(args.task, outputs),
+        }
+    print(json.dumps(summary, sort_keys=True, indent=2))
+
+
+if __name__ == "__main__":
+    main()
