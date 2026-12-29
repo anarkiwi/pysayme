@@ -44,10 +44,10 @@ def test_structural_replay(tmp_path, monkeypatch):
     assert inner["array_accesses"] == 1
     assert outer["unsupported"]
     assert report["summary"]["loops"] == 2
-    assert report["summary"]["linked_calls"] == report["summary"]["call_effects"] == 1
+    assert report["summary"]["linked_calls"] == report["summary"]["call_effects"] == 2
     (call,) = outer["calls"].values()
     assert call["value"] == "int" and call["effect"] == "pure"
-    assert len(inner["gaps"]["effect/Call"]) == 2
+    assert len(inner["gaps"]["effect/Call"]) == 1
     assert "effect/Call" not in outer["gaps"]
     assert "type/Name" in (tmp_path / "representation.md").read_text()
     text = (tmp_path / "ir" / f"{program.key}.mlir").read_text()
@@ -77,3 +77,26 @@ def check_module(text, program):
     )
     with pytest.raises(ValueError, match="syntax loss"):
         ir._measure(syntax, [()], {})  # pylint: disable=protected-access
+
+
+def test_snapshot_isolation(tmp_path, monkeypatch):
+    caller = "from pkg.lib import value\ndef run(xs):\n    for x in xs: value()"
+    programs = [
+        corpus.Program("p", "1", "pkg/lib.py", "train", "def value(): return 3", {}),
+        corpus.Program("p", "1", "pkg/main.py", "train", caller, {}),
+        corpus.Program("p", "2", "pkg/main.py", "train", caller, {}),
+        corpus.Program("q", "1", "pkg/main.py", "holdout", caller + "\n", {}),
+    ]
+    monkeypatch.setattr(corpus, "programs", lambda _: programs)
+    for args in (["extract", "example"], ["lower"], ["represent"]):
+        monkeypatch.setattr(sys, "argv", ["lab", "--work", str(tmp_path), *args])
+        main()
+    report = experiment.read(tmp_path, "representation")
+    assert report["summary"]["targets"] == {"imported": 1}
+    assert report["summary"]["loops"] == 3
+    linked = [(key, loop) for key, loop in report["loops"].items() if loop["calls"]]
+    ((uid, loop),) = linked
+    assert uid.startswith(programs[1].key + ":")
+    (call,) = loop["calls"].values()
+    assert call["callee"].startswith(programs[0].key + ":")
+    assert call["value"] == "int" and call["effect"] == "pure"
