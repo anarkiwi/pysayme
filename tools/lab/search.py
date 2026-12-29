@@ -1,12 +1,12 @@
 """Finite MLIR transition graphs and exact bounded capability selection."""
 
-from collections import deque
+from importlib import import_module
 from itertools import chain
+import json
+from operator import itemgetter
 import math
 
-from tqdm import tqdm
-
-from . import pipeline
+from . import paired, pipeline
 
 
 def _state(task, functions):
@@ -27,42 +27,58 @@ def explore(task, train, depth, opt):
         raise ValueError(f"no labeled training projections for {task}")
     baseline, _ = pipeline.run(task, functions, [], opt)
     root = pipeline.digest(baseline)
-    states = {root: _state(task, baseline)}
-    pending = deque([(root, baseline, 0)])
-    with tqdm(desc=task, unit="transition") as progress:
-        while pending:
-            key, inputs, level = pending.popleft()
-            if level == depth:
-                continue
-            for name in pipeline.PASSES[task]:
-                outputs, ns = pipeline.run(task, inputs, [name], opt)
-                dest = pipeline.digest(outputs)
-                states[key]["edges"][name] = {"to": dest, "ns": ns}
-                if dest not in states:
-                    states[dest] = _state(task, outputs)
-                    pending.append((dest, outputs, level + 1))
-                progress.update()
+    states = {}
+
+    def advance(source, name):
+        key, inputs = source
+        outputs, ns = pipeline.run(task, inputs, [name], opt)
+        dest = pipeline.digest(outputs)
+        states[key]["edges"][name] = {"to": dest, "ns": ns}
+        return dest, outputs
+
+    paths = import_module("stoneburner_mlir").paths
+    for _, (key, inputs) in paths(
+        (root, baseline), pipeline.PASSES[task], depth, advance, key=itemgetter(0)
+    ):
+        if key not in states:
+            states[key] = _state(task, inputs)
     return {"root": root, "depth": depth, "expected": expected, "states": states}
 
 
 def _paths(graph):
-    """Retain labels incomparable in distinct capabilities and path length."""
+    """Replay the frozen graph for offline cost changes."""
+
+    def advance(key, name):
+        return graph["states"][key]["edges"][name]["to"]
+
     root = graph["root"]
-    seen = {root: [frozenset()]}
-    pending = deque([(root, ())])
-    while pending:
-        key, steps = pending.popleft()
-        yield key, steps
-        if len(steps) == graph["depth"]:
-            continue
-        for name, edge in sorted(graph["states"][key]["edges"].items()):
-            path = steps + (name,)
-            used = frozenset(path)
-            dest = edge["to"]
-            labels = seen.setdefault(dest, [])
-            if not any(previous <= used for previous in labels):
-                labels.append(used)
-                pending.append((dest, path))
+    names = graph["states"][root]["edges"]
+    return import_module("stoneburner_mlir").paths(root, names, graph["depth"], advance)
+
+
+def _explain(graph, steps, prefixes):
+    """Find training witnesses for the selected capabilities' shortest arrangement."""
+
+    def observe(case, trial):
+        value = paired.observations(graph, trial)[case]
+        return json.dumps(value, sort_keys=True)
+
+    groups = {name: (name,) for name in steps}
+    cases = sorted(graph["expected"])
+    depth = len(steps)
+
+    def allowed(prefix, name):
+        return prefix + (name,) in prefixes
+
+    # At most one observation per retained prefix, deletion and adjacent swap per case.
+    budget = len(cases) * (len(prefixes) + 2 * depth)
+    corpus = import_module("stoneburner_mlir").Corpus(
+        tuple(steps), cases, observe, budget, merge_states=False
+    )
+    result = corpus.search(groups=groups, depth=depth, allowed=allowed, explain=True)
+    if result["status"] != "matched" or list(result["candidate"]) != steps:
+        raise ValueError("Stoneburner did not reproduce selected pipeline")
+    return result
 
 
 def _score(expected, observed):
@@ -74,10 +90,7 @@ def _score(expected, observed):
 
 
 def _after(graph, steps):
-    state = graph["states"][graph["root"]]
-    for name in steps:
-        state = graph["states"][state["edges"][name]["to"]]
-    return _score(graph["expected"], state["observed"])
+    return _score(graph["expected"], paired.observations(graph, steps))
 
 
 def _cost(steps, weights):
@@ -142,10 +155,23 @@ def _ordering(graph, best):
     }
 
 
+def _swaps(graph, best, evidence):
+    swaps = []
+    for probe in evidence["probes"]:
+        if probe["operation"] == "swap" and probe["case"] is not None:
+            alternate = list(probe["passes"])
+            score = _after(graph, alternate)
+            if score["matched"] != best["matched"] or score["unsafe"]:
+                swaps.append({"passes": alternate, **score})
+    return swaps
+
+
 def minimize(graph, weights):
     """Choose a single safe pipeline and compare with per-case selection."""
     candidates = []
-    for key, steps in _paths(graph):
+    prefixes = set()
+    for steps, key in _paths(graph):
+        prefixes.add(steps)
         observed = graph["states"][key]["observed"]
         score = _score(graph["expected"], observed)
         if not score["unsafe"]:
@@ -167,15 +193,11 @@ def minimize(graph, weights):
             "lost": sorted(set(best["matched"]) - set(score["matched"])),
             "unsafe": score["unsafe"],
         }
-    swaps = []
-    for i in range(1, len(steps)):
-        alternate = steps.copy()
-        alternate[i - 1], alternate[i] = alternate[i], alternate[i - 1]
-        score = _after(graph, alternate)
-        if score["matched"] != best["matched"] or score["unsafe"]:
-            swaps.append({"passes": alternate, **score})
+    evidence = _explain(graph, steps, prefixes)
+    swaps = _swaps(graph, best, evidence)
     return {
         "selected": best,
+        "corpus": evidence,
         "ordering": _ordering(graph, best),
         "frontier": frontier,
         "cover": _cover(candidates, weights),

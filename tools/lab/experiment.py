@@ -2,9 +2,11 @@
 
 from collections import Counter
 from hashlib import sha256
+from importlib.metadata import version
+from pathlib import Path
 import json
 
-from . import discovery, pipeline, projections, search
+from . import discovery, paired, pipeline, projections, search
 
 
 def read(work, name):
@@ -39,6 +41,7 @@ def explore(work, depth, opt):
         {
             "input": _id(train),
             "registry": pipeline.PASSES,
+            "stoneburner": version("stoneburner-mlir"),
             "graphs": graphs,
             "version": pipeline.version(opt),
         },
@@ -51,9 +54,21 @@ def minimize(work, costs):
     weights = search.costs(costs)
     if data["registry"] != pipeline.PASSES:
         raise ValueError("pass registry changed, rerun explore")
-    plans = {
-        task: search.minimize(graph, weights) for task, graph in data["graphs"].items()
-    }
+    if data.get("stoneburner") != version("stoneburner-mlir"):
+        raise ValueError("Stoneburner changed, rerun explore")
+    plans = {}
+    for task, graph in data["graphs"].items():
+        plan = search.minimize(graph, weights)
+        steps = plan["selected"]["passes"]
+        context = {k: data[k] for k in ("version", "stoneburner", "input")}
+        context.update(
+            graph=_id(graph),
+            evaluator=sha256(Path(paired.__file__).read_bytes()).hexdigest(),
+        )
+        directory = work / "studies" / task / _id([context, steps])
+        plan["paired"] = paired.compare(directory, task, graph, steps, context)
+        plan["study"] = str(directory.relative_to(work))
+        plans[task] = plan
     _save(
         work,
         "plans",
@@ -106,6 +121,25 @@ def validate(work, opt):
     return {"failures": failures}
 
 
+def _training_lines(plan, train):
+    evidence, changes = plan["corpus"], plan["paired"]
+    locations = [train["cases"][key]["location"] for key in evidence["witnesses"]]
+    yield "Stoneburner training witnesses — " + ", ".join(locations) + "."
+    yield ""
+    yield (
+        f"Compared with the empty pipeline, matches gained — {len(changes['improved'])}. "
+        f"Matches lost — {len(changes['regressed'])}."
+    )
+    yield ""
+    for example in evidence["counterexamples"]:
+        steps = " → ".join(example["passes"]) or "empty pipeline"
+        location = train["cases"][example["case"]]["location"]
+        yield f"- `{location}` distinguishes the selected pipeline from {steps}."
+    for key in changes["regressed"]:
+        yield f"- Lost baseline match at `{train['cases'][key]['location']}`."
+    yield ""
+
+
 def _task_lines(task, graph, plan, results, train):
     selected = plan["selected"]
     states = graph["states"]
@@ -119,6 +153,7 @@ def _task_lines(task, graph, plan, results, train):
     yield ""
     yield "Selected " + (" → ".join(selected["passes"]) or "the empty pipeline")
     yield ""
+    yield from _training_lines(plan, train)
     for split, score in results.items():
         hits = len(score["matched"])
         total = hits + len(score["missed"]) + len(score["excluded"])
@@ -243,6 +278,7 @@ def _validation_lines(work):
         "# Compiler experiment",
         "",
         graphs["version"].splitlines()[0],
+        f"Stoneburner MLIR {graphs['stoneburner']}",
         "",
         "These recommendations apply only to the labeled projections. "
         "They cannot prove safe Python rewrites.",
