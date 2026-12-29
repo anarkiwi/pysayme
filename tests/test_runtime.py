@@ -662,11 +662,12 @@ def test_exit_notification_without_pidfd(monkeypatch):
     # pylint: disable=protected-access
     monkeypatch.delattr(os, "pidfd_open")
     events = MagicMock()
-    queue = events.kqueue.return_value.__enter__.return_value
+    queue = events.kqueue.return_value
     with subprocess.Popen(
         [sys.executable, "-c", "input()"], stdin=subprocess.PIPE
     ) as child:
         runtime._wait_exit(child.pid, PATIENCE, events)
+        queue.close.assert_called_once_with()
         events.kevent.assert_called_once_with(
             child.pid, filter=events.KQ_FILTER_PROC, fflags=events.KQ_NOTE_EXIT
         )
