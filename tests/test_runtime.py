@@ -14,6 +14,7 @@ import time
 import types
 from multiprocessing import resource_tracker
 from pathlib import Path
+from unittest.mock import MagicMock, call
 
 import numpy as np
 import pytest
@@ -638,3 +639,39 @@ def test_introspect_merges_records(monkeypatch, tmp_path):
 
 if __name__ == "__main__":
     interrupted(sys.argv[1])
+
+
+def test_portable_worker_status(monkeypatch):
+    # pylint: disable=protected-access
+    monkeypatch.delattr(os, "process_cpu_count", raising=False)
+    monkeypatch.delattr(os, "sched_getaffinity")
+    monkeypatch.setattr(runtime, "_quota_cpus", lambda: None)
+    assert runtime.cpu_total() == os.cpu_count()
+    monkeypatch.delattr(os, "waitid")
+    with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+        with os.fdopen(os.pidfd_open(child.pid), "rb", buffering=0) as watch:
+            assert select.select([watch], [], [], PATIENCE)[0]
+        assert runtime._left(child.pid) is True
+    assert runtime._left(child.pid) is None
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert runtime._worker_memory(os.getpid()) > 0
+    assert not runtime.status(child.pid)
+
+
+def test_exit_notification_without_pidfd(monkeypatch):
+    # pylint: disable=protected-access
+    monkeypatch.delattr(os, "pidfd_open")
+    events = MagicMock()
+    queue = events.kqueue.return_value.__enter__.return_value
+    with subprocess.Popen(
+        [sys.executable, "-c", "input()"], stdin=subprocess.PIPE
+    ) as child:
+        runtime._wait_exit(child.pid, PATIENCE, events)
+        events.kevent.assert_called_once_with(
+            child.pid, filter=events.KQ_FILTER_PROC, fflags=events.KQ_NOTE_EXIT
+        )
+        assert queue.control.call_args_list == [
+            call([events.kevent.return_value], 0),
+            call(None, 1, PATIENCE),
+        ]
+        child.communicate(b"done\n")

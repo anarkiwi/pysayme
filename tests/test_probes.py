@@ -403,3 +403,12 @@ def test_a_forked_child_runs_torch_on_one_thread(monkeypatch):
     probes.single_threaded()
     monkeypatch.delitem(sys.modules, "torch")
     probes.single_threaded()
+
+
+def test_unsafe_fork_is_rejected(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv(probes.ENV, "facts")
+    with pytest.raises(pytest.UsageError, match="--backend arrays"):
+        probes.pytest_configure(None)
+    with pytest.raises(pytest.UsageError, match="macOS"):
+        probes.run(None)

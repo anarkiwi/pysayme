@@ -27,6 +27,7 @@ from multiprocessing import resource_tracker
 from pathlib import Path
 from typing import NamedTuple
 
+import psutil
 from tqdm import tqdm
 
 from . import extract, probe, trace
@@ -239,7 +240,7 @@ def _limit_bytes(path):
 def memory_total():
     """Bytes of memory this process may use: the machine's, or its cgroup's limit
     where that is lower."""
-    total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    total = psutil.virtual_memory().total
     for path in (
         "/sys/fs/cgroup/memory.max",
         "/sys/fs/cgroup/memory/memory.limit_in_bytes",
@@ -273,14 +274,22 @@ def cpu_total():
     CPU quota where that is lower; never fewer than one."""
     if hasattr(os, "process_cpu_count"):
         total = os.process_cpu_count() or 1
-    else:
+    elif hasattr(os, "sched_getaffinity"):
         total = len(os.sched_getaffinity(0)) or 1
+    else:
+        total = os.cpu_count() or 1
     quota = _quota_cpus()
     return max(1, min(total, quota) if quota else total)
 
 
 def status(pid="self") -> dict:
     """``VmRSS`` and ``VmHWM`` of process `pid`, in bytes; none that cannot be read."""
+    if sys.platform == "darwin":
+        try:
+            proc = psutil.Process(None if pid == "self" else pid)
+            return {"VmRSS": proc.memory_info().rss}
+        except psutil.Error:
+            return {}
     out = {}
     try:
         with open(f"{PROC}/{pid}/status", encoding="ascii") as lines:
@@ -302,6 +311,11 @@ def peak(pid="self"):
     """Most resident bytes process `pid` has held since its start or its last
     `reset_peak`, 0 once it has gone."""
     return status(pid).get("VmHWM", 0)
+
+
+def _worker_memory(pid):
+    """Budget against sampled RSS where the kernel exposes no peak."""
+    return resident(pid) if sys.platform == "darwin" else peak(pid)
 
 
 def reset_peak(pid="self") -> bool:
@@ -337,11 +351,45 @@ _LIVE = set()
 def _left(pid):
     """Whether child `pid` has exited and is yet to be reaped; None once it has
     been reaped, when its pid names nothing of ours."""
+    if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+        try:
+            proc = psutil.Process(pid)
+            if proc.ppid() != os.getpid():
+                return None
+            return proc.status() == psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return None
     flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
     try:
         return os.waitid(os.P_PID, pid, flags) is not None
     except ChildProcessError:
         return None
+
+
+def _wait_exit(pid, seconds, events=select):
+    """Wait for exit without reaping the process group leader."""
+    try:
+        if hasattr(os, "pidfd_open"):
+            with _LOCK:
+                if _left(pid) is not False:
+                    return
+                watch = os.pidfd_open(pid)
+            try:
+                events.select([watch], [], [], seconds)
+            finally:
+                os.close(watch)
+        elif hasattr(events, "kqueue"):
+            with events.kqueue() as queue:
+                with _LOCK:
+                    if _left(pid) is not False:
+                        return
+                    event = events.kevent(
+                        pid, filter=events.KQ_FILTER_PROC, fflags=events.KQ_NOTE_EXIT
+                    )
+                    queue.control([event], 0)
+                queue.control(None, 1, seconds)
+    except ProcessLookupError:
+        pass
 
 
 def _kill(pid):
@@ -350,7 +398,10 @@ def _kill(pid):
     pending SIGKILL, so what the child started before it died is in the group
     when the group is signalled; a child killed before it made its group ran no
     task and has none."""
-    os.kill(pid, signal.SIGKILL)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     try:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -552,7 +603,7 @@ class Workers:
                 if not chunk:
                     return None
                 got += chunk
-            elif peak(child.pid) > self.memory:
+            elif _worker_memory(child.pid) > self.memory:
                 return None
         return bytes(got)
 
@@ -581,7 +632,7 @@ class Workers:
         except OSError:
             return False, None
         out = None if frame is None else self._answer(frame, token, task)
-        return out is not None and peak(child.pid) <= self.memory, out
+        return out is not None and _worker_memory(child.pid) <= self.memory, out
 
     def _run(self, worker, task, seconds):
         """`(worker or None, result)` of `task`, on `worker` if it is given and in
@@ -616,14 +667,8 @@ class Workers:
         the kill, so the group's id is the child's until then."""
         child, conn = worker
         conn.close()
-        with _LOCK:
-            waits = leave > 0 and _left(child.pid) is False
-            watch = os.pidfd_open(child.pid) if waits else None
-        if watch is not None:
-            try:
-                select.select([watch], [], [], leave)
-            finally:
-                os.close(watch)
+        if leave > 0:
+            _wait_exit(child.pid, leave)
         with _LOCK:
             _LIVE.discard(child.pid)
             if _left(child.pid) is not None:

@@ -313,6 +313,21 @@ def test_project_files_walk(tmp_path, monkeypatch):
     assert all(p == tmp_path / "w" / r for p, r, _ in got)
 
 
+def test_external_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    base = write_tree(tmp_path / "tool", {"tool.py": ""})
+    other = write_tree(tmp_path / "other", LAYOUT)
+    plain = write_tree(tmp_path / "plain", {"file.py": "", "more.py": ""})
+    for checkout in (base, other):
+        launch(["git", "init", "-q"], cwd=checkout, check=True)
+    roots = [".", other / "src", "../other/src/a.py", plain / "file.py"]
+    got = sources.project_files(roots, base, ["../other/src/*/*", "*skip*"])
+    assert rels(got) == ["../other/src/a.py", "../plain/file.py", "tool.py"]
+    assert all(path.samefile(base / rel) for path, rel, _ in got)
+    assert not sources.unchecked(roots[1:], base)
+    assert sources.unchecked(["missing", *roots[1:]], base) == [("tool.py", 1)]
+
+
 def test_project_files_git(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     base = write_tree(tmp_path / "g", LAYOUT)

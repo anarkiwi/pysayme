@@ -423,6 +423,7 @@ def _child(item, target, min_bytes, write) -> None:
 
 def run(item, target=None, min_bytes=MIN_BYTES):
     """The forked run of `item`, observed or with `target` changed; None if it died."""
+    _require_fork()
     sys.stdout.flush()
     sys.stderr.flush()
     out, write = os.pipe()
@@ -608,7 +609,16 @@ class Plugin:
             churn.append(self.path, self.prober.records())
 
 
-def pytest_configure(config):
-    if os.environ.get(ENV) and not hasattr(os, "fork"):
+def _require_fork():
+    if sys.platform == "darwin":
+        raise pytest.UsageError(
+            "pysayme probes cannot safely fork on macOS. Use --backend arrays."
+        )
+    if not hasattr(os, "fork"):
         raise pytest.UsageError("pysayme churn collect --backend probes needs os.fork")
+
+
+def pytest_configure(config):
+    if os.environ.get(ENV):
+        _require_fork()
     churn.configure(config, ENV, MIN_BYTES, Plugin, "pysayme-probes")

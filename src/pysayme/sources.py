@@ -204,7 +204,9 @@ def index_each(
     opts = {"desc": desc, "unit": "file", "total": len(work), "leave": False}
     opts.update(file=sys.stderr, disable=not progress)
     if jobs > 1 and len(work) >= PARALLEL_MIN_FILES:
-        ctx = multiprocessing.get_context("forkserver")
+        ctx = multiprocessing.get_context(
+            "spawn" if sys.platform == "darwin" else "forkserver"
+        )
         with ProcessPoolExecutor(jobs, mp_context=ctx) as pool:
             chunk = max(1, len(work) // (4 * jobs))
             return list(tqdm(pool.map(_star, work, chunksize=chunk), **opts))
@@ -566,7 +568,15 @@ def compiled_callables(dists, **kw):
 def _git_files(roots, base):
     try:
         out = subprocess.run(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+            [
+                "git",
+                "--literal-pathspecs",
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ]
             + ["--", *map(str, roots)],
             cwd=base,
             capture_output=True,
@@ -594,16 +604,28 @@ def _walk_files(roots, base):
                 yield Path(dirpath, fn).relative_to(base).as_posix()
 
 
+def _project_paths(roots, base):
+    """Query each external checkout in its own Git context."""
+    groups = defaultdict(list)
+    for root in roots:
+        path = Path(os.path.abspath(base / root))
+        anchor = path if path.is_dir() else path.parent
+        groups[anchor].append(path.relative_to(anchor))
+    for anchor, paths in groups.items():
+        rels = _git_files(paths, anchor)
+        if rels is None:
+            rels = _walk_files(paths, anchor)
+        for rel in rels:
+            yield rel if anchor == base else os.path.relpath(anchor / rel, base)
+
+
 def project_files(roots, base=".", exclude=()):
     """(path, relative posix path, "") of the project's .py files under `roots`:
     git's tracked and unignored files when `base` is in a work tree, else a walk."""
     base = Path(base).resolve()
-    rels = _git_files(roots, base)
-    if rels is None:
-        rels = _walk_files(roots, base)
     seen = set()
     out = []
-    for rel in rels:
+    for rel in _project_paths(roots, base):
         if not rel.endswith(".py") or rel in seen:
             continue
         if any(fnmatch(rel, pat) for pat in exclude):
@@ -619,6 +641,11 @@ def unchecked(roots, base=".", exclude=()):
     """[(group, files)] of the project's .py files under `base` that no root
     covers and no `exclude` glob names: each grouped under its highest directory
     holding no checked file (or by itself), in path order."""
+    base = Path(base).resolve()
+    if roots and all(
+        not Path(os.path.abspath(base / root)).is_relative_to(base) for root in roots
+    ):
+        return []
     covered = {rel for _, rel, _ in project_files(roots, base, exclude)}
     dirs = {str(d) for rel in covered for d in PurePosixPath(rel).parents}
     groups = defaultdict(int)
