@@ -71,7 +71,7 @@ def _decode(obj):
     return obj
 
 
-def _operations(tree, ids, parents):
+def operation_rows(tree, ids, parents):
     """One preorder ID per occurrence, including shared operator and context nodes."""
     stack = [(tree, None, None, None, None)]
     ordinal = 0
@@ -204,7 +204,7 @@ def rows(program_id: str, source: str):
     """Emit (relation, tuple) for a single source, including unsupported syntax."""
     tree = ast.parse(source)
     ids, parents = {}, {}
-    for record in _operations(tree, ids, parents):
+    for record in operation_rows(tree, ids, parents):
         yield "operations", (program_id, *record)
     for table, record in _syntax(ids):
         yield table, (program_id, *record)
