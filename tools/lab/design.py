@@ -1,11 +1,7 @@
 """Compare alternative structural MLIR encodings on a fixed loop inventory."""
 
-from pysayme import Config, vectorize
-
-from . import design_report, experiment, pipeline, store, structured
-from .ceiling import _check, _shapes
-from .audit import _validate
-from .discovery import inventory
+from . import design_report, experiment, pipeline, structured
+from .ceiling import _check, _shapes, replay
 
 
 def _variants(scope, loop):
@@ -55,30 +51,12 @@ def _inspect(scope, loop, baseline, extensions, name):
 
 
 def _study(work, projects):
-    loops, programs, functions = {}, set(), {}
-    for split in ("train", "holdout"):
-        data = experiment.read(work, split)
-        baseline = inventory(data, [])
-        _validate(work, split, baseline)
-        extensions = set(data["extensions"])
-        for key, program, tree in store.replay(work / "facts", split):
-            if projects and program.project not in projects:
-                continue
-            programs.add(program.project)
-            for _, _, scope in vectorize.scopes(tree, Config()):
-                for loop in scope.iterations():
-                    uid = f"{key}:{loop.op_id}"
-                    row, models = _inspect(
-                        scope,
-                        loop,
-                        baseline[uid],
-                        extensions,
-                        f"loop_{key}_{loop.op_id}",
-                    )
-                    loops[uid] = dict(row, project=program.project, split=split)
-                    functions.update(models)
-    if set(projects) - programs:
-        raise ValueError("unknown project")
+    loops, functions = {}, {}
+    for uid, program, scope, loop, baseline, extensions in replay(work, projects):
+        name = "loop_" + uid.replace(":", "_")
+        row, models = _inspect(scope, loop, baseline, extensions, name)
+        loops[uid] = dict(row, project=program.project, split=program.split)
+        functions.update(models)
     return loops, functions
 
 

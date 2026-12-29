@@ -5,6 +5,8 @@ from itertools import combinations
 
 from tqdm import tqdm
 
+from .ceiling_report import project_rows
+
 CAPABILITIES = ("iteration", "collections", "nesting", "calls", "branches")
 _BITS = {name: 1 << i for i, name in enumerate(CAPABILITIES)}
 
@@ -105,11 +107,7 @@ def markdown(summary):
         "| Outside current | Union | Unmodeled |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for name, row in [
-        ("Total", summary["totals"]),
-        *sorted(summary["projects"].items()),
-    ]:
-        project = name.replace("|", "&#124;")
+    for project, row in project_rows(summary):
         lines.append(
             f"| {project} | {row['inventory']} | {row['baseline']} | {row['modeled']} "
             f"| {row['programs']} | {row['additional']} | {row['union']} | {row['residual']} |"
