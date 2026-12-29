@@ -43,12 +43,18 @@ jobs:
         run: |
           source .venv/bin/activate
           python -m tools.lab extract tools/lab/corpus.toml
+          python -m tools.lab lower --disable "enumerate induction" --disable "integer remainder" --output build/before
+          python -m tools.lab --work build/before diagnose
+          python -m tools.lab --work build/before recommend
           python -m tools.lab lower
           python -m tools.lab diagnose
           python -m tools.lab recommend
           python -m tools.lab --opt docker explore
           python -m tools.lab minimize
+          result=0
+          python -m tools.lab verify --baseline build/before || result=$?
           python -m tools.lab --opt docker validate
+          exit "$result"
       - name: Publish compiler experiment evidence
         if: always() && hashFiles('build/lab/validation.json') != ''
         run: |
@@ -56,6 +62,9 @@ jobs:
           result=0
           python -m tools.lab report || result=$?
           cp build/lab/{graphs,plans,validation,diagnosis,recommendations}.json build/lab/report.md build/analysis/
+          cp build/lab/verification.json build/analysis/
+          mkdir build/analysis/before
+          cp build/before/{diagnosis,recommendations}.json build/analysis/before/
           cp -r build/lab/studies build/analysis/
           cat build/lab/report.md >> "$GITHUB_STEP_SUMMARY"
           exit "$result"

@@ -105,6 +105,11 @@ modules. MLIR failures abort a trial. Costs include serialization and startup.
   bounds are assumed stable integers. Ordinary index operands need integer
   evidence. This experiment omits trip counts, array behavior and the
   safety of moving operations. A loop can qualify for multiple projections.
+  For builtin `enumerate` with two distinct name targets, only the counter
+  can serve as an induction variable. A positive integer literal divisor
+  allows `x % d` to lower as `x - (x // d) * d` using signed floor division.
+  This preserves Python's remainder sign for negative dividends under the
+  existing no-overflow assumption.
 - Affine experiments measure whether a loop becomes `affine.parallel` in the
   [memory-only model](analysis-coverage.md). These pipelines exclude dead
   code elimination because the projection omits data values. A serial result
@@ -133,6 +138,7 @@ and Parquet data remain in the local work directory.
 | `plans.json` | Selected sequences, tradeoffs, alternate orderings, counterexamples, ablations, capability cover and paired match changes |
 | `validation.json` | End-to-end results for training and holdout, missing or excluded objectives and scanner regressions |
 | `studies/<task>/<digest>/` | Stoneburner study plan, pipeline inventory, paired case results and ledger |
+| `verification.json` | Frozen forecast digest, coverage differences by loop ID, lost projections, precision and recall |
 | `diagnosis.json`, `recommendations.json` | Representation opportunities and predicted loop IDs |
 
 Run `explore` again for graphs created before Stoneburner integration or after
@@ -262,3 +268,41 @@ and add independent labels before implementing an extension. Rerun lowering
 on the same facts to compare predicted IDs with actual newly accepted loops.
 Keep local application artifacts private, including the source locations in
 these reports.
+
+## Verifying a forecast
+
+Use a separate output directory to hold the baseline. After extraction,
+run the following commands to compare the two index extensions with the
+same facts and no model changes between runs.
+
+```sh
+python -m tools.lab lower --disable "enumerate induction" --disable "integer remainder" --output build/before
+python -m tools.lab --work build/before diagnose
+python -m tools.lab --work build/before recommend
+python -m tools.lab lower
+python -m tools.lab verify --baseline build/before
+python -m tools.lab report
+```
+
+An archived work directory containing `holdout.json`, `diagnosis.json`
+and `recommendations.json` from before implementation can also serve as
+the baseline. The comparison inherits its project selection and requires
+identical loop and projection inventories. For a combination on the cost
+frontier, verification reads the recorded IDs directly. For other combinations
+it evaluates the frozen requirement sets. The `source` field distinguishes
+these cases. Disable just one feature on the second lowering to isolate the
+other. Refresh any existing diagnosis, pass search and validation artifacts
+after changing the active lowering.
+
+A gain is a previously uncovered loop that now has at least one projection.
+Precision divides correctly predicted gains by predicted gains. Recall divides
+them by actual gains. Empty denominators yield JSON `null`. Losing any
+previously accepted projection counts as a regression even if the loop remains
+covered by another task. The command writes the comparison before returning
+a failure for any discrepancy. Run `validate` separately for MLIR outcomes.
+
+The direct iteration section groups sources by evidence from syntax,
+annotations and propagated origins, separating unsupported control-flow
+graphs. It counts each loop once and allows overlapping effect tags.
+Reduction patterns require a top-level accumulator update with a carried
+binding. An unresolved call indicates missing effect information.

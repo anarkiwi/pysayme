@@ -37,7 +37,24 @@ def _assignments(loop, written):
             raise ValueError("unsupported scalar target")
 
 
-def lower(scope, loop, name, *, hints=True, copies=True, terms=None):
+def _binary(node, expr, body, remainder):
+    def emit(op, lhs, rhs):
+        ref = f"%v{len(body)}"
+        body.append(f"{ref} = arith.{op} {lhs}, {rhs} : index")
+        return ref
+
+    if type(node.op) in _OPS:
+        return emit(_OPS[type(node.op)], expr(node.left), expr(node.right))
+    if remainder and isinstance(node.op, ast.Mod):
+        if not isinstance(node.right, ast.Constant) or node.right.value == 0:
+            raise ValueError("unproved positive divisor")
+        lhs, rhs = expr(node.left), expr(node.right)
+        quotient = emit("floordivsi", lhs, rhs)
+        return emit("subi", lhs, emit("muli", quotient, rhs))
+    raise ValueError("unsupported scalar expression")
+
+
+def lower(scope, loop, name, *, hints=True, copies=True, terms=None, remainder=True):
     """Return (function text, '') or (None, exclusion reason)."""
     try:
         form = scope.iterations()[loop]
@@ -45,7 +62,8 @@ def lower(scope, loop, name, *, hints=True, copies=True, terms=None):
         if trips is not None and trips < 2:
             raise ValueError("short range")
         written = _stores(loop.body)
-        index = loop.target.id
+        index, *items = form.targets
+        written.update(items)
         if index in written:
             raise ValueError("rebound induction")
         inputs, constants, values = {}, {}, {index: "%i"}
@@ -87,11 +105,8 @@ def lower(scope, loop, name, *, hints=True, copies=True, terms=None):
                 if node in literals:
                     return constant(literals[node].value)
                 raise ValueError("unknown scalar")
-            if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
-                lhs, rhs = expr(node.left), expr(node.right)
-                ref = f"%v{len(body)}"
-                body.append(f"{ref} = arith.{_OPS[type(node.op)]} {lhs}, {rhs} : index")
-                return ref
+            if isinstance(node, ast.BinOp):
+                return _binary(node, expr, body, terms is not None and remainder)
             raise ValueError("unsupported scalar expression")
 
         lo, stride = constant(start), constant(step)

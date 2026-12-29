@@ -1,11 +1,13 @@
 """Replay syntax facts into alternative projections with explicit exclusions."""
 
+import ast
 from collections import Counter
 
 from pysayme import Config, advise, vectorize
 from tools.affine_model import extract
-from . import indices, requirements, scalar, store
+from . import direct, indices, requirements, scalar, store
 
+EXTENSIONS = frozenset(("enumerate induction", "integer remainder"))
 KINDS = ("scalar", "affine", "index")
 
 
@@ -25,7 +27,7 @@ def _frontend(program):
     return None
 
 
-def _lower(scope, loop, name, case):
+def _lower(scope, loop, name, case, extensions=EXTENSIONS):
     task = case["task"]
     if scope.effects(loop).unsupported:
         return None, "unsupported or unreachable graph"
@@ -33,11 +35,20 @@ def _lower(scope, loop, name, case):
         return scalar.lower(scope, loop, name)
     if task == "index":
         try:
-            terms = indices.terms(scope, loop)
+            terms = indices.terms(
+                scope, loop, enumeration="enumerate induction" in extensions
+            )
         except ValueError as error:
             return None, str(error)
         case["terms"] = [term.op_id for term in terms]
-        return scalar.lower(scope, loop, name, terms=terms)
+        case["requires"] = ["induction-dependent index arithmetic"]
+        if scope.iterations()[loop].kind == "enumerate":
+            case["requires"].append("enumerate induction")
+        if any(isinstance(node, ast.Mod) for term in terms for node in ast.walk(term)):
+            case["requires"].append("integer remainder")
+        return scalar.lower(
+            scope, loop, name, terms=terms, remainder="integer remainder" in extensions
+        )
     model, reason = extract(scope, loop)
     return (model.mlir(name) if model else None), reason
 
@@ -50,8 +61,6 @@ def _requires(scope, loop, name, task):
         ):
             if scalar.lower(scope, loop, name, **{option: False})[0] is None:
                 yield feature
-    elif task == "index":
-        yield "induction-dependent index arithmetic"
     else:
         model, _ = extract(scope, loop)
         if model.trips is None:
@@ -88,7 +97,23 @@ def _targets(program, loops, label):
     return targets
 
 
-def project(directory, split):
+def _rejection(scope, loop, case, reason, extensions):
+    task = case["task"]
+    needs, barriers = requirements.analyze(scope, loop, task, reason)
+    if task == "index":
+        case.pop("requires", None)
+        needs -= extensions
+        if not needs and not barriers:
+            barriers.add(reason)
+    return {
+        **case,
+        "reason": reason,
+        "needs": sorted(needs),
+        "barriers": sorted(barriers),
+    }
+
+
+def project(directory, split, extensions=EXTENSIONS):
     cases, rejected, checks = {}, [], {}
     for key, program, tree in store.replay(directory, split):
         label = f"{program.project}/{program.path}"
@@ -111,21 +136,19 @@ def project(directory, split):
                     "task": task,
                     **targets.get((loop.lineno, task), {"expected": None}),
                 }
-                code, reason = _lower(scope, loop, name, case)
+                if task == "index" and scope.iterations()[loop].kind == "direct":
+                    case["direct"] = direct.describe(scope, loop)
+                code, reason = _lower(scope, loop, name, case, extensions)
                 if code:
-                    cases[name] = {
-                        **case,
-                        "ir": code,
-                        "requires": list(_requires(scope, loop, name, task)),
-                    }
+                    if task != "index":
+                        case["requires"] = list(_requires(scope, loop, name, task))
+                    cases[name] = {**case, "ir": code}
                 else:
-                    needs, barriers = requirements.analyze(scope, loop, task, reason)
-                    rejected.append(
-                        {
-                            **case,
-                            "reason": reason,
-                            "needs": sorted(needs),
-                            "barriers": sorted(barriers),
-                        }
-                    )
-    return {"split": split, "cases": cases, "rejected": rejected, "checks": checks}
+                    rejected.append(_rejection(scope, loop, case, reason, extensions))
+    return {
+        "extensions": sorted(extensions),
+        "split": split,
+        "cases": cases,
+        "rejected": rejected,
+        "checks": checks,
+    }

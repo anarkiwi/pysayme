@@ -6,7 +6,7 @@ from importlib.metadata import version
 from pathlib import Path
 import json
 
-from . import discovery, paired, pipeline, projections, search
+from . import discovery, paired, pipeline, projections, search, verification
 
 
 def read(work, name):
@@ -239,6 +239,27 @@ def recommend(work, costs):
     }
 
 
+def verify(work, baseline):
+    prior = read(baseline, "holdout")
+    data = _diagnosis(baseline, prior)
+    plan = read(baseline, "recommendations")
+    if plan["input"] != _id(data):
+        raise ValueError("stale baseline recommendations")
+    holdout = read(work, "holdout")
+    old, new = set(prior.get("extensions", [])), set(holdout["extensions"])
+    if not old < new:
+        raise ValueError("verification requires additional capabilities")
+    result = verification.compare(data, plan, holdout, new - old)
+    _save(
+        work, "verification", {"input": _id(holdout), "forecast": _id(plan), **result}
+    )
+    return {
+        "predicted": len(result["predicted"]),
+        "gained": len(result["gained"]),
+        "failures": list(verification.failures(result)),
+    }
+
+
 def _opportunities(work, holdout):
     if (work / "recommendations.json").exists():
         data = _diagnosis(work, holdout)
@@ -255,11 +276,21 @@ def _write_report(work, lines, failures):
 
 
 def report(work):
-    opportunities = list(_opportunities(work, read(work, "holdout")))
+    holdout = read(work, "holdout")
+    opportunities = list(_opportunities(work, holdout))
+    failures = []
+    if (work / "verification.json").exists():
+        result = read(work, "verification")
+        if result["input"] != _id(holdout):
+            raise ValueError("stale verification, rerun verify")
+        opportunities.extend(verification.lines(result))
+        failures.extend(verification.failures(result))
     if opportunities and not (work / "validation.json").exists():
-        return _write_report(work, ["# Compiler experiment", "", *opportunities], [])
-    lines, failures = _validation_lines(work)
-    return _write_report(work, lines + opportunities, failures)
+        return _write_report(
+            work, ["# Compiler experiment", "", *opportunities], failures
+        )
+    lines, missed = _validation_lines(work)
+    return _write_report(work, lines + opportunities, failures + missed)
 
 
 def _validation_lines(work):

@@ -7,7 +7,7 @@ from pathlib import Path
 from . import experiment, pipeline, projections, store
 
 
-def main():
+def _arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, default=Path("build/lab"))
     parser.add_argument(
@@ -15,7 +15,12 @@ def main():
     )
     actions = parser.add_subparsers(dest="command", required=True)
     actions.add_parser("extract").add_argument("manifest", type=Path)
-    actions.add_parser("lower")
+    lower = actions.add_parser("lower")
+    lower.add_argument(
+        "--disable", action="append", choices=sorted(projections.EXTENSIONS), default=[]
+    )
+    lower.add_argument("--output", type=Path)
+    actions.add_parser("verify").add_argument("--baseline", required=True, type=Path)
     actions.add_parser("diagnose").add_argument(
         "--project", action="append", default=[]
     )
@@ -27,18 +32,28 @@ def main():
     actions.add_parser("minimize").add_argument("--costs", type=Path)
     actions.add_parser("validate")
     actions.add_parser("report")
-    args = parser.parse_args()
+    return parser.parse_args()
+
+
+def main():
+    args = _arguments()
     directory = args.work / "facts"
     if args.command == "extract":
         summary = store.extract(args.manifest, directory)
     elif args.command == "lower":
+        output = args.output or args.work
+        output.mkdir(parents=True, exist_ok=True)
         summary = {}
         for split in ("train", "holdout"):
-            data = projections.project(directory, split)
-            (args.work / f"{split}.json").write_text(
+            data = projections.project(
+                directory, split, projections.EXTENSIONS.difference(args.disable)
+            )
+            (output / f"{split}.json").write_text(
                 json.dumps(data, sort_keys=True), encoding="utf-8"
             )
             summary[split] = {k: len(data[k]) for k in ("cases", "checks", "rejected")}
+    elif args.command == "verify":
+        summary = experiment.verify(args.work, args.baseline)
     elif args.command == "explore":
         summary = experiment.explore(args.work, args.depth, args.opt)
     elif args.command == "diagnose":

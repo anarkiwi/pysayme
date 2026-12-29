@@ -196,3 +196,36 @@ line = 105
 task = "index"
 expected = {inside = 1, total = 1}
 reason = "The chunk slice starts at the current offset and computes its exclusive upper bound with one addition."
+
+[[case]]
+family = "cursor"
+name = "window"
+split = "holdout"
+source = """
+def f(rows, a):
+    for i, row in enumerate(rows):
+        consume(row, a[i:i+3])
+"""
+expected = { index = {inside = 1, total = 1} }
+
+[[case]]
+family = "cursor"
+name = "wrap"
+split = "holdout"
+source = """
+def f(n, a):
+    for i in range(n):
+        consume(a[i % 5])
+"""
+expected = { index = {inside = 3, total = 3} }
+
+[[case]]
+family = "cursor"
+name = "ring"
+split = "holdout"
+source = """
+def f(rows, a):
+    for i, row in enumerate(rows):
+        consume(row, a[(i-1) % 7])
+"""
+expected = { index = {inside = 4, total = 4} }
