@@ -407,6 +407,10 @@ def _kill(pid):
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # Darwin reports EPERM for a group containing only a zombie.
+        if sys.platform != "darwin" or not _left(pid):
+            raise
 
 
 _TAGS = {

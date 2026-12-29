@@ -676,3 +676,15 @@ def test_exit_notification_without_pidfd(monkeypatch):
             call(None, 1, PATIENCE),
         ]
         child.communicate(b"done\n")
+
+
+def test_group_signal_permission_requires_a_dead_leader(monkeypatch):
+    # pylint: disable=protected-access
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "kill", MagicMock())
+    monkeypatch.setattr(os, "killpg", MagicMock(side_effect=PermissionError))
+    monkeypatch.setattr(runtime, "_left", lambda pid: False)
+    with pytest.raises(PermissionError):
+        runtime._kill(42)
+    monkeypatch.setattr(runtime, "_left", lambda pid: True)
+    runtime._kill(42)
