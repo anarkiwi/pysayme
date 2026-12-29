@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import NamedTuple
 
-from . import dataflow, effects, iteration, veclive
+from . import dataflow, effects, iteration, origins, veclive
 from .annotations import infer
 from .passes import PassManager, analysis
 from .vecexpr import _dotted, _own
@@ -97,6 +97,10 @@ class FlowScope(veclive.Bindings):
     @analysis
     def scalar_hints(self):
         return infer(self)
+
+    @analysis
+    def origins(self):
+        return origins.infer(self)
 
     @analysis
     def effects(self, loop):

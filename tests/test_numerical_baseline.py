@@ -60,6 +60,7 @@ def test_committed_package_baseline(tmp_path, monkeypatch, capsys):
     assert previous["digest"] == first["digest"]
     assert previous["tiers"] == {"proved": 1}
     assert previous["kinds"] == {"VECTORIZE": 1}
+    assert previous["flow"]["calls"] == {"append": 0, "observe": 0, "unresolved": 0}
     assert previous["flow"]["dependencies"] == {"carried": 1}
     assert previous["flow"]["forms"] == {"range": 1}
     assert previous["flow"]["coverage"] == {"reachable": 1}

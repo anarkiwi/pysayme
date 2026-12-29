@@ -119,3 +119,80 @@ def test_unreachable():
 def test_wrong_scope():
     with pytest.raises(ValueError, match="outside scope"):
         summarize(FlowScope({}, [], []), ast.parse("while True: pass").body[0])
+
+
+def test_outer_alias_and_fresh_argument():
+    source = """
+out = []
+for i in items:
+    alias = out
+    alias.append(i)
+"""
+    result = _effects(source)
+    assert result.dependency == "shared-write"
+    assert result.mutations == {"alias"}
+    assert not result.containers.unresolved
+    assert len(result.containers.appends) == 1
+    assert len(result.containers.shared_writes) == 1
+    assert result.may_raise
+
+
+def test_nested_allocation_boundaries():
+    source = """
+for row in rows:
+    buf = {}
+    alias = buf
+    for k in keys:
+        alias[k] = row
+"""
+    scope = FlowScope({}, [], ast.parse(source).body)
+    outer, inner = scope.iterations()
+    assert scope.origins() is scope.origins()
+    assert not scope.effects(outer).containers.shared_writes
+    assert scope.effects(inner).containers.shared_writes == {outer.body[0].value}
+    assert scope.effects(inner).dependency == "shared-write"
+
+
+def test_observers_and_other_attribute_reads():
+    source = """
+d = {}
+s = {1}
+for i in items:
+    keys = d.keys()
+    values = d.values()
+    pairs = d.items()
+    clone = s.copy()
+"""
+    result = _effects(source)
+    assert result.dependency == "independent"
+    assert not result.mutations
+    assert len(result.containers.observers) == 4
+    assert _effects(source + "    field = d.extra\n").dependency == "unknown"
+
+
+def test_unresolved_calls_are_site_specific():
+    source = """
+for i in items:
+    a = []
+    a.append(i)
+    a.append(*args)
+    a.append(value=i)
+    a.extend(i)
+    a = factory()
+    a.append(i)
+    a[k] = i
+"""
+    result = _effects(source)
+    assert len(result.containers.appends) == 1
+    assert len(result.containers.unresolved) == 5
+    assert not result.containers.shared_writes
+    assert result.dependency == "unknown"
+    assert result.mutations == {"a", "i", "?"}
+
+
+@pytest.mark.parametrize("head", ["while out[-1]", "for item in alias"])
+def test_collection_observed_by_loop_header(head):
+    source = f"out = [1]\nalias = out\n{head}:\n    out.append(0)"
+    facts = _effects(source).containers
+    assert facts.reused_outputs == facts.shared_writes
+    assert len(facts.reused_outputs) == 1
