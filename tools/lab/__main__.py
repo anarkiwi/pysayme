@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import cohort, experiment, guarded, pipeline, projections, store
+from . import audit, cohort, experiment, guarded, pipeline, projections, store
 
 
 def _arguments():
@@ -25,9 +25,10 @@ def _arguments():
     guards.add_argument("--number", type=int, default=0)
     actions.add_parser("cohort").add_argument("--baseline", required=True, type=Path)
     actions.add_parser("verify").add_argument("--baseline", required=True, type=Path)
-    actions.add_parser("diagnose").add_argument(
-        "--project", action="append", default=[]
-    )
+    for action in ("audit", "diagnose"):
+        actions.add_parser(action).add_argument(
+            "--project", action="append", default=[]
+        )
     represent = actions.add_parser("represent")
     represent.add_argument("--project", action="append", default=[])
     represent.add_argument("--emit", action="store_true")
@@ -85,8 +86,9 @@ def main():
         summary = experiment.verify(args.work, args.baseline)
     elif args.command == "explore":
         summary = experiment.explore(args.work, args.depth, args.opt)
-    elif args.command == "diagnose":
-        summary = experiment.diagnose(args.work, args.project)
+    elif args.command in ("audit", "diagnose"):
+        run = audit.run if args.command == "audit" else experiment.diagnose
+        summary = run(args.work, args.project)
     elif args.command in ("minimize", "recommend"):
         costs = json.loads(args.costs.read_text(encoding="utf-8")) if args.costs else {}
         summary = getattr(experiment, args.command)(args.work, costs)
