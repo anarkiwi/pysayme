@@ -37,7 +37,7 @@ def _assignments(loop, written):
             raise ValueError("unsupported scalar target")
 
 
-def lower(scope, loop, name):
+def lower(scope, loop, name, *, hints=True, copies=True):
     """Return (function text, '') or (None, exclusion reason)."""
     try:
         form = scope.iterations()[loop]
@@ -70,10 +70,12 @@ def lower(scope, loop, name):
                     return values[node.id]
                 if node.id in written:
                     raise ValueError("carried scalar")
-                if scope.scalar_hints().get(node) == "int":
+                if hints and scope.scalar_hints().get(node) == "int":
                     if isinstance(form.stop, ast.Name) and node.id == form.stop.id:
                         return "%upper"
                     return inputs.setdefault(node.id, f"%arg{len(inputs)}")
+                if not copies:
+                    raise ValueError("literal propagation disabled")
                 if literals is None:
                     literals = propagate(scope, {}, (ast.Constant,))
                 if node in literals:

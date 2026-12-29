@@ -36,13 +36,8 @@ def observe(task, functions):
     return {name: "affine.parallel " in text for name, text in functions.items()}
 
 
-def run(task, functions, passes, executable):
-    """Keep modules independent so affine maps retain their local definitions."""
-    if set(passes).difference(PASSES[task]):
-        raise ValueError(f"illegal pipeline for {task}")
-    if not functions:
-        return {}, 0
-    command = (
+def _command(executable):
+    return (
         [
             "docker",
             "run",
@@ -56,6 +51,25 @@ def run(task, functions, passes, executable):
         if executable == "docker"
         else [executable]
     )
+
+
+def version(executable):
+    return subprocess.run(
+        [*_command(executable), "--version"],
+        text=True,
+        stdout=subprocess.PIPE,
+        timeout=120,
+        check=True,
+    ).stdout.strip()
+
+
+def run(task, functions, passes, executable):
+    """Keep modules independent so affine maps retain their local definitions."""
+    if set(passes).difference(PASSES[task]):
+        raise ValueError(f"illegal pipeline for {task}")
+    if not functions:
+        return {}, 0
+    command = _command(executable)
     if passes:
         command.append(f"--pass-pipeline=builtin.module(func.func({','.join(passes)}))")
     marker = "// -----"

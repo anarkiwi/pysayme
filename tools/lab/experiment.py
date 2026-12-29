@@ -1,0 +1,223 @@
+"""Persist search decisions, replay them on holdout and attribute lost matches."""
+
+from collections import Counter
+from hashlib import sha256
+import json
+
+from . import pipeline, projections, search
+
+
+def read(work, name):
+    return json.loads((work / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def _save(work, name, data):
+    (work / f"{name}.json").write_text(
+        json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def _id(data):
+    return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def explore(work, depth, opt):
+    train = read(work, "train")
+    labeled = {
+        row["task"] for row in train["cases"].values() if row["expected"] is not None
+    }
+    if not labeled:
+        raise ValueError("no labeled training projections")
+    graphs = {
+        task: search.explore(task, train, depth, opt)
+        for task in projections.KINDS
+        if task in labeled
+    }
+    _save(
+        work,
+        "graphs",
+        {
+            "input": _id(train),
+            "registry": pipeline.PASSES,
+            "graphs": graphs,
+            "version": pipeline.version(opt),
+        },
+    )
+    return {task: len(graph["states"]) for task, graph in graphs.items()}
+
+
+def minimize(work, costs):
+    data = read(work, "graphs")
+    weights = search.costs(costs)
+    if data["registry"] != pipeline.PASSES:
+        raise ValueError("pass registry changed, rerun explore")
+    plans = {
+        task: search.minimize(graph, weights) for task, graph in data["graphs"].items()
+    }
+    _save(
+        work,
+        "plans",
+        {
+            "input": data["input"],
+            "graphs": _id(data),
+            "version": data["version"],
+            "weights": weights,
+            "plans": plans,
+        },
+    )
+    return {task: plan["selected"]["passes"] for task, plan in plans.items()}
+
+
+def validate(work, opt):
+    data = read(work, "plans")
+    train = read(work, "train")
+    if _id(train) != data["input"]:
+        raise ValueError("training inputs changed, rerun explore and minimize")
+    if pipeline.version(opt) != data["version"]:
+        raise ValueError("MLIR version changed")
+    holdout = read(work, "holdout")
+    results = {
+        task: search.validate(task, plan, train, holdout, opt)
+        for task, plan in data["plans"].items()
+    }
+    failures = [
+        name
+        for split in (train, holdout)
+        for name, ok in split["checks"].items()
+        if not ok
+    ]
+    for split in (train, holdout):
+        for case in (*split["cases"].values(), *split["rejected"]):
+            if case["expected"] is not None and case["task"] not in results:
+                failures.append(case["location"])
+    for splits in results.values():
+        for result in splits.values():
+            failures.extend(result["missed"] + result["excluded"])
+    _save(
+        work,
+        "validation",
+        {
+            "plans": _id(data),
+            "holdout": _id(holdout),
+            "results": results,
+            "failures": failures,
+        },
+    )
+    return {"failures": failures}
+
+
+def _task_lines(task, graph, plan, results, train):
+    selected = plan["selected"]
+    states = graph["states"]
+    transitions = sum(len(s["edges"]) for s in states.values())
+    yield f"## {task.title()}"
+    yield ""
+    yield (
+        f"Explored {len(states)} distinct states and {transitions} transitions "
+        f"through depth {graph['depth']}."
+    )
+    yield ""
+    yield "Selected " + (" → ".join(selected["passes"]) or "the empty pipeline")
+    yield ""
+    for split, score in results.items():
+        hits = len(score["matched"])
+        total = hits + len(score["missed"]) + len(score["excluded"])
+        yield (
+            f"- {split} matched {hits}/{total} objectives "
+            f"with {len(score['unsafe'])} forbidden parallelizations."
+        )
+    yield ""
+    yield (
+        f"Selected capability cost {selected['cost']}. "
+        f"Per-case cover cost {plan['cover']['cost']}."
+    )
+    yield ""
+    ordering = plan["ordering"]
+    yield f"Orders preserving the same matches with these steps — {ordering['count']}."
+    for left, right in ordering["before"]:
+        yield f"- `{left}` precedes `{right}` in every such order."
+    yield ""
+    for name, capability in pipeline.PASSES[task].items():
+        if name not in plan["ablations"]:
+            yield f"- No evidence to require {capability} (`{name}`) in the selected pipeline."
+            continue
+        ablation = plan["ablations"][name]
+        lost = [train["cases"][k]["location"] for k in ablation["lost"]]
+        yield (
+            f"- Removing `{name}` ({capability}) loses {len(lost)} "
+            f"of {len(selected['matched'])} training matches. " + ", ".join(lost)
+        )
+    needs = Counter(
+        feature
+        for k in selected["matched"]
+        for feature in train["cases"][k]["requires"]
+    )
+    for feature, count in sorted(needs.items()):
+        yield f"- Training matches requiring {feature} — {count}."
+    for witness in plan["order_witnesses"]:
+        path = " → ".join(witness["passes"])
+        lost = sorted(set(selected["matched"]) - set(witness["matched"]))
+        locations = ", ".join(train["cases"][k]["location"] for k in lost)
+        yield f"- Reordering to {path} loses {locations}."
+    yield ""
+
+
+def report(work):
+    train, holdout, graphs, plans, validation = (
+        read(work, name)
+        for name in ("train", "holdout", "graphs", "plans", "validation")
+    )
+    if (
+        _id(graphs) != plans["graphs"]
+        or _id(plans) != validation["plans"]
+        or _id(train) != plans["input"]
+        or _id(holdout) != validation["holdout"]
+    ):
+        raise ValueError("stale experiment artifacts")
+    lines = [
+        "# Compiler experiment",
+        "",
+        graphs["version"].splitlines()[0],
+        "",
+        "These recommendations apply only to the labeled projections. "
+        "They cannot prove safe Python rewrites.",
+        "",
+    ]
+    for task, plan in plans["plans"].items():
+        lines.extend(
+            _task_lines(
+                task, graphs["graphs"][task], plan, validation["results"][task], train
+            )
+        )
+    checks = {**train["checks"], **holdout["checks"]}
+    lines.extend(
+        [
+            "## Coverage",
+            "",
+            f"Whole-program scanner checks passed {sum(checks.values())}/{len(checks)}.",
+            "",
+        ]
+    )
+    for data in (train, holdout):
+        reasons = Counter((item["task"], item["reason"]) for item in data["rejected"])
+        lines.append(f"### {data['split'].title()} projections")
+        lines.append("")
+        accepted = Counter(c["task"] for c in data["cases"].values())
+        rejected = Counter(c["task"] for c in data["rejected"])
+        for task in projections.KINDS:
+            lines.append(
+                f"- {task} accepted {accepted[task]}/{accepted[task]+rejected[task]}"
+            )
+        lines.extend(["", "Exclusions by first blocker"])
+        lines.append("")
+        lines.extend(
+            f"- {n} {task} — {reason}" for (task, reason), n in reasons.most_common()
+        )
+        lines.append("")
+    if validation["failures"]:
+        lines.extend(
+            ["## Failed expectations", "", *("- " + s for s in validation["failures"])]
+        )
+    path = work / "report.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(path), "failures": validation["failures"]}

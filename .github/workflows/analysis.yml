@@ -39,6 +39,23 @@ jobs:
           uv run --group lab pytest -n auto --dist=worksteal --no-cov \
             --junitxml=build/analysis/differential.xml \
             tests/test_affine_model.py tests/test_affine_oracle.py tests/test_analysis_coverage.py tests/test_lab*.py
+      - name: Explore projection pipelines and validate the selected orders
+        run: |
+          source .venv/bin/activate
+          python -m tools.lab extract tools/lab/corpus.toml
+          python -m tools.lab lower
+          python -m tools.lab --opt docker explore
+          python -m tools.lab minimize
+          python -m tools.lab --opt docker validate
+      - name: Publish compiler experiment evidence
+        if: always() && hashFiles('build/lab/validation.json') != ''
+        run: |
+          source .venv/bin/activate
+          result=0
+          python -m tools.lab report || result=$?
+          cp build/lab/{graphs,plans,validation}.json build/lab/report.md build/analysis/
+          cat build/lab/report.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

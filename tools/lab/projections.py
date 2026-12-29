@@ -32,6 +32,24 @@ def _lower(scope, loop, name, task):
     return (model.mlir(name) if model else None), reason
 
 
+def _requires(scope, loop, name, task):
+    if task == "scalar":
+        for feature, option in (
+            ("integer hints", "hints"),
+            ("literal copies", "copies"),
+        ):
+            if scalar.lower(scope, loop, name, **{option: False})[0] is None:
+                yield feature
+    else:
+        model, _ = extract(scope, loop)
+        if model.trips is None:
+            yield "symbolic extent"
+        if any(a.scale != 1 for a in model.accesses):
+            yield "non-unit index coefficient"
+        if any(a.offset for a in model.accesses):
+            yield "index displacement"
+
+
 def project(directory, split):
     cases, rejected, checks = {}, [], {}
     for key, program, tree in store.replay(directory, split):
@@ -61,7 +79,11 @@ def project(directory, split):
                     "expected": program.expected.get(task),
                 }
                 if code:
-                    cases[name] = {**case, "ir": code}
+                    cases[name] = {
+                        **case,
+                        "ir": code,
+                        "requires": list(_requires(scope, loop, name, task)),
+                    }
                 else:
                     rejected.append({**case, "reason": reason})
     return {"split": split, "cases": cases, "rejected": rejected, "checks": checks}
