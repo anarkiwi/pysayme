@@ -80,9 +80,12 @@ jobs:
       - run: uvx twine check --strict dist/*
       - run: uvx --from dist/*.whl pysayme --version
 
+  analysis:
+    uses: ./.github/workflows/analysis.yml
+
   ci:
     if: always()
-    needs: [lint, test, arrays, build]
+    needs: [lint, test, arrays, build, analysis]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

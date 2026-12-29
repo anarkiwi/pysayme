@@ -125,3 +125,22 @@ In `waterfall.py:402`, each pyramid level depends on the last. In
 `wifi.py:1081`, grouping inspects the last group before appending.
 The resulting sigmfalyzer digest is
 `c00a0ef420a194761b6ecbdb18f7e977cd5a8c393010a66355ea1e186b520b56`.
+
+### Affine memory cross-check
+
+Run the [coverage tool](analysis-coverage.md) with `--oracle docker` against
+the [same source pins](xdsl.md#ast-control).
+
+| Package | Range loops | Affine subscripts | Lowered loops | MLIR agreement |
+|---|---:|---:|---:|---:|
+| sigmfalyzer | 194 | 189/685 | 0/1,470 | — |
+| tactira_torchsig | 131 | 98/369 | 3/690 | 3/3 |
+| pysayme | 11 | 14/27 | 0/533 | — |
+
+The analyzer rejected 115 reachable loops at the bound check and 68 at
+the expression check. Of the three modeled loops, one had a memory
+dependency that the production effects query left unknown. The other two
+had independent stores and carried scalar state. None received parallel
+advice. The small eligible subset limits conclusions about the whole corpus.
+The generated suite additionally compares bounded read/write pairs with
+concrete traces and checks symbolic examples.

@@ -16,6 +16,7 @@ belong in CI and which to run by hand.
 - [xDSL evaluation](xdsl.md) covers numerical passes and the AST benchmark.
 - [Type inference comparison](type-inference.md) measures how much more loop analysis type information enables.
 - [Loop structure and control flow](control-flow.md) describes graph and dataflow queries.
+- [Analysis coverage and MLIR checks](analysis-coverage.md) tracks blockers and compares affine memory dependencies.
 
 ## Is the same work computed twice at runtime?
 
