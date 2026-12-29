@@ -4,6 +4,7 @@ import ast
 from collections import Counter
 from pathlib import PurePosixPath
 
+from pysayme.callfacts import bindings
 from pysayme.extract import _imported
 from pysayme.vecexpr import _dotted
 
@@ -20,19 +21,9 @@ def _module(path):
     return ".".join(parts), parts if package else parts[:-1]
 
 
-def _bindings(tree):
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.MatchAs, ast.MatchStar, ast.ExceptHandler)):
-            yield node.name
-        elif isinstance(node, ast.MatchMapping):
-            yield node.rest
-        elif isinstance(node, ast.alias):
-            yield node.asname or node.name.partition(".")[0]
-
-
 def _symbols(tree, parts, scopes):
     module = scopes[tree]
-    blocked = Counter(_bindings(tree))
+    blocked = Counter(bindings(tree))
     if "*" in blocked:
         return {}, {}, blocked
     targets = {}

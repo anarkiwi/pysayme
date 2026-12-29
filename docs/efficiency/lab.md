@@ -61,8 +61,12 @@ jq -r '.loops[] | select(.review | length > 0) |
   values leave scope-wide origins and projection eligibility conservative.
 - `memory`, `sites`, `scalar_hints` and `origins` retain evidence from the
   shared scope. Join site IDs to `operations.parquet`. An unresolved call
-  here means the production container analysis did not classify the call.
-  The lab's experimental library summaries are separate.
+  here means the production analysis could not determine its effect.
+- `library_calls` maps call IDs to qualified targets, return kinds, effects
+  and outstanding protocols. `sites.library` includes only calls whose local
+  effect is known. Argument evaluation has its own sites. The totals count
+  loops, while the effect and protocol tables count each program and call ID
+  once across nested loops. NumPy models remain experimental in the lab.
 - `review` compares parallel or concurrent advice with dependence and
   control-flow evidence. The advisor assumes pure callees. An unknown
   dependency indicates uncertainty. A carried value or shared write

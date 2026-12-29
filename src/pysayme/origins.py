@@ -3,7 +3,9 @@
 import ast
 from types import MappingProxyType
 
+from . import callfacts
 from .dataflow import _propagate
+from .passes import analysis
 
 _UNKNOWN = 1
 
@@ -40,13 +42,21 @@ def _assignments(scope):
                 yield target, source
 
 
-def propagate(scope, parameters, literals=()):
+@analysis
+def _sources(scope):
+    return MappingProxyType(dict(_assignments(scope)))
+
+
+def propagate(scope, parameters, literals=(), *, definitions=None):
     """Keep loads reached by a single fact from every incoming path."""
     if not scope.graph().complete:
         return MappingProxyType({})
-    sources = dict(_assignments(scope))
+    sources = _sources(scope)
     facts = set(parameters.values())
     facts.update(value for value in sources.values() if isinstance(value, literals))
+    if definitions:
+        facts.update(definitions.values())
+        sources = sources | definitions
     if not facts:
         return MappingProxyType({})
     bits = {fact: 1 << i for i, fact in enumerate(facts, 1)}
@@ -80,4 +90,31 @@ def propagate(scope, parameters, literals=()):
 
 def infer(scope):
     """Map loads to allocation sites. A site may execute more than once."""
-    return propagate(scope, {}, (ast.List, ast.Dict, ast.Set))
+    calls = scope.library_calls()
+    return propagate(
+        scope,
+        {},
+        definitions={
+            target: value
+            for target, value in _sources(scope).items()
+            if callfacts.allocation(value, calls)
+        },
+    )
+
+
+def numeric(scope, calls):
+    """Seed exact builtin values on normal completion of assignments and ranges."""
+    definitions = {
+        target: kind
+        for target, source in _sources(scope).items()
+        if (kind := callfacts.number(source, calls, {}))
+    }
+    for loop in scope.iterations():
+        if (
+            isinstance(loop, ast.For)
+            and isinstance(loop.target, ast.Name)
+            and loop.iter in calls
+            and calls[loop.iter].name == "builtins.range"
+        ):
+            definitions[loop.target] = "int"
+    return propagate(scope, {}, definitions=definitions)

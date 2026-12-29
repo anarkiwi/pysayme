@@ -35,7 +35,7 @@ from pathlib import Path
 from collections import defaultdict
 from typing import NamedTuple
 
-from . import vectorize
+from . import callfacts, vectorize
 from .extract import COMMUTATIVE, DEFS, SCOPES
 from .passes import LOOPS, PassManager, analysis, function_index
 from .vecexpr import (
@@ -668,7 +668,9 @@ class _Advisor:
     def _linear(self, node):
         site = self.sc.origins().get(node)
         return (
-            isinstance(site, ast.List) if site is not None else node.id in self.listish
+            callfacts.allocation(site, self.sc.library_calls()) is ast.List
+            if site is not None
+            else node.id in self.listish
         )
 
     def pattern(self, n, s, stored, chain_trip, seen):

@@ -118,7 +118,7 @@ def _syntax(scope, loop):
     mutations, calls, control = set(), set(), set()
     may_raise = isinstance(loop, ast.For)
     nodes = tuple(_own([head, *loop.body]))
-    resolved = containers.analyze(loop, nodes, scope.origins())
+    resolved = containers.analyze(loop, nodes, scope.origins(), scope.call_effects())
     for node in nodes:
         if not isinstance(
             node,
@@ -145,7 +145,7 @@ def _syntax(scope, loop):
                 accesses[type(node.target), False].add(_root(node.target))
         elif isinstance(node, ast.Call):
             calls.add(scope.res(node.func) or "?")
-            if node in resolved.observers:
+            if node in resolved.observers or node in resolved.library:
                 continue
             if isinstance(node.func, ast.Attribute):
                 mutations.add(_root(node.func.value))
