@@ -54,6 +54,24 @@ jobs:
       - run: uv sync --group dev
       - run: uv run pytest --durations=10 ${{ matrix.python != '3.14' && '--no-cov' || '' }}
 
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - name: Smoke test checkout discovery, indexing and worker isolation
+        run: >-
+          uv run --locked --no-dev pytest -o addopts= -p no:pysayme
+          tests/test_gate_cli.py::test_cli_check
+          tests/test_sources.py::test_external_roots
+          tests/test_sources.py::test_index_files_parallel_equals_serial
+          tests/test_runtime.py::test_workers_isolate_and_reuse
+          tests/test_runtime.py::test_an_idle_child_leaves_by_itself_with_a_tracker_of_its_own
+          tests/test_probes.py::test_unsafe_fork_is_rejected
+
   arrays:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -85,7 +103,7 @@ jobs:
 
   ci:
     if: always()
-    needs: [lint, test, arrays, build, analysis]
+    needs: [lint, test, macos, arrays, build, analysis]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

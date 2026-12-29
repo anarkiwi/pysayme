@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, call
 
 import numpy as np
+import psutil
 import pytest
 
 from conftest import write_tree
@@ -349,8 +350,7 @@ def leaving(task):
     if path:
         multiprocessing.util.Finalize(None, leave, exitpriority=0)
     tracker = resource_tracker._resource_tracker._pid  # pylint: disable=W0212
-    with open(f"/proc/{tracker}/stat", encoding="ascii") as stat:
-        parent = int(stat.read().rpartition(")")[2].split()[1])
+    parent = psutil.Process(tracker).ppid()
     return parent == os.getpid() and os.getsid(tracker) != os.getsid(0) == os.getpid()
 
 
