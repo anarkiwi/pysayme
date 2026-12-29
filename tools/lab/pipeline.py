@@ -21,6 +21,8 @@ PASSES = {
     },
 }
 
+PASSES["index"] = PASSES["scalar"]
+
 
 def initial(projection, task):
     return {
@@ -31,7 +33,7 @@ def initial(projection, task):
 
 
 def observe(task, functions):
-    if task == "scalar":
+    if task in ("scalar", "index"):
         return {name: scalar.observe(text) for name, text in functions.items()}
     return {name: "affine.parallel " in text for name, text in functions.items()}
 

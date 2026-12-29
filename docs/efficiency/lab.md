@@ -11,6 +11,7 @@ source .venv/bin/activate
 python -m tools.lab extract tools/lab/corpus.toml
 python -m tools.lab lower
 python -m tools.lab --opt docker trial scalar canonicalize cse loop-invariant-code-motion
+python -m tools.lab --opt docker trial index canonicalize cse
 python -m tools.lab --opt docker trial affine affine-parallelize
 ```
 
@@ -46,6 +47,25 @@ Inline cases specify one loop and explicit structural objectives. Keep
 families in one split. Extraction rejects duplicate IDs, cross-split projects
 and identical sources across splits. It cannot detect all near-duplicates.
 
+For an independently reviewed application loop, append a label to its
+holdout snapshot. Pin the full commit ID and record the expected outcome
+from source before running MLIR. For example, the PySayMe snapshot includes
+a sliding window.
+
+```toml
+[[snapshot.label]]
+path = "src/pysayme/extract.py"
+line = 176
+task = "index"
+expected = {inside = 1, total = 1}
+reason = "Only the exclusive endpoint needs an addition."
+```
+
+The line identifies the loop header. Each file, line and task must resolve
+uniquely. Affine labels use a boolean. Scalar and index labels use operation
+counts. The report pairs each rationale with its expectation and observation.
+Excluded labels fail validation. Unlabeled cases contribute only to coverage.
+
 The Parquet files contain source, including private inputs. Keep them local.
 Use DuckDB to inspect facts without running the analyzer. For example, run
 the following query from the project root.
@@ -76,6 +96,15 @@ modules. MLIR failures abort a trial. Costs include serialization and startup.
   assume ordinary arithmetic without overflow. Synthetic output stores preserve
   each assignment. A smaller count is evidence about a projection, never a
   Python rewrite proof.
+- Index experiments count the same operations in induction-dependent
+  arithmetic at subscript and slice boundaries, including tuple components
+  and builtin `slice` arguments. Selection stops at control flow and can
+  include the first `if` test. Each selected expression has its own sink
+  and source operation ID in `terms`. This models a single iteration with
+  a symbolic induction value in a synthetic unit-step loop. External slice
+  bounds are assumed stable integers. Ordinary index operands need integer
+  evidence. This experiment omits trip counts, array behavior and the
+  safety of moving operations. A loop can qualify for multiple projections.
 - Affine experiments measure whether a loop becomes `affine.parallel` in the
   [memory-only model](analysis-coverage.md). These pipelines exclude dead
   code elimination because the projection omits data values. A serial result

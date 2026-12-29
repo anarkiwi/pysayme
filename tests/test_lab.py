@@ -33,7 +33,11 @@ def test_replay_and_lower(tmp_path, monkeypatch, capsys):
     _command(monkeypatch, tmp_path, "lower")
     data = json.loads((tmp_path / "holdout.json").read_text())
     assert data["checks"] and all(data["checks"].values())
-    assert {row["task"] for row in data["cases"].values()} == {"scalar", "affine"}
+    assert {row["task"] for row in data["cases"].values()} == {
+        "scalar",
+        "affine",
+        "index",
+    }
     assert all(row["reason"] for row in data["rejected"])
     monkeypatch.setattr(store, "VERSION", {"schema": -1})
     with pytest.raises(ValueError, match="schema"):
@@ -109,3 +113,4 @@ def test_zero_budget_reports_unsatisfied_objectives(tmp_path, monkeypatch):
         _command(monkeypatch, tmp_path, "report")
     text = (tmp_path / "report.md").read_text()
     assert "empty pipeline" in text and "pointwise/inplace" in text
+    assert "extract.py:176" in text and "shingle window" in text
