@@ -220,10 +220,9 @@ def _emit(functions, scope, loop, row, extensions):
         functions[task][name] = code
 
 
-def run(work, projects, opt=None):
+def replay(work, projects):
     """Replay both splits and join to the recorded baseline by stable loop ID."""
-    loops, seen = {}, set()
-    functions = {task: {} for task in projections.KINDS}
+    seen = set()
     for split in ("train", "holdout"):
         data = experiment.read(work, split)
         baseline = discovery.inventory(data, [])
@@ -236,12 +235,20 @@ def run(work, projects, opt=None):
             for _, _, scope in vectorize.scopes(tree, Config()):
                 for loop in scope.iterations():
                     uid = f"{key}:{loop.op_id}"
-                    row = inspect(scope, loop, baseline[uid], extensions)
-                    loops[uid] = dict(row, project=program.project, split=split)
-                    if opt:
-                        _emit(functions, scope, loop, row, extensions)
+                    yield uid, program, scope, loop, baseline[uid], extensions
     if set(projects) - seen:
         raise ValueError("unknown project")
+
+
+def run(work, projects, opt=None):
+    """Score favorable facts against the baseline projections."""
+    loops = {}
+    functions = {task: {} for task in projections.KINDS}
+    for uid, program, scope, loop, baseline, extensions in replay(work, projects):
+        row = inspect(scope, loop, baseline, extensions)
+        loops[uid] = dict(row, project=program.project, split=program.split)
+        if opt:
+            _emit(functions, scope, loop, row, extensions)
     summary = ceiling_report.summarize(loops)
     if opt:
         summary["verified_ir"] = {

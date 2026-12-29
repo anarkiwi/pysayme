@@ -4,7 +4,17 @@ import argparse
 import json
 from pathlib import Path
 
-from . import audit, ceiling, cohort, experiment, guarded, pipeline, projections, store
+from . import (
+    audit,
+    ceiling,
+    cohort,
+    design,
+    experiment,
+    guarded,
+    pipeline,
+    projections,
+    store,
+)
 
 
 def _arguments():
@@ -25,10 +35,12 @@ def _arguments():
     guards.add_argument("--number", type=int, default=0)
     actions.add_parser("cohort").add_argument("--baseline", required=True, type=Path)
     actions.add_parser("verify").add_argument("--baseline", required=True, type=Path)
-    for action in ("audit", "diagnose", "ceiling"):
+    for action in ("audit", "diagnose", "ceiling", "design"):
         command = actions.add_parser(action)
         command.add_argument("--project", action="append", default=[])
-        if action == "ceiling":
+        if action == "design":
+            command.add_argument("--emit", action="store_true")
+        if action in ("ceiling", "design"):
             command.add_argument("--verify-ir", action="store_true")
     represent = actions.add_parser("represent")
     represent.add_argument("--project", action="append", default=[])
@@ -71,6 +83,10 @@ def _compare(args):
 
 
 def _coverage(args):
+    if args.command == "design":
+        return design.run(
+            args.work, args.project, args.opt if args.verify_ir else None, args.emit
+        )
     if args.command == "ceiling":
         return ceiling.run(
             args.work, args.project, args.opt if args.verify_ir else None
@@ -96,7 +112,7 @@ def main():
         summary = experiment.verify(args.work, args.baseline)
     elif args.command == "explore":
         summary = experiment.explore(args.work, args.depth, args.opt)
-    elif args.command in ("audit", "diagnose", "ceiling"):
+    elif args.command in ("audit", "diagnose", "ceiling", "design"):
         summary = _coverage(args)
     elif args.command in ("minimize", "recommend"):
         costs = json.loads(args.costs.read_text(encoding="utf-8")) if args.costs else {}

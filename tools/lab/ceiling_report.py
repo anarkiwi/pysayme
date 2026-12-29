@@ -101,6 +101,13 @@ def _counts(counts):
     return ", ".join(f"{name} ({n})" for name, n in Counter(counts).most_common())
 
 
+def project_rows(summary):
+    """Yield the total and escaped project labels in stable order."""
+    yield "Total", summary["totals"]
+    for name, row in sorted(summary["projects"].items()):
+        yield name.replace("|", "&#124;"), row
+
+
 def markdown(summary):
     """Render the same tables from the live summary or its JSON round trip."""
     lines = [
@@ -113,11 +120,7 @@ def markdown(summary):
         "| Project | Loops | Baseline | All assumptions | Gain | Remaining | Shape |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
-    for name, row in [
-        ("Total", summary["totals"]),
-        *sorted(summary["projects"].items()),
-    ]:
-        project = name.replace("|", "&#124;")
+    for project, row in project_rows(summary):
         lines.append(
             f"| {project} | {row['inventory']} | {row['baseline']} | {row['projected']} "
             f"| {row['additional']} | {row['residual']} | {row['shape']} |"

@@ -70,6 +70,15 @@ def run(task, functions, passes, executable):
     """Keep modules independent so affine maps retain their local definitions."""
     if set(passes).difference(PASSES[task]):
         raise ValueError(f"illegal pipeline for {task}")
+    return _execute(functions, passes, executable)
+
+
+def verify(functions, executable):
+    """Check independent modules and their public entry symbols without rewrites."""
+    return _execute(functions, (), executable)
+
+
+def _execute(functions, passes, executable):
     if not functions:
         return {}, 0
     argv = command(executable)
