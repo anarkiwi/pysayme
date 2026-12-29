@@ -70,8 +70,8 @@ def _seeds(scope):
     return seeds
 
 
-def _update(scope, loop, record):
-    acc, op, rhs = slicing.update(scope, loop, record)
+def _update(scope, loop, record, *, pure_calls):
+    acc, op, rhs = slicing.update(scope, loop, record, pure_calls=pure_calls)
     if not isinstance(loop.target, ast.Name):
         raise ValueError("unpacked element")
     carried = scope.effects(loop).carried
@@ -149,14 +149,14 @@ def _term(scope, params, acc, item, rhs):
     return arg, lines, "%term"
 
 
-def lower(scope, loop, name, *, record=None):
+def lower(scope, loop, name, *, record=None, pure_calls=False):
     """Return a typed fold or a reason to retain the loop as a diagnostic."""
     try:
         if scope.iterations()[loop].kind != "direct":
             raise ValueError("not direct iteration")
         if scope.effects(loop).unsupported:
             raise ValueError("unsupported graph")
-        acc, op, rhs = _update(scope, loop, record)
+        acc, op, rhs = _update(scope, loop, record, pure_calls=pure_calls)
         seed = _seeds(scope).get((loop, acc))
         if seed is None:
             raise ValueError("no adjacent integer seed")

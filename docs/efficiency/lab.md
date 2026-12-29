@@ -27,6 +27,43 @@ expectations and whole-program regression verdicts. Trial runs only the training
 split. The result includes observations keyed by IR symbol, a state digest
 and elapsed nanoseconds including process startup.
 
+## Counterfactual projection coverage
+
+Run `python -m tools.lab ceiling --verify-ir` after `lower`. Repeat
+`--project NAME` to restrict the inventory. Omit `--verify-ir` for a
+Python-only replay. No production analysis or pipeline configuration changes.
+
+`ceiling.md` compares every subset of four favorable assumptions.
+`ceiling.json` retains each loop's original outcomes, required assumptions
+by projection, minimal alternatives, and reasons for remaining exclusions.
+The command checks the stored inventory and replays baseline decisions
+before changing any inputs. Each program and loop ID counts once even if
+several projections succeed. A projection can represent just one part
+of a loop, such as an index expression.
+
+| Assumption | Intervention | Limits |
+|---|---|---|
+| `types` | Supply missing integer hints and unannotated fold inputs in the forms consumed by the lowerers. | Existing scalar hints, known array operands, invalid literals and explicit fold annotations still constrain the trial. |
+| `calls` | Assume pure calls when checking fold slices. | The remaining grammar must still express the call. Other lowerers have no call-effect gate. |
+| `alias` | Allow independent affine buffers and recheck all accesses for other barriers. | This estimate needs a multi-buffer representation and has no single-buffer IR witness. |
+| `flow` | Lift the incomplete graph gate and permit structural reaching definitions on the available graph for fold slices. | Known unreachable loops stay excluded. Missing edges, headers and carried facts are never reconstructed. |
+
+The model asks what each gate could unlock with favorable evidence.
+Actual inference may uncover conflicts. The experiment cannot forecast new
+syntax, inlining, library lowering or rewrites. The shape column gives a
+separate upper bound under the current grammar. It checks supported domains
+and assignment forms for scalar work, domain and access syntax for affine
+work, induction-dependent arithmetic in the index prefix, or a direct
+bitwise reduction for folds. These necessary conditions can overcount.
+Loops outside all four shapes require a change to the projection rules.
+
+The report enumerates all capability subsets and maximizes unique loop
+coverage at each subset size. The JSON retains ties and inclusion-minimal
+sets attaining the maximum. Optional verification re-emits newly covered
+functions, excluding alias estimates, and checks them with MLIR without
+optimization passes. This validates IR structure only. No generated code
+is executed or promoted to production advice.
+
 ## Production loop audit
 
 Run `python -m tools.lab audit` after extraction. The audit uses the
