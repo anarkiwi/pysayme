@@ -11,6 +11,7 @@ source .venv/bin/activate
 python -m tools.lab extract tools/lab/corpus.toml
 python -m tools.lab lower
 python -m tools.lab audit
+python -m tools.lab --opt docker design --verify-ir
 python -m tools.lab represent
 python -m tools.lab guards
 python -m tools.lab --opt docker trial scalar canonicalize cse loop-invariant-code-motion
@@ -26,6 +27,53 @@ snapshot and writes `train.json` and `holdout.json` with IR, per-loop exclusions
 expectations and whole-program regression verdicts. Trial runs only the training
 split. The result includes observations keyed by IR symbol, a state digest
 and elapsed nanoseconds including process startup.
+
+## Comparing whole-loop representations
+
+After `lower`, run `python -m tools.lab design --verify-ir --emit`. Repeat
+`--project NAME` to filter the stored programs. The study checks the loop
+inventory and replays existing projection decisions before trying new forms.
+It leaves the baseline and production analysis unchanged.
+
+The [structural model](../../tools/lab/structured.py) emits normal paths
+for a synchronous loop, including its header, body, nested statements and
+optional exhaustion suite. The base uses `scf.for` for supported range
+domains. It models local bindings, target unpacking, attribute access,
+item reads and simple expressions. The experiment compares all subsets of
+five additions.
+
+| Feature | Additional operations |
+|---|---|
+| `iteration` | Iterator acquisition, explicit next and exhaustion checks, and predicate loops with `scf.while` |
+| `collections` | List, tuple, set and dictionary construction, item stores and recognized list appends |
+| `nesting` | Another loop inside the modeled loop |
+| `calls` | Dynamic invocation with positional and named arguments |
+| `branches` | `scf.if`, conditional values, short-circuit evaluation and guarded paths around `continue` |
+
+A loop needs every feature used anywhere in its model. A proven list
+append can use either a collection operation or a generic call. The study
+emits one module per minimal alternative and counts each loop once per
+combination. Unsupported operations reject the enclosing model. The first
+blocker counts are diagnostic and do not predict gains from implementing
+one feature. Nested loops also have their own independent inventory rows.
+
+- `design.md` compares coverage, distinct programs and ties for the most
+  additional loops at each feature count. Existing projections can cover
+  just one index expression. Their counts remain separate.
+- `design.json` records program and operation IDs, required features,
+  invocation sites, baseline shapes and blocker witnesses.
+- `--emit` writes `design.mlir`. Inspect it with
+  `mlir-opt-19 --split-input-file design.mlir` from the work directory.
+  External operations refer to source IDs in `operations.parquet`.
+- `--verify-ir` checks every module and public symbol with MLIR. Without
+  this option the study only constructs the IR.
+
+Values use abstract object handles. External functions stand for Python
+operations and implicit frame state. The study provides no implementations
+of these functions and models no exceptional transfers. Even a loop with
+no generic invocation can dispatch user code through operators or iteration.
+Verification checks IR structure only. Execution, semantic equivalence,
+optimization and parallel safety require separate evidence.
 
 ## Counterfactual projection coverage
 

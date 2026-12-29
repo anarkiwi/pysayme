@@ -50,6 +50,9 @@ jobs:
           python -m tools.lab audit
           cp build/lab/audit.{json,md} build/analysis/
           cat build/lab/audit.md >> "$GITHUB_STEP_SUMMARY"
+          python -m tools.lab --opt docker design --verify-ir
+          cp build/lab/design.{json,md} build/analysis/
+          cat build/lab/design.md >> "$GITHUB_STEP_SUMMARY"
           python -m tools.lab represent
           python -m tools.lab guards
           cp build/lab/guards.json build/analysis/
