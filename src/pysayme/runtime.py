@@ -384,6 +384,7 @@ def _left(pid):
 
 def _wait_exit(pid, seconds, events=select):
     """Wait for exit without reaping the process group leader."""
+    deadline = time.monotonic() + seconds
     try:
         if hasattr(os, "pidfd_open"):
             with _LOCK:
@@ -405,7 +406,14 @@ def _wait_exit(pid, seconds, events=select):
                     queue.control([event], 0)
                 queue.control(None, 1, seconds)
     except ProcessLookupError:
-        pass
+        # kqueue can lose sight of an exiting child before it is waitable.
+        delay = 0.001
+        while _left(pid) is False:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(2 * delay, WATCH_S)
 
 
 def _kill(pid):

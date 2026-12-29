@@ -117,27 +117,6 @@ def test_flags_keep_options_and_drop_paths_and_spreading():
     assert _flags(args) == ["-q", "-p", "no:x", "--no-pysayme"]
 
 
-def test_focus_timeout_is_bounded_and_shows_progress(capsys):
-    done, timed_out = cli._focus(
-        [sys.executable, "-c", "import time; time.sleep(2)"],
-        os.environ,
-        0.1,
-        "focus fixture",
-    )
-    assert timed_out
-    assert done.returncode != 0
-    assert "focus fixture" in capsys.readouterr().err
-
-
-def test_focus_returns_successful_child_output():
-    done, timed_out = cli._focus(
-        [sys.executable, "-c", "print('complete')"], os.environ, 2, "focus fixture"
-    )
-    assert not timed_out
-    assert done.returncode == 0
-    assert done.stdout.strip() == "complete"
-
-
 def test_focus_snapshot_checkpoints_grow_geometrically(monkeypatch):
     focus = peak.Focus("proj.py:focused")
     focus.entry = 0

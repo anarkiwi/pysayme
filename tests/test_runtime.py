@@ -468,6 +468,7 @@ def lingering(task):
 
 def interrupted(fifo):
     """Map four tasks that never end onto two children."""
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     with runtime.Workers(lingering, 2) as pool:
         pool.map([fifo] * 4, 600, progress=False)
 
@@ -682,6 +683,40 @@ def test_exit_notification_without_pidfd(monkeypatch):
             call(None, 1, PATIENCE),
         ]
         child.communicate(b"done\n")
+
+
+@pytest.mark.parametrize("after", [True, None])
+def test_exit_before_kqueue_registration(monkeypatch, after):
+    # pylint: disable=protected-access
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delattr(os, "pidfd_open", raising=False)
+    monkeypatch.setattr(os, "kill", MagicMock())
+    monkeypatch.setattr(os, "killpg", MagicMock(side_effect=PermissionError))
+    events = MagicMock()
+    queue = events.kqueue.return_value
+    queue.control.side_effect = ProcessLookupError
+    wait = functools.partial(runtime._wait_exit, events=events)
+    monkeypatch.setattr(runtime, "_wait_exit", wait)
+    clock = MagicMock(monotonic=MagicMock(side_effect=[0, 1]))
+    monkeypatch.setattr(runtime, "time", clock)
+    monkeypatch.setattr(
+        runtime, "_left", lambda pid: after if clock.sleep.called else False
+    )
+    runtime._kill(42)
+    queue.close.assert_called_once_with()
+    clock.sleep.assert_called_once()
+
+
+def test_exit_lookup_respects_deadline(monkeypatch):
+    # pylint: disable=protected-access
+    monkeypatch.delattr(os, "pidfd_open", raising=False)
+    events = MagicMock()
+    events.kqueue.return_value.control.side_effect = ProcessLookupError
+    monkeypatch.setattr(runtime, "_left", lambda pid: False)
+    clock = MagicMock(monotonic=MagicMock(side_effect=[0, 1, 2]))
+    monkeypatch.setattr(runtime, "time", clock)
+    runtime._wait_exit(42, 2, events)
+    clock.sleep.assert_called_once()
 
 
 @pytest.mark.parametrize("denied", ["kill", "killpg"])

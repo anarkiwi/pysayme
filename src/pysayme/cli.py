@@ -21,6 +21,7 @@ from . import (
     churn,
     copies,
     floor as xla,
+    focus_timeout,
     gate,
     gil,
     interpreter,
@@ -242,6 +243,7 @@ def _peak(a):
                     peak.FOCUS: row["func"],
                     peak.PRELOAD: json.dumps(a.preload),
                     peak.CHECKPOINT: out + ".partial",
+                    focus_timeout.STACK: out + ".stack",
                     peak.GIVEN: str(row["given"]),
                 }
                 done, timed_out = _focus(
@@ -279,6 +281,8 @@ def _peak(a):
                         f"pysayme: focus timed out after {a.focus_timeout:g}s; showing {detail}",
                         file=sys.stderr,
                     )
+                    if location := focus_timeout.location(run_env[focus_timeout.STACK]):
+                        print(f"    running at timeout: {location}", file=sys.stderr)
             print("\n".join(peak.report(row, focus)))
             if row["func"] in lowers:
                 why = lowers[row["func"]]
@@ -346,7 +350,7 @@ def _focus(command, env: dict, timeout: float, desc: str):
                     elapsed = time.monotonic() - started
                     if elapsed >= timeout:
                         timed_out = True
-                        child.kill()
+                        focus_timeout.stop(child, env.get(focus_timeout.STACK))
                         break
                     try:
                         child.wait(timeout=min(1.0, timeout - elapsed))
