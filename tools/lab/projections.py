@@ -32,7 +32,7 @@ def _lower(scope, loop, name, case, extensions=EXTENSIONS):
     if scope.effects(loop).unsupported:
         return None, "unsupported or unreachable graph"
     if task == "fold":
-        return fold.lower(scope, loop, name)
+        return fold.lower(scope, loop, name, record=case)
     if task == "scalar":
         return scalar.lower(scope, loop, name)
     if task == "index":

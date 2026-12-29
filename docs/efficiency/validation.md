@@ -231,7 +231,7 @@ also matched source-reviewed arithmetic counts with MLIR 19.1.1.
 These snapshots guided the choice of features. The result measures
 agreement on those inputs, with no estimate of generalization.
 
-The public corpus now has 183 programs and 81 expectations, including
+The index verification corpus had 183 programs and 81 expectations, including
 three held-out examples for the two extensions and their interaction.
 
 ### Direct iteration
@@ -253,7 +253,7 @@ evidence.
 ### Ordered bitwise folds
 
 The [fold projection](lab.md#contracts) accepted one of the 25 application
-candidates. The table groups each candidate by the first applicable outcome.
+candidates. The initial review grouped each candidate by the first applicable outcome.
 
 | Outcome | Loops |
 |---|---:|
@@ -271,9 +271,40 @@ The other candidates include list concatenations, array updates and nested
 state transitions. Extending the integer fold to them would require additional
 type and effect evidence.
 
-The public corpus includes two fold training examples and one held-out
+The initial fold corpus included two training examples and one held-out
 example. At depth three with unit costs, Stoneburner selected canonicalization
 to remove an identity operation. The existing pass registry sufficed.
 Execution tests compare Python and MLIR before and after canonicalization
 on empty inputs, signed words, repeated elements and large shift counts.
 These checks concern the accumulator result within the projection contract.
+
+### Multi-statement reduction review
+
+[Dependency slicing](lab.md#multi-statement-folds) found 19 top-level
+updates in the 16 previously excluded application loops. All 16 remained
+excluded. The set of accepted projections was identical for each of the
+2,713 application loops, with 49 loops covered.
+
+| Evidence | Distinct loops |
+|---|---:|
+| Call in a selected statement | 14 |
+| Call outside a slice | 8 |
+| Additional accumulator access | 9 |
+| Control flow | 9 |
+| Other output used beyond the loop | 6 |
+| Nested loop | 4 |
+| Multiple reduction updates | 3 |
+| Additional carried state | 2 |
+| Memory write | 2 |
+
+Rows overlap. Every loop contained a call. A call in a selected statement
+was the only recorded slicing barrier for three loops. Source review
+identified an array mask, an array sum and list construction in those three.
+None meets the plain integer accumulator contract. Whitelisting the calls
+alone would therefore overestimate the coverage gain.
+
+The public holdout includes a staged mask and a loop with an unrelated
+observer call. The first lowers using the mask binding that reached the
+element expression. The second remains excluded. The MLIR execution tests
+also compare staged masks and shifts with Python before and after
+canonicalization.

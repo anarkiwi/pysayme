@@ -45,6 +45,16 @@ def test_replay_and_lower(tmp_path, monkeypatch, capsys):
     diagnosis = experiment.read(tmp_path, "diagnosis")
     (key,) = diagnosis["fold_review"]["accepted"]
     assert diagnosis["loops"][key]["location"] == "parity/selected-bits:3"
+    _command(monkeypatch, tmp_path, "diagnose", "--project", "staged")
+    _command(monkeypatch, tmp_path, "recommend")
+    _command(monkeypatch, tmp_path, "report")
+    diagnosis = experiment.read(tmp_path, "diagnosis")
+    (accepted,) = diagnosis["fold_review"]["accepted"]
+    (evidence,) = diagnosis["loops"][accepted]["slices"]
+    assert len(evidence["statements"]) == 3
+    report = (tmp_path / "report.md").read_text()
+    assert "Accepted 1/2 loops across 2 candidate updates" in report
+    assert "call outside slice (1)" in report
     monkeypatch.setattr(store, "VERSION", {"schema": -1})
     with pytest.raises(ValueError, match="schema"):
         list(store.replay(directory, "holdout"))

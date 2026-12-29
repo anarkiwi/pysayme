@@ -268,3 +268,34 @@ def f(positions: tuple[int, ...], word: int):
     return parity
 """
 expected = { fold = {inside = 5, total = 5} }
+
+[[case]]
+family = "staged"
+name = "local-mask"
+split = "holdout"
+source = """
+def f(xs: list[int]):
+    result = 0
+    for x in xs:
+        unused = x
+        mask = 7
+        selected = x & mask
+        mask = 3
+        result ^= selected
+    return result
+"""
+expected = { fold = {inside = 2, total = 2} }
+
+[[case]]
+family = "staged"
+name = "observed"
+split = "holdout"
+source = """
+def f(xs: list[int]):
+    result = 0
+    for x in xs:
+        observe(x)
+        result ^= x
+    return result
+"""
+expected = {}

@@ -7,7 +7,7 @@ from pysayme.iteration import _builtin
 from pysayme.vecexpr import _names
 from pysayme.passes import analysis
 from tools.affine_model import _integer as _bound
-from .direct import reduction
+from . import slicing
 
 _OPS = {ast.BitXor: "xori", ast.BitOr: "ori", ast.BitAnd: "andi"}
 
@@ -70,16 +70,11 @@ def _seeds(scope):
     return seeds
 
 
-def _update(scope, loop):
-    if len(loop.body) != 1 or loop.orelse:
-        raise ValueError("multiple statements or control flow")
+def _update(scope, loop, record):
+    acc, op, rhs = slicing.update(scope, loop, record)
     if not isinstance(loop.target, ast.Name):
         raise ValueError("unpacked element")
     carried = scope.effects(loop).carried
-    update = reduction(loop.body[0], carried)
-    if not update:
-        raise ValueError("no isolated reduction")
-    acc, op, rhs = update
     if op not in _OPS:
         raise ValueError("non-bitwise update")
     if (
@@ -154,14 +149,14 @@ def _term(scope, params, acc, item, rhs):
     return arg, lines, "%term"
 
 
-def lower(scope, loop, name):
+def lower(scope, loop, name, *, record=None):
     """Return a typed fold or a reason to retain the loop as a diagnostic."""
     try:
         if scope.iterations()[loop].kind != "direct":
             raise ValueError("not direct iteration")
         if scope.effects(loop).unsupported:
             raise ValueError("unsupported graph")
-        acc, op, rhs = _update(scope, loop)
+        acc, op, rhs = _update(scope, loop, record)
         seed = _seeds(scope).get((loop, acc))
         if seed is None:
             raise ValueError("no adjacent integer seed")
