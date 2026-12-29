@@ -136,7 +136,7 @@ def _barriers(chain, results, links, symbols):
             yield from links[node.op_id][1]
 
 
-def analyze(scope, loop, results, links):
+def analyze(scope, loop, results, links, exact=frozenset()):
     graph = scope.graph()
     if not graph.complete or loop not in graph.loops:
         return {"status": "unsupported CFG", "candidates": []}
@@ -158,6 +158,16 @@ def analyze(scope, loop, results, links):
             for b in region.backedges
             if b in flow.reachable
         )
+        barriers = sorted(set(_barriers(chain, results, links, symbols)))
+        checks = (
+            sorted(
+                [n.op_id, results[n][0]]
+                for n in chain - exact - symbols
+                if isinstance(n, ast.Name) and not bindings.get(n)
+            )
+            if barriers == ["dispatch BinOp"]
+            else []
+        )
         candidates.append(
             {
                 "root": root.op_id,
@@ -170,7 +180,8 @@ def analyze(scope, loop, results, links):
                     if bindings.get(load)
                 ),
                 "conditional": conditional,
-                "barriers": sorted(set(_barriers(chain, results, links, symbols))),
+                "barriers": barriers,
+                "checks": checks,
             }
         )
     return {"status": "analyzed", "candidates": candidates}

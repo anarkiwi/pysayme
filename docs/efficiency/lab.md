@@ -124,6 +124,36 @@ Even a chain with no recorded barrier may depend on mutable state, raise,
 or execute zero times. The analysis does not prove hoistability, apply a
 rewrite or change the projection eligibility metric.
 
+## Scalar dispatch cohort
+
+For a paired comparison, keep the previous `representation.json` outside
+the output directory. Run the new analysis against the same fact store
+and project selection, then compare the two reports.
+
+```sh
+python -m tools.lab represent
+python -m tools.lab cohort --baseline build/before/representation.json
+```
+
+The command checks the loop inventory and writes `cohort.json`. The baseline
+selects loops without a projection or a clear chain, then tracks each root
+whose only barrier was binary operator dispatch. A loop clears when every
+selected root clears. A partial result means some cleared and the rest
+retained that barrier. Missing roots and new barriers take precedence.
+
+Numeric literals and successful calls to statically resolved builtin
+`int`, `float`, `bool` and `len` supply exact scalar evidence. The worklist
+propagates it through definite local copies in functions without shared
+bindings and through supported arithmetic, shifts and bitwise operations.
+An unknown conversion effect stays attached to the call. Operator effects
+exclude operand evaluation and exceptions such as division by zero.
+
+Annotations only suggest a result kind. A remaining dispatch witness can
+include `checks` pairs of name occurrence ID and suggested exact builtin
+type. These show where a runtime check such as `type(x) is int` could
+distinguish subclasses. The lab neither inserts nor assumes such checks.
+A cleared dispatch barrier alone cannot establish safe loop motion.
+
 ## Inputs and replay
 
 The [manifest](../../tools/lab/corpus.toml) reads Git trees without importing

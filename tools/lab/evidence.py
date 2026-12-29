@@ -9,7 +9,7 @@ import ast
 from pysayme import Config, vectorize
 from pysayme.extract import import_map
 from pysayme.origins import propagate
-from pysayme.vecexpr import ARRAY, CASTS
+from pysayme.vecexpr import ARRAY
 
 from . import linker, partial, summaries
 
@@ -30,6 +30,7 @@ def _hints(tree):
                 aliases[name] = target if aliases.get(name, target) == target else ""
     scopes = {}
     copies = {}
+    local = set()
     for _, fn, scope in vectorize.scopes(tree, Config(), aliases):
         scopes[fn or tree] = scope
         hints.update(scope.scalar_hints())
@@ -37,16 +38,27 @@ def _hints(tree):
         sources = propagate(
             scope,
             arrays,
-            (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set, ast.Call),
+            (
+                ast.Constant,
+                ast.List,
+                ast.Tuple,
+                ast.Dict,
+                ast.Set,
+                ast.Call,
+                ast.BinOp,
+                ast.UnaryOp,
+            ),
         )
         for load, source in sources.items():
             if isinstance(source, ast.AST):
-                if isinstance(source, ast.Call):
+                if isinstance(source, (ast.Call, ast.Constant, ast.BinOp, ast.UnaryOp)):
                     copies[load] = source
+                    if fn and not scope.shared:
+                        local.add(load)
                 hints[load] = _syntax(source)[0]
             else:
                 hints[load] = source
-    return hints, scopes, copies
+    return hints, scopes, copies, local
 
 
 def _syntax(node):
@@ -89,39 +101,25 @@ def _syntax(node):
             return _UNKNOWN
 
 
-def _binary(node, results):
-    if not isinstance(node.op, ast.Add | ast.Sub | ast.Mult | ast.Div):
-        return _UNKNOWN
-    operands = node.left, node.right
-    kinds = {results[x][0] for x in operands}
-    if not kinds.issubset(CASTS):
-        return _UNKNOWN
-    if isinstance(node.op, ast.Div):
-        kinds.add("float")
-    kind = "complex" if "complex" in kinds else "float" if "float" in kinds else "int"
-    exact = all(isinstance(x, ast.Constant) for x in operands)
-    return kind, "pure" if exact else "unknown"
-
-
 def snapshot(files, studies=None):
     """Solve one project revision jointly, keyed by AST identity across modules."""
     scopes, copies, results, expressions = {}, {}, {}, {}
+    safe = set()
     for key, _, tree in files:
-        hints, local, origins = _hints(tree)
+        hints, local, origins, loads = _hints(tree)
+        safe.update(loads)
         scopes.update(local)
         copies.update(origins)
         nodes = [node for node in ast.walk(tree) if isinstance(node, ast.expr)]
         expressions[key] = nodes
-        for node in reversed(nodes):
-            kind, effect = (
-                _binary(node, results) if isinstance(node, ast.BinOp) else _syntax(node)
-            )
+        for node in nodes:
+            kind, effect = _syntax(node)
             results[node] = hints.get(node, kind), effect
     edges, modeled, owners = linker.resolve(files, scopes)
     for call, (_, kind, effect, _) in modeled.items():
         results[call] = kind, effect
         results[call.func] = "callable", "read"
-    summaries.refine(scopes, copies, results, _binary, edges, modeled)
+    exact = summaries.refine(scopes, copies, results, edges, modeled, safe)
     observed = summaries.observations(
         scopes, edges, {c: v[3] for c, v in modeled.items()}
     )
@@ -139,7 +137,7 @@ def snapshot(files, studies=None):
                 links[node.op_id] = (name, list(tags))
         if studies is not None:
             studies[key] = {
-                loop.op_id: partial.analyze(scopes[owner], loop, results, links)
+                loop.op_id: partial.analyze(scopes[owner], loop, results, links, exact)
                 for owner in ast.walk(tree)
                 if owner in scopes
                 for loop in scopes[owner].iterations()
