@@ -382,7 +382,7 @@ def test_a_focus_does_not_report_traced_python_allocation_as_native(tmp_path):
         "test": "test",
     }
     lines = peak.report(row, focus)
-    assert any("untracked estimate" in line for line in lines)
+    assert any("peak resident memory" in line for line in lines)
     assert not any("native" in line for line in lines)
 
 
@@ -644,7 +644,42 @@ def test_a_focus_reports_smaller_fitting_integer_dtypes(tmp_path):
     }
     report = peak.report(row, focus)
     assert any("narrowable live array" in line for line in report)
-    assert any("range unavailable (empty array)" in line for line in report)
+    assert not any("range unavailable" in line for line in report)
+
+
+def test_focus_ignores_prior_process_peaks_and_unlocated_pairs(monkeypatch):
+    focus = peak.Focus("proj.py:native")
+    focus.rss_enabled = focus.rss_sampled = True
+    focus.rss_high = 100
+    focus.rss_baseline = 500
+    status = {"VmHWM": 500, "VmRSS": 200}
+    monkeypatch.setattr(peak.runtime, "status", lambda: status)
+    focus._sample_rss()
+    assert focus.rss_high == 200 and focus.rss_sampled
+    status["VmHWM"] = 600
+    focus._sample_rss()
+    assert focus.rss_high == 600 and not focus.rss_sampled
+    lines = peak._focus_lines(
+        {
+            "rss_peak": 200,
+            "rss_sampled": True,
+            "live": [],
+            "c_peaks": [],
+            "narrow": [
+                {
+                    "site": None,
+                    "range": [0, 2],
+                    "bytes": 64,
+                    "dtype": "int64",
+                    "fits": "uint8",
+                }
+            ],
+            "packed_candidates": [{"packed": None, "field": None, "bytes": 64}],
+        }
+    )
+    assert len(lines) == 2
+    assert "sampled peak resident memory" in lines[0]
+    assert "narrowable live array: int64 -> uint8" in lines[1]
 
 
 def test_a_focus_flags_packed_fields_and_repeat_owner_sites(tmp_path):

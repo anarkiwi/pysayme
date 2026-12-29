@@ -369,6 +369,9 @@ def _env(module, path: str, floor) -> dict:
     env = {**os.environ, module.ENV: path}
     if floor is not None:
         env[churn.floor_env(module.ENV)] = str(floor)
+    if module is probes:
+        for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+            env.setdefault(key, "1")
     if module is peak:
         env.pop(peak.FOCUS, None)
     return env
@@ -380,6 +383,8 @@ def _backend(a, path):
     if floor is not None and a.min_bytes is not None:
         floor = a.min_bytes
     env = _env(module, os.path.abspath(path), floor)
+    if module is probes and a.void_only:
+        env[probes.VOID_ONLY] = "1"
     if a.no_children:
         env[workers.FOLLOW] = "0"
     if module is gil:
@@ -455,6 +460,9 @@ def _churn_collect(a):
     """``pysayme churn collect``: run the tests with a backend writing facts; with
     ``--repeat N``, N times, keeping the first run's facts and the spread of every measure
     over all N (`churn.noise`)."""
+    if a.void_only and a.backend != "probes":
+        print("pysayme: --void-only requires --backend probes", file=sys.stderr)
+        return 2
     python = _interpreter(a)
     if python is None:
         return 2

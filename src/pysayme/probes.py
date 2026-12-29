@@ -35,6 +35,7 @@ import json
 import os
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,7 @@ from .arrays import returned
 _REPLAY = "PYSAYME_PROBE_REPLAY"
 ENV = "PYSAYME_PROBES"
 BACKEND = "probes"
+VOID_ONLY = ENV + "_VOID_ONLY"
 #: Smallest array, in bytes, probed.
 MIN_BYTES = policy.PROBES_MIN_BYTES
 #: Arrays probed in one test (the largest first), and tests each array is probed in.
@@ -74,24 +76,19 @@ FILLS = ("nan", "zero", "big", "comb")
 COMB = 7
 #: Axes whose halves are probed.
 AXES = 3
-EXACTNESS = churn.exactness(
-    {
-        "void": "probed",  # every fill, in each test probed
-        "partial": "probed",
-        "precision": "probed",  # rounded once, in each test probed
-    }
-)
 
 
-def header(floor: int = MIN_BYTES) -> dict:
+def header(floor: int = MIN_BYTES, void_only=False) -> dict:
+    metrics = ["void"] if void_only else ["void", "partial", "precision"]
+    exact = churn.exactness(dict.fromkeys(metrics, "probed"))
     caps = {
         "per_test": PER_TEST,
         "per_func": PER_FUNC,
-        "axes": AXES,
+        "axes": 0 if void_only else AXES,
         "timeout": TIMEOUT,
     }
     return churn.run_header(
-        BACKEND, floor, caps, EXACTNESS, ["void", "partial", "precision"],
+        BACKEND, floor, caps, exact, metrics,
         fills=list(FILLS), comb=COMB,
     )  # fmt: skip
 
@@ -269,7 +266,9 @@ class Watch(trace.Tool):
     to project callers are noted (the candidates), and given a `target` ``(func, index,
     probe)``, the target's returns are changed."""
 
-    def __init__(self, target=None, min_bytes=MIN_BYTES):
+    def __init__(self, target=None, min_bytes=MIN_BYTES, scratch=None):
+        self.scratch = scratch
+        self.outputs = set()
         self.target = target
         self.min_bytes = min_bytes
         self.prints: list = []
@@ -280,6 +279,36 @@ class Watch(trace.Tool):
         self.workers = {threading.current_thread(): 0}
         self.lock = threading.Lock()
         self.skip = None
+
+    def _temporary(self, path):
+        if self.scratch is None:
+            return False
+        try:
+            resolved = Path(os.fsdecode(path)).resolve()
+            if not resolved.is_relative_to(self.scratch):
+                return False
+            if resolved.exists() and resolved.stat().st_nlink > 1:
+                return False
+            self.outputs.add(resolved)
+            return True
+        except (ValueError, OSError, RuntimeError):
+            return False
+
+    def files(self):
+        """Content fingerprints of temporary outputs still present at teardown."""
+        digests = {}
+        for path in self.outputs:
+            try:
+                if path.resolve() != path or not stat.S_ISREG(path.stat().st_mode):
+                    return None
+                with path.open("rb") as stream:
+                    key = str(path.relative_to(self.scratch))
+                    digests[key] = hashlib.file_digest(stream, "blake2b").hexdigest()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+        return digests
 
     def audit(self, event, args):
         """Intercept Python file writes from project code in the disposable child."""
@@ -293,6 +322,8 @@ class Watch(trace.Tool):
         frame = sys._getframe(1)
         while frame:
             if self.name(frame.f_code):
+                if self._temporary(path):
+                    return
                 self.skip = "file_write"
                 raise PermissionError("file output during a PySayMe probe")
             frame = frame.f_back
@@ -324,9 +355,11 @@ class Watch(trace.Tool):
             for at, one in _hosted(value):
                 if at == index and _own(frame, code, one) and perturb(one, probe):
                     applied += 1
+            with self.lock:
+                self.applied += applied
+            return
         result = digest(value)
         with self.lock:
-            self.applied += applied
             worker = self.workers.setdefault(
                 threading.current_thread(), len(self.workers)
             )
@@ -370,6 +403,12 @@ class Watch(trace.Tool):
         else:
             return None
         if isinstance(fd, int) and fd > 2:
+            for path in self.outputs.copy():
+                try:
+                    if path.resolve() == path and os.path.samefile(path, fd):
+                        return None
+                except OSError:
+                    continue
             self.skip = "file_write"
             raise PermissionError("file output during a PySayMe probe")
         return None
@@ -436,8 +475,14 @@ def single_threaded() -> None:
         pass
 
 
-def _observe(item, target, min_bytes, nextitem):
-    watch = Watch(target, min_bytes)
+def _observe(item, target, min_bytes, nextitem, directory):
+    scratch = directory.resolve() / "work"
+    scratch.mkdir()
+    tempfile.tempdir = os.environ["TMPDIR"] = str(scratch)
+    factory = getattr(item.config, "_tmp_path_factory", None)
+    if factory is not None:
+        factory._basetemp = scratch
+    watch = Watch(target, min_bytes, scratch)
     sys.addaudithook(watch.audit)
     if not watch.start():
         raise RuntimeError("No monitoring tool available for probes")
@@ -448,6 +493,7 @@ def _observe(item, target, min_bytes, nextitem):
     return json.dumps(
         {
             "skip": watch.skip,
+            "files": watch.files(),
             "outcome": [(r.when, r.outcome) for r in reports],
             "passed": all(r.outcome == "passed" for r in reports),
             "prints": watch.prints,
@@ -458,7 +504,7 @@ def _observe(item, target, min_bytes, nextitem):
 
 
 class _Inconclusive(Exception):
-    """One run invalidates the test's entire set of counterfactuals."""
+    """A replay could not produce a verdict."""
 
 
 class Replay:  # pylint: disable=too-few-public-methods
@@ -473,58 +519,60 @@ class Replay:  # pylint: disable=too-few-public-methods
         self, item, nextitem
     ):  # pylint: disable=unused-argument
         if item.nodeid == self.nodeid:
-            self.path.write_bytes(_observe(item, self.target, self.floor, None))
+            self.path.write_bytes(
+                _observe(item, self.target, self.floor, None, self.path.parent)
+            )
         return True
 
 
-def _fresh(item, target, min_bytes):
+def _fresh(item, target, min_bytes, directory):
     config = item.config
     root = config.rootpath
-    with tempfile.TemporaryDirectory() as directory:
-        output = Path(directory, "run.json")
-        env = os.environ.copy()
-        for key in (
-            ENV,
-            "PYTEST_ADDOPTS",
-            "PYTEST_XDIST_WORKER",
-            "PYTEST_XDIST_WORKER_COUNT",
-        ):
-            env.pop(key, None)
-        env[_REPLAY] = json.dumps([str(output), item.nodeid, target, min_bytes])
-        command = [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-p",
-            "pysayme.probes",
-            "-p",
-            "no:pysayme",
-            "-p",
-            "no:cacheprovider",
-            "-o",
-            "addopts=",
-            "--rootdir",
-            str(root),
-            str(root / item.nodeid),
-        ]
-        if config.inipath:
-            command.extend(["-c", str(config.inipath)])
-        try:
-            subprocess.run(
-                command,
-                cwd=config.invocation_params.dir,
-                env=env,
-                timeout=TIMEOUT,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            return output.read_bytes()
-        except (OSError, subprocess.SubprocessError):
-            return None
+    output = Path(directory, "run.json")
+    env = os.environ.copy()
+    for key in (
+        ENV,
+        "PYTEST_ADDOPTS",
+        "PYTEST_XDIST_WORKER",
+        "PYTEST_XDIST_WORKER_COUNT",
+    ):
+        env.pop(key, None)
+    env[_REPLAY] = json.dumps([str(output), item.nodeid, target, min_bytes])
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-p",
+        "pysayme.probes",
+        "-p",
+        "no:pysayme",
+        "-p",
+        "no:cacheprovider",
+        "-o",
+        "addopts=",
+        "--tb=no",
+        "--rootdir",
+        str(root),
+        str(root / item.nodeid),
+    ]
+    if config.inipath:
+        command.extend(["-c", str(config.inipath)])
+    try:
+        subprocess.run(
+            command,
+            cwd=config.invocation_params.dir,
+            env=env,
+            timeout=TIMEOUT,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return output.read_bytes()
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
-def _fork(item, target, min_bytes):
+def _fork(item, target, min_bytes, directory):
     sys.stdout.flush()
     sys.stderr.flush()
     out, write = os.pipe()
@@ -536,7 +584,7 @@ def _fork(item, target, min_bytes):
             signal.alarm(TIMEOUT)
             single_threaded()
             with os.fdopen(write, "wb") as stream:
-                stream.write(_observe(item, target, min_bytes, item))
+                stream.write(_observe(item, target, min_bytes, item, directory))
         except BaseException:  # pylint: disable=broad-exception-caught
             code = 1
         finally:
@@ -562,7 +610,8 @@ def _fork(item, target, min_bytes):
 def run(item, target=None, min_bytes=MIN_BYTES):
     """Observe one isolated run of a test, returning None if it died."""
     execute = _fork if _can_fork() else _fresh
-    payload = execute(item, target, min_bytes)
+    with tempfile.TemporaryDirectory() as directory:
+        payload = execute(item, target, min_bytes, Path(directory))
     if not payload:
         return None
     try:
@@ -621,7 +670,15 @@ def _not_passed(outcome) -> str:
 class Prober:
     """The probes of a process's tests, as records."""
 
-    def __init__(self, min_bytes=MIN_BYTES, per_test=PER_TEST, per_func=PER_FUNC):
+    def __init__(
+        self,
+        min_bytes=MIN_BYTES,
+        per_test=PER_TEST,
+        per_func=PER_FUNC,
+        *,
+        void_only=False,
+    ):
+        self.void_only = void_only
         self.min_bytes = min_bytes
         self.per_test, self.per_func = per_test, per_func
         self.counts: dict = defaultdict(int)
@@ -639,8 +696,11 @@ class Prober:
         (the fills after the first only while it holds); None if none could be applied.
         """
         func, at = target
-        for fill in FILLS:
+        fills = FILLS[:1] if base["candidates"][target]["dtype"][1:] == "b1" else FILLS
+        for fill in fills:
             got = self._run(item, (func, at, f"{where}@{fill}"))
+            if base.get("files") != got.get("files"):
+                raise _Inconclusive("file_write")
             if not got["applied"]:
                 return None
             if not compare(base, got, func, left_out)[0]:
@@ -679,12 +739,29 @@ class Prober:
                 {"kind": "probe_skip", "test": item.nodeid, "why": "unstable"}
             )
             return
-        rows = [
-            self._array(item, base, left_out, func, at, got)
-            for (func, at), got in chosen
-        ]
+        if base.get("files", {}) is None or base.get("files") != again.get("files"):
+            raise _Inconclusive("unstable")
+        rows = []
+        completed = []
+        for key, got in chosen:
+            func, at = key
+            try:
+                rows.append(self._array(item, base, left_out, func, at, got))
+                completed.append(key)
+            except _Inconclusive as exc:
+                if str(exc) != "file_write":
+                    raise
+                rows.append(
+                    {
+                        "kind": "probe_skip",
+                        "test": item.nodeid,
+                        "func": func,
+                        "index": at,
+                        "why": str(exc),
+                    }
+                )
         self.rows.extend(rows)
-        for key, _ in chosen:
+        for key in completed:
             self.counts[key] += 1
 
     def _array(self, item, base, left_out, func, at, got) -> dict:
@@ -705,7 +782,7 @@ class Prober:
             record["applied"] = False
             return record
         record["void"] = void
-        if void:
+        if void or self.void_only:
             return record
         for axis in range(min(got["ndim"], AXES)):
             for half in ("lo", "hi"):
@@ -715,12 +792,14 @@ class Prober:
                     record["halves"][name] = one
         if got["dtype"][1:] in ("f8", "c16"):
             rounded = self._run(item, (func, at, "round"))
+            if base.get("files") != rounded.get("files"):
+                raise _Inconclusive("file_write")
             if rounded["applied"]:
                 record["round"] = compare(base, rounded, func, left_out)[1]
         return record
 
     def records(self) -> list[dict]:
-        return [header(self.min_bytes), *self.rows]
+        return [header(self.min_bytes, self.void_only), *self.rows]
 
 
 # -- the plugin ------------------------------------------------------------------------------
@@ -732,7 +811,7 @@ class Plugin:
 
     def __init__(self, path, min_bytes=MIN_BYTES):
         self.path = path
-        self.prober = Prober(min_bytes)
+        self.prober = Prober(min_bytes, void_only=os.environ.get(VOID_ONLY) == "1")
         self.count = 0
 
     @pytest.hookimpl(tryfirst=True)

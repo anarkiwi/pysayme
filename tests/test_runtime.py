@@ -439,11 +439,8 @@ def test_starting_a_child_first_ends_what_a_dead_one_started(tmp_path):
             dead = pool._start()
             assert pool._attempt(dead, (fifo, "exits"), PATIENCE) == (False, None)
             int(awaited(held))
-            gone = os.pidfd_open(dead[0].pid)
-            try:
-                assert select.select([gone], [], [], PATIENCE)[0], "still running"
-            finally:
-                os.close(gone)
+            runtime._wait_exit(dead[0].pid, PATIENCE)
+            assert runtime._left(dead[0].pid)
             other = pool._start()
             assert awaited(held) == b""
             assert dead[0].exitcode == 0
@@ -481,7 +478,7 @@ def test_an_interrupt_of_the_caller_ends_every_child(tmp_path):
         assert awaited(held) == b""
     finally:
         os.close(held)
-    assert not any(os.path.exists(f"/proc/{int(pid)}") for pid in children.split())
+    assert not any(psutil.pid_exists(int(pid)) for pid in children.split())
 
 
 def test_workers_raise_when_a_child_cannot_start(monkeypatch):
@@ -493,6 +490,8 @@ def test_workers_raise_when_a_child_cannot_start(monkeypatch):
 
 @pytest.mark.usefixtures("rt")
 def test_workers_judge_a_tasks_peak_not_a_sample(monkeypatch):
+    if not runtime.reset_peak():
+        pytest.skip("requires resettable worker peaks")
     monkeypatch.setattr(runtime, "WATCH_S", 10.0)
     budget = child_budget(144 << 20)
     with runtime.Workers(runtime.module_exports, 1, memory=budget) as pool:
@@ -502,6 +501,8 @@ def test_workers_judge_a_tasks_peak_not_a_sample(monkeypatch):
 
 
 def test_status_keeps_the_fields_read_before_a_malformed_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime, "_HAS_PROC", True)
+    monkeypatch.setattr(sys, "platform", "linux")
     (tmp_path / "7").mkdir()
     (tmp_path / "7" / "status").write_text("Name: x\nVmRSS:\t 2 kB\nVmHWM: many kB\n")
     monkeypatch.setattr(runtime, "PROC", str(tmp_path))
@@ -517,11 +518,7 @@ def test_memory_reading(tmp_path):
     assert not runtime.reset_peak(2**22 + 1)
     once = runtime.status()
     assert once["VmHWM"] >= once["VmRSS"] > 0
-    assert (
-        0
-        < runtime.memory_total()
-        <= os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    )
+    assert 0 < runtime.memory_total() <= psutil.virtual_memory().total
     (tmp_path / "max").write_text("max\n")
     (tmp_path / "cap").write_text("1048576\n")
     limit = runtime._limit_bytes  # pylint: disable=protected-access
@@ -564,10 +561,10 @@ def test_cpu_total_is_the_affinity_or_the_cgroup_quota(
 
 
 def test_cpu_total_counts_the_cpus_this_process_may_run_on(monkeypatch, tmp_path):
-    assert 1 <= runtime.cpu_total() <= len(os.sched_getaffinity(0))
+    assert 1 <= runtime.cpu_total() <= os.cpu_count()
     monkeypatch.setattr(runtime, "CPU_QUOTA", quota_files(tmp_path))
     monkeypatch.delattr(os, "process_cpu_count", raising=False)
-    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 5})
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0, 5}, raising=False)
     monkeypatch.setattr(os, "cpu_count", lambda: 72)
     assert runtime.cpu_total() == 2
     with runtime.Workers(plain, 0) as pool:
@@ -644,13 +641,12 @@ if __name__ == "__main__":
 def test_portable_worker_status(monkeypatch):
     # pylint: disable=protected-access
     monkeypatch.delattr(os, "process_cpu_count", raising=False)
-    monkeypatch.delattr(os, "sched_getaffinity")
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
     monkeypatch.setattr(runtime, "_quota_cpus", lambda: None)
     assert runtime.cpu_total() == os.cpu_count()
-    monkeypatch.delattr(os, "waitid")
+    monkeypatch.delattr(os, "waitid", raising=False)
     with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
-        with os.fdopen(os.pidfd_open(child.pid), "rb", buffering=0) as watch:
-            assert select.select([watch], [], [], PATIENCE)[0]
+        runtime._wait_exit(child.pid, PATIENCE)
         assert runtime._left(child.pid) is True
     assert runtime._left(child.pid) is None
     monkeypatch.setattr(sys, "platform", "darwin")
@@ -660,7 +656,7 @@ def test_portable_worker_status(monkeypatch):
 
 def test_exit_notification_without_pidfd(monkeypatch):
     # pylint: disable=protected-access
-    monkeypatch.delattr(os, "pidfd_open")
+    monkeypatch.delattr(os, "pidfd_open", raising=False)
     events = MagicMock()
     queue = events.kqueue.return_value
     with subprocess.Popen(
@@ -678,11 +674,13 @@ def test_exit_notification_without_pidfd(monkeypatch):
         child.communicate(b"done\n")
 
 
-def test_group_signal_permission_requires_a_dead_leader(monkeypatch):
+@pytest.mark.parametrize("denied", ["kill", "killpg"])
+def test_group_signal_permission_requires_a_dead_leader(monkeypatch, denied):
     # pylint: disable=protected-access
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(os, "kill", MagicMock())
-    monkeypatch.setattr(os, "killpg", MagicMock(side_effect=PermissionError))
+    monkeypatch.setattr(os, "killpg", MagicMock())
+    monkeypatch.setattr(os, denied, MagicMock(side_effect=PermissionError))
     monkeypatch.setattr(runtime, "_left", lambda pid: False)
     with pytest.raises(PermissionError):
         runtime._kill(42)

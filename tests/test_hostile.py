@@ -10,12 +10,14 @@ import multiprocessing
 import os
 import pickle
 import signal
+import stat
 import subprocess
 import sys
 import time
 import types
 from pathlib import Path
 
+import psutil
 import pytest
 
 from pysayme import probe, runtime
@@ -42,16 +44,25 @@ class Runs:  # pylint: disable=too-few-public-methods
 def descriptors():
     """{descriptor: what it is open on} of this process."""
     out = {}
-    for name in os.listdir("/proc/self/fd"):
+    for name in os.listdir("/dev/fd"):
+        fd = int(name)
         try:
-            out[int(name)] = os.readlink(f"/proc/self/fd/{name}")
+            info = os.fstat(fd)
         except OSError:
-            pass
+            continue
+        if stat.S_ISSOCK(info.st_mode):
+            out[fd] = "socket"
+        elif stat.S_ISFIFO(info.st_mode):
+            out[fd] = "pipe"
+        elif os.path.samestat(info, os.stat(os.devnull)):
+            out[fd] = os.devnull
+        else:
+            out[fd] = "other"
     return out
 
 
 def result_fd():
-    (fd,) = (fd for fd, what in descriptors().items() if what.startswith("socket:"))
+    (fd,) = (fd for fd, what in descriptors().items() if what == "socket")
     return fd
 
 
@@ -134,7 +145,7 @@ def main(kind, scratch):
         "got": got,
         "spent": time.monotonic() - start,
         "pids": len(pids),
-        "left": [pid for pid in pids if os.path.exists(f"/proc/{pid}")],
+        "left": [pid for pid in pids if psutil.pid_exists(int(pid))],
         "children": len(multiprocessing.active_children()),
         "ran": os.path.exists(Path(scratch, "ran")),
     }
@@ -172,8 +183,7 @@ def test_a_child_holds_only_null_stdio_its_socket_and_its_trackers_pipe():
     finally:
         os.close(keep)
     assert {held.pop(fd) for fd in (0, 1, 2)} == {os.devnull}
-    kept = sorted(what.partition(":")[0] for what in held.values())
-    assert kept == ["pipe", "socket"]
+    assert sorted(held.values()) == ["pipe", "socket"]
 
 
 VALUE = {
