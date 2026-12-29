@@ -19,7 +19,7 @@ from xdsl.irdl import (
 )
 from xdsl.traits import IsTerminator, NoTerminator
 
-from . import discovery, evidence, experiment, facts, store
+from . import discovery, evidence, experiment, facts, partial, store
 
 
 @irdl_op_definition
@@ -228,14 +228,15 @@ def _snapshots(directory, split, projects):
     for (project, _), group in groupby(stream, lambda row: row[1][:2]):
         if projects and project not in projects:
             for key, _, tree in group:
-                yield key, project, tree, None
+                yield key, project, tree, None, None
             continue
         files = [(key, program.path, tree) for key, program, tree in group]
-        analysis = evidence.snapshot(files)
+        studies = {}
+        analysis = evidence.snapshot(files, studies)
         for key, _, tree in tqdm(
             files, unit="module", desc=project, leave=False, disable=len(files) == 1
         ):
-            yield key, project, tree, analysis[key]
+            yield key, project, tree, analysis[key], studies[key]
 
 
 def run(work, projects, emit=False):
@@ -248,7 +249,9 @@ def run(work, projects, emit=False):
     for split in ("train", "holdout"):
         inventory = discovery.inventory(experiment.read(work, split), [])
         expected = set()
-        for key, project, tree, analysis in _snapshots(directory, split, projects):
+        for key, project, tree, analysis, studies in _snapshots(
+            directory, split, projects
+        ):
             expected.update(f"{key}:{op}" for op in loops[key])
             if analysis is None:
                 continue
@@ -264,6 +267,7 @@ def run(work, projects, emit=False):
                     split=split,
                     location=info["location"],
                     eligible=info["accepted"],
+                    partial=studies[op],
                 )
             module.drop_all_references()
         if inventory.keys() != expected:
@@ -301,6 +305,7 @@ def summarize(output):
         effects.update(row["effects"])
     return {
         "loops": len(rows),
+        "partial": partial.summarize(rows),
         "linked_calls": len(calls),
         "targets": Counter(_target(c["callee"]) for c in calls),
         "observed": Counter(tag for c in calls for tag in c["observed"]),
@@ -353,5 +358,28 @@ def markdown(summary):
     lines.extend(
         f"| {r['gap']} | {r['operations']} | {r['loops']} | {r['sole']} |"
         for r in summary["blockers"]
+    )
+    study = summary["partial"]
+    counts = study["counts"]
+    lines.extend(
+        [
+            "",
+            "### Repeated computations with stable input bindings",
+            "",
+            f"{counts['analyzed']} loops analyzed. "
+            f"{counts['unsupported CFG']} skipped for control flow.",
+            f"{counts['chains']} chains in {counts['loops']} loops. "
+            f"{counts['outside']} of those loops lack a projection.",
+            f"{counts['classified']} chains have no recorded barriers. "
+            f"They occur in {counts['classified_outside']} loops outside projection coverage.",
+            "Review candidates only. Binding stability does not guarantee safe code motion.",
+            "",
+            "| Minimal barrier set | Loops outside projection coverage |",
+            "|---|---:|",
+        ]
+    )
+    lines.extend(
+        f"| {', '.join(item['barriers'])} | {item['loops']} |"
+        for item in study["needs"]
     )
     return "\n".join(lines) + "\n"
