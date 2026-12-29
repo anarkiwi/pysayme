@@ -2,7 +2,7 @@
 
 The development lab separates source collection, representation choice and
 MLIR pass experiments. It runs from the repository root. Install the optional
-lab group and build the [MLIR image](../../tools/mlir/Dockerfile).
+lab group for DuckDB and [Stoneburner MLIR](https://github.com/anarkiwi/stoneburner-mlir), then build the [MLIR image](../../tools/mlir/Dockerfile).
 
 ```sh
 uv sync --group dev --group lab
@@ -124,23 +124,29 @@ python -m tools.lab report
 
 Read `build/lab/report.md` first. The
 [analysis workflow](../../.github/workflows/analysis.yml) includes it in the
-job summary and publishes the three evidence files below. Application source
+job summary and publishes the evidence below. Application source
 and Parquet data remain in the local work directory.
 
 | File | Contents |
 |---|---|
-| `graphs.json` | MLIR version, registry, state digests, observations and measured transitions |
-| `plans.json` | Selected sequences, tradeoffs, alternate orderings, ablations and minimum capability cover |
+| `graphs.json` | MLIR and Stoneburner versions, registry, state digests, observations and measured transitions |
+| `plans.json` | Selected sequences, tradeoffs, alternate orderings, counterexamples, ablations, capability cover and paired match changes |
 | `validation.json` | End-to-end results for training and holdout, missing or excluded objectives and scanner regressions |
+| `studies/<task>/<digest>/` | Stoneburner study plan, pipeline inventory, paired case results and ledger |
+| `diagnosis.json`, `recommendations.json` | Representation opportunities and predicted loop IDs |
+
+Run `explore` again for graphs created before Stoneburner integration or after
+the search package version changes. Changing capability costs only requires
+`minimize`, `validate` and `report`. Use one writer per study directory.
 
 ### Interpreting a recommendation
 
-1. [Explore](../../tools/lab/search.py) runs each eligible pass from every
+1. [Explore](../../tools/lab/search.py) uses Stoneburner’s `paths` to run each eligible pass from every
    reachable training state through the chosen depth. Empty sequences and
    repeated passes are legal. The cache key is the digest of all printed
    modules in stable symbol order. Equal states share subsequent transitions.
    Textually different but semantically equivalent modules can remain separate.
-2. Minimize discards candidates that parallelize a labeled dependent loop.
+2. Minimize replays `paths` on the saved graph without invoking MLIR. It discards candidates that parallelize a labeled dependent loop.
    It maximizes exact objective matches, then minimizes distinct capability
    cost, then sequence length. Pass names break remaining ties. The Pareto
    frontier preserves alternatives on these three axes. Each capability
@@ -154,12 +160,23 @@ and Parquet data remain in the local work directory.
    safe pipelines and then minimizing total cost. This is an upper bound
    on what a single fixed arrangement can match. It assumes a different
    pipeline can be chosen for each example.
-4. The lab removes all occurrences of each selected pass and records which
-   objectives are lost. It checks adjacent swaps for counterexamples. A
+4. Stoneburner’s `Corpus.search` checks the selected sequence against shorter
+   arrangements of its capabilities among retained paths. It starts with one
+   training witness and adds cases that distinguish a challenger from the
+   selected observations. The search keeps distinct prefixes because equal
+   arithmetic counts can lead to different results after another step.
+   The evidence includes individual deletions and adjacent swaps. The lab
+   also removes all occurrences of each pass to measure capability loss. A
    dynamic program over the state and remaining pass multiset counts all
    orders preserving the selected matches and identifies required precedence
    among those orders. This last result only applies to the selected multiset.
-5. [Validate](../../tools/lab/experiment.py) replays the chosen pipeline as
+5. Stoneburner’s `Study.run_cases` compares the selected sequence with the
+   empty pipeline using cached training observations. Each exact match earns
+   one point on that case. A forbidden parallelization rejects the arm.
+   The paired recommendation tracks losses separately from gains. PySayMe
+   retains the weighted selection and reports lost cases. The study directory
+   binds the training input, graph, evaluator, versions and selected sequence.
+6. [Validate](../../tools/lab/experiment.py) replays the chosen pipeline as
    one composition in MLIR, checks the training matches, then evaluates the
    held-out labels. Missed or excluded labels and scanner regressions fail
    validation. The report remains available on failure. Artifact digests

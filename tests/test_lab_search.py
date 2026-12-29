@@ -6,6 +6,8 @@ import pytest
 
 from tools.lab import experiment, pipeline, search
 
+pytest.importorskip("stoneburner_mlir")
+
 
 def _graph():
     def state(a, b, safe=True, **edges):
@@ -41,6 +43,10 @@ def test_minimum_depends_on_cost_and_order():
         {"passes": ["y", "x"], "matched": ["forbidden", "second"], "unsafe": []}
     ]
     assert weighted["ordering"] == {"count": 1, "before": [("x", "y")]}
+    evidence = weighted["corpus"]
+    assert evidence["candidate"] == ("x", "y")
+    assert "second" in evidence["witnesses"]
+    assert {p["operation"] for p in evidence["probes"]} == {"remove", "swap"}
     assert weighted["cover"]["cost"] == 2
     assert all("bad" not in row["passes"] for row in weighted["frontier"])
 
@@ -111,6 +117,20 @@ def test_failed_holdout_does_not_select_passes(tmp_path, monkeypatch):
         (tmp_path / f"{split}.json").write_text(json.dumps(data))
     assert experiment.explore(tmp_path, 2, "test") == {"affine": 2}
     assert experiment.minimize(tmp_path, {}) == {"affine": ["affine-parallelize"]}
+    plans = experiment.read(tmp_path, "plans")
+    assert plans["plans"]["affine"]["paired"]["improved"] == ["train"]
+    assert not plans["plans"]["affine"]["corpus"]["holdout"]
+    with monkeypatch.context() as frozen:
+        frozen.setattr(
+            pipeline, "run", lambda *_: pytest.fail("offline replay ran MLIR")
+        )
+        experiment.minimize(tmp_path, {"affine-parallelize": 3})
+        replay = experiment.read(tmp_path, "plans")["plans"]["affine"]
+        assert replay["selected"]["cost"] == 3
+        assert replay["study"] == plans["plans"]["affine"]["study"]
+        frozen.setattr(experiment, "version", lambda _: "changed")
+        with pytest.raises(ValueError, match="Stoneburner changed"):
+            experiment.minimize(tmp_path, {})
     assert experiment.validate(tmp_path, "test") == {"failures": ["holdout"]}
     experiment.report(tmp_path)
     assert "Failed expectations" in (tmp_path / "report.md").read_text()
