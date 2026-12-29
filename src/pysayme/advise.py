@@ -112,9 +112,8 @@ CUMULATIVE_KINDS = frozenset(
     {"PARALLEL", "CONCURRENT", "SERIAL", "GIL_THREADS", "NOGIL_MISSING"}
 )
 ADVICE = {
-    "PARALLEL": "independent iterations, heavy body: run them across cores "
-    "(process pool); assumes the callees are pure",
-    "CONCURRENT": "independent iterations that wait on I/O: threads or asyncio",
+    "PARALLEL": "consider a process pool only if calls are pure and iterations are independent",
+    "CONCURRENT": "consider threads or asyncio only if I/O is independent and shared state is safe",
     "JIT": "scalar recurrence numpy cannot express: numba @njit, or "
     "scipy.signal.lfilter if it is a linear filter",
     "SERIAL": "heavy loop held serial by a carried dependence: restructure it (blocking, "
@@ -289,6 +288,24 @@ def _flow(loop, targets):
     for s in loop.body:
         fl.visit(s)
     return fl
+
+
+def _parallel_blocker(scope, node, effects):
+    if effects.carried:
+        return "loop-carried dependence"
+    sites = effects.containers
+    if sites.reused_outputs:
+        return "reused collection output"
+    if sites.shared_writes:
+        origins = scope.origins()
+        outputs = {origins[call.func.value] for call in sites.appends}
+        if not sites.shared_writes <= outputs:
+            return "shared write"
+        if isinstance(node, ast.For) and any(
+            origins.get(part) in outputs for part in ast.walk(node.iter)
+        ):
+            return "reused collection output"
+    return None
 
 
 class _Advisor:
@@ -558,8 +575,15 @@ class _Advisor:
             return "below iteration cost"
         if cost < MIN_COST:
             return "below total cost"
-        if fl.collect and self.sc.effects(node).containers.reused_outputs:
-            return "reused collection output"
+        effects = self.sc.effects(node)
+        blocker = _parallel_blocker(self.sc, node, effects)
+        collect = bool(fl.collect or effects.containers.shared_writes)
+        if self.trace is not None:
+            self.trace[node]["parallel_check"] = blocker or (
+                "ordered collection" if collect else "conditional"
+            )
+        if blocker:
+            return blocker
         io = self.has_io(node)
         kind = "CONCURRENT" if io else "PARALLEL"
         self.marked[id(node)] = kind
@@ -568,7 +592,16 @@ class _Advisor:
             if self.ctx["libs"]
             else ""
         )
-        self.add(node, kind, cost, f"{base}; no carried state, no shared writes{extra}")
+        action = ADVICE[kind]
+        if collect:
+            action += ". Keep private results per iteration and merge in input order on the caller"
+        self.add(
+            node,
+            kind,
+            cost,
+            f"{base}; verify independence and call effects{extra}",
+            action,
+        )
         return "reported"
 
     def has_io(self, node):

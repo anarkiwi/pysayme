@@ -25,6 +25,7 @@ else:
 """
     result = _effects(source)
     assert result.dependency == "independent"
+    assert not result.regional
     assert result.reads == {"i", "offset", "tmp"}
     assert result.writes == {"i", "tmp", "output"}
     assert not result.calls
@@ -105,6 +106,7 @@ finally:
 """
     result = _effects(source)
     assert result.dependency == "unknown"
+    assert not result.regional
     assert result.unsupported == {"Try"}
     assert result.control == {"Yield"}
 
@@ -196,3 +198,70 @@ def test_collection_observed_by_loop_header(head):
     facts = _effects(source).containers
     assert facts.reused_outputs == facts.shared_writes
     assert len(facts.reused_outputs) == 1
+
+
+def test_regional_carried():
+    source = """
+with setup():
+    initialize()
+for i in items:
+    if False:
+        skipped = other
+    total += i
+cleanup = lambda: total
+"""
+    result = _effects(source)
+    assert result.regional
+    assert result.unsupported == {"With", "Lambda"}
+    assert result.reads == {"i", "total"}
+    assert result.writes == {"i", "total"}
+    assert result.carried == {"total"}
+    assert result.dependency == "carried"
+
+
+def test_regional_nested_loop():
+    source = """
+for row in rows:
+    with setup():
+        prepare()
+    while n:
+        n -= 1
+"""
+    scope = FlowScope({}, [], ast.parse(source).body)
+    outer, inner = scope.iterations()
+    assert not scope.effects(outer).regional
+    assert not scope.effects(outer).writes
+    assert scope.effects(inner).regional
+    assert scope.effects(inner).carried == {"n"}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "for i in (v for v in items): total += i",
+        "for i in items: total += i\nelse: yield total",
+        "while (yield n): n -= 1",
+        "if False:\n    while n: n -= 1\nyield n",
+    ],
+)
+def test_region_unavailable(source):
+    result = _effects(source)
+    assert not result.regional
+    assert not (result.reads or result.writes or result.carried)
+    assert result.dependency == "unknown"
+
+
+def test_regional_no_alias_or_independence_claim():
+    source = """
+out = []
+for i in items:
+    out.append(i)
+yield out
+"""
+    result = _effects(source)
+    assert result.regional
+    assert result.reads == {"i", "out"}
+    assert result.containers.unresolved
+    assert not result.containers.shared_writes
+    assert result.dependency == "unknown"
+    assert _effects("yield items\nfor i in items: x = i").dependency == "unknown"

@@ -70,6 +70,7 @@ def _facts(scope, node):
         status = "supported"
     cfg = {
         "status": status,
+        "regional": effects.regional,
         "header": region.header if region else None,
         "unsupported": sorted(effects.unsupported),
         "inside": sorted(n.op_id for n in inside),
@@ -174,6 +175,10 @@ def _counts(rows):
         counts["literal origins"] += bool(row["origins"])
         counts["recognized"] += row["iteration"] != "opaque"
         counts["supported"] += row["cfg"]["status"] == "supported"
+        counts["regional"] += row["cfg"]["regional"]
+        counts["usable loop flow"] += (
+            row["cfg"]["regional"] or row["cfg"]["status"] == "supported"
+        )
         counts["unresolved"] += bool(row["sites"]["unresolved"])
         counts["advisor"] += bool(row["advisor"]["findings"])
         counts["flagged"] += bool(row["review"])
@@ -196,6 +201,8 @@ def summarize(loops):
             continue
         for key in ("advisor", "vectorizer"):
             decisions[key.title()][row[key]["reason"]] += 1
+        if check := row["advisor"].get("parallel_check"):
+            decisions["Parallelism checks"][check] += 1
         decisions["Iteration"][row["iteration"]] += 1
         decisions["Control flow"][row["cfg"]["status"]] += 1
         decisions["Dependency"][row["dependency"]] += 1

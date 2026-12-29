@@ -66,6 +66,7 @@ def g(xs):
 """
     rows = _rows(source)
     assert rows[4]["cfg"]["status"] == "opaque outside only"
+    assert rows[4]["cfg"]["regional"] and not rows[6]["cfg"]["regional"]
     assert rows[4]["cfg"]["outside"] and not rows[4]["cfg"]["inside"]
     assert "incomplete control flow" in rows[4]["review"]
     assert rows[6]["cfg"]["status"] == "opaque inside"
@@ -86,6 +87,7 @@ def run(xs, n:int):
     rows = _rows(source)
     outer = rows[5]
     assert outer["dependency"] == "shared-write"
+    assert outer["advisor"]["parallel_check"] == "ordered collection"
     assert "shared write" in outer["review"]
     assert outer["vectorizer"]["reason"] != "no array import"
     assert set(outer["scalar_hints"].values()) == {"int"}

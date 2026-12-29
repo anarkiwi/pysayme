@@ -183,41 +183,41 @@ def test_pairwise_replaces_the_jit_note_on_the_same_loop():
 
 
 def test_comprehension_variables_are_not_carried_state():
-    found = run("""
+    src = """
         def f(items, table):
             out = []
             for it in items:
                 out.append(sorted({e for e in table[it] if e > 0}))
                 out.append(sum(analyze(e) for e in table[it]))
             return out
-        """ + HEAVY)
+        """
+    found = run(src + HEAVY)
     assert not [a for a in found if a.kind in ("SERIAL", "JIT")]
 
 
 def test_serial_names_the_carried_variable():
-    found = run(
-        HEAVY + """
+    src = """
         def chain(paths):
             state = 0
             for p in paths:
                 state = analyze(p) + state * 2
             return state
-        """,
-        serial_cost=1000,
-    )
+        """
+    found = run(HEAVY + src, serial_cost=1000)
     serial = [a for a in found if a.kind == "SERIAL"]
     assert serial and "carried: state" in serial[0].why
 
 
 def test_insert_at_the_head_is_list_head():
-    found = run("""
+    src = """
         def prepend(items):
             out = []
             for x in items:
                 out.insert(0, x)
                 out.insert(1, x)
             return out
-        """)
+        """
+    found = run(src)
     heads = [a for a in found if a.kind == "LIST_HEAD"]
     assert [a.why.split("`")[1] for a in heads] == ["out.insert(0 ...)"]
 
@@ -302,14 +302,14 @@ def test_gil_threads_names_the_function_the_pool_and_the_task_count():
 
 
 def test_threads_follow_the_module_functions_a_lambda_calls():
-    src = CRUNCH + """
+    src = """
     from concurrent.futures import ThreadPoolExecutor
 
     def go(ns):
         with ThreadPoolExecutor() as ex:
             return list(ex.map(lambda n: crunch(n) + crunch(n + 1), ns))
     """
-    assert [k for k, _, _ in gil(src)] == ["GIL_THREADS"]
+    assert [k for k, _, _ in gil(CRUNCH + src)] == ["GIL_THREADS"]
 
 
 def test_a_local_def_is_resolved_before_a_module_one():
@@ -595,7 +595,8 @@ def test_profile_scores_overhead_kinds_on_own_time_and_parallel_on_cumulative():
         for p in paths:
             out.append(analyze(p))
         return out
-    """ + HEAVY
+    """
+    src += HEAVY
     # nearly all of f's time is in a callee: parallel gains it, a JIT does not
     found = {a.kind: a for a in run(src, profile=_profile(10.0, 0.01))}
     assert found["PARALLEL"].score > found["JIT"].score + 10
@@ -660,7 +661,7 @@ def test_cli_kind_selects_the_gil_advice(tmp_path, capsys):
     assert "GIL_THREADS" in only and "STRCAT" not in only and "  2." not in only
 
 
-HOT = "import numpy as np\n" + textwrap.dedent("""
+_HOT_SOURCE = """
     def analyze(path):
         total = 0
         for line in open(path):
@@ -679,7 +680,8 @@ HOT = "import numpy as np\n" + textwrap.dedent("""
         for p in paths:
             out.append(analyze(p))
         return out
-    """)
+    """
+HOT = "import numpy as np\n" + textwrap.dedent(_HOT_SOURCE)
 
 
 @pytest.fixture
@@ -709,12 +711,12 @@ def test_profile_ranks_by_measured_time_and_drops_what_never_ran(profiled):
     files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
     prof = advise.Profile(profiled / "out.prof")
     got = advise.advise(files, cfg, top=0, min_score=0, profile=prof)
-    assert {a.qualname for a in got} == {"hot", "analyze"}
+    assert {a.qualname for a in got} == {"hot"}
     assert all("measured" in a.why for a in got)
     both = advise.advise(
         files, cfg, top=0, min_score=0, profile=prof, keep_unprofiled=True
     )
-    assert {a.qualname for a in both} == {"hot", "analyze", "cold"}
+    assert {a.qualname for a in both} == {"hot", "cold"}
     cold = next(a for a in both if a.qualname == "cold")
     assert "not seen running" in cold.why
     assert cold.score < min(a.score for a in both if a.qualname != "cold")
