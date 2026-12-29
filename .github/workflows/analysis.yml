@@ -48,6 +48,9 @@ jobs:
           python -m tools.lab --work build/before recommend
           python -m tools.lab lower
           python -m tools.lab represent
+          python -m tools.lab guards
+          cp build/lab/guards.json build/analysis/
+          jq -r '.summary | "### Guarded scalar trials\n\n\(.outcomes.guarded // 0) of \(.roots) expressions passed synthetic value and fallback checks. Timing disabled."' build/lab/guards.json >> "$GITHUB_STEP_SUMMARY"
           cp build/lab/representation.{json,md} build/analysis/
           cat build/lab/representation.md >> "$GITHUB_STEP_SUMMARY"
           python -m tools.lab diagnose

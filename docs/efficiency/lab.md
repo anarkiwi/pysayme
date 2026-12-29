@@ -11,6 +11,7 @@ source .venv/bin/activate
 python -m tools.lab extract tools/lab/corpus.toml
 python -m tools.lab lower
 python -m tools.lab represent
+python -m tools.lab guards
 python -m tools.lab --opt docker trial scalar canonicalize cse loop-invariant-code-motion
 python -m tools.lab --opt docker trial index canonicalize cse
 python -m tools.lab --opt docker trial fold canonicalize
@@ -153,6 +154,39 @@ include `checks` pairs of name occurrence ID and suggested exact builtin
 type. These show where a runtime check such as `type(x) is int` could
 distinguish subclasses. The lab neither inserts nor assumes such checks.
 A cleared dispatch barrier alone cannot establish safe loop motion.
+
+## Guarded scalar trials
+
+Run `guards` after `represent` to probe the current dispatch cohort.
+Supply the same earlier report used by `cohort` to keep the original
+denominator across changes to static inference.
+
+```sh
+python -m tools.lab guards --baseline build/before/representation.json --number 100000
+```
+
+The trial replays the stored syntax and constructs an arithmetic evaluator
+from supported binary operators, numeric literals and guarded name loads.
+It never imports project modules or executes their source. Each name
+occurrence must have a proposed exact type. Unsupported roots remain
+excluded. Statically cleared roots stay separate from guarded results in
+`guards.json`. The command fails on mismatches, missing baseline roots
+or regressions. Static projection eligibility is unchanged.
+
+The evaluator computes a result at first use. Only exact builtin scalar
+inputs can populate the cache. On a hit, each input is identical to the
+previously checked object. A subclass or unexpected type goes through
+ordinary Python dispatch every time. Failures never populate the cache.
+The probes compare cached and uncached values, types, floating-point bits
+and exceptions on synthetic repeated and changing inputs. They do not
+establish equivalence for arbitrary contexts. Reusing a result can change
+its object identity and lifetime.
+
+Timing is optional. A positive `--number` sets calls per repeat. The report
+compares median nanoseconds per call for the uncached evaluator and the
+instrumented Python wrapper on warm hits. A guarded-to-uncached ratio below
+one favors reuse. This microbenchmark excludes planning, misses, actual
+application inputs and loop overhead. CI runs the correctness probes only.
 
 ## Inputs and replay
 
