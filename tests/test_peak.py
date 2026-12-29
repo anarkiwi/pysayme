@@ -752,3 +752,133 @@ def test_floor_says_which_ranked_functions_would_lower_through_xla(project):
     assert done.returncode == 0, done.stdout + done.stderr
     assert "XLA floor: lowers" in done.stdout, done.stdout
     assert "ranked functions would lower through XLA" in done.stdout
+
+
+def test_startup_peaks_do_not_displace_work_at_the_same_size(tmp_path):
+    project = _project(
+        tmp_path,
+        """
+import types
+import numpy as np
+
+def load_table():
+    return float(np.ones(1 << 20).sum())
+
+TABLE = load_table()
+
+def compile(n):
+    return float(np.ones(n).sum())
+
+jit = types.FunctionType(compile.__code__, {"__name__": "numba.core.dispatcher", "np": np})
+
+def work(cold):
+    if cold:
+        return jit(1 << 20)
+    return float(np.ones(1 << 18).sum())
+
+def larger():
+    jit(1 << 18)
+    return float(np.ones(1 << 20).sum())
+""",
+        """
+from proj import work, compile, larger
+
+def test_run():
+    work(True)
+    work(False)
+    compile(1 << 18)
+    larger()
+""",
+    )
+    facts = _run(project, project / "s.jsonl")
+    rows = {row["func"]: row for row in ranked(facts)}
+    assert set(rows) == {"proj.py:compile", "proj.py:work", "proj.py:larger"}
+    assert rows["proj.py:work"]["excess"] < 4 << 20
+    included = {row["func"]: row for row in ranked(facts, include_imports=True)}
+    assert included["proj.py:work"]["excess"] >= 8 << 20
+    assert "proj.py:load_table" in included
+    assert {call.get("startup") for call in facts.calls} >= {"import", "jit"}
+
+
+def test_focus_checkpoints_in_flight_then_keeps_completed_call(
+    here, tmp_path, monkeypatch
+):
+    path = str(tmp_path / "focus.partial")
+    focus = peak.Focus("proj.py:padded", checkpoint=path)
+    original = peak.tracemalloc.take_snapshot
+    observed = []
+
+    def snapshot():
+        observed.extend(peak.read(path))
+        return original()
+
+    monkeypatch.setattr(peak.tracemalloc, "take_snapshot", snapshot)
+    assert focus.start()
+    try:
+        focus.begin("t::outer")
+        assert focus.deferred
+        here.padded(np.ones(128))
+    finally:
+        focus.stop()
+    assert observed and observed[0]["sample"]
+    assert observed[0]["excess"] >= peak.BLOCK
+    [best] = peak.read(path)
+    assert best["live"] and "sample" not in best
+    assert not (tmp_path / "focus.partial.tmp").exists()
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_timeout_uses_only_an_atomic_checkpoint(project, monkeypatch, capsys, found):
+    monkeypatch.chdir(project)
+
+    def timed_out(_command, env, _timeout, _desc):
+        with open(env[peak.ENV], "w", encoding="utf-8") as out:
+            out.write('{"func":')
+        if found:
+            focus = peak.Focus(env[peak.FOCUS], checkpoint=env[peak.CHECKPOINT])
+            focus._save(
+                {"sample": "proj.py:5", "excess": 1 << 20, "live": [], "c_peaks": []}
+            )
+        return None, True
+
+    monkeypatch.setattr(cli, "_focus", timed_out)
+    assert (
+        cli.main(
+            ["peak", "--top", "1", "--", "-p", "no:pysayme", "-o", "addopts=", "tests"]
+        )
+        == 0
+    )
+    out, err = capsys.readouterr()
+    assert "focus timed out" in err and "proj.py:padded" in out
+    assert ("partial focus (sampled near proj.py:5)" in out) == found
+    assert ("without focus details" in err) != found
+
+
+@pytest.mark.parametrize(
+    "low,high,expected",
+    [(0, 255, "uint8"), (-128, 127, "int8"), (-1, 128, "int16"), (0, 65536, None)],
+)
+def test_narrow_integer_range(low, high, expected):
+    assert peak._smallest_dtype(low, high, np.dtype("int32")) == expected
+
+
+def test_packed_fields_require_two_matching_samples():
+    def sample(site, values):
+        return {
+            "site": site,
+            "dtype": "uint8",
+            "shape": (4,),
+            "bytes": 4,
+            "range": (min(values), max(values)),
+            "sample": values,
+        }
+
+    packed = sample("packed", [0, 1, 4, 5])
+    first = sample("first", [0, 1, 0, 1])
+    second = sample("second", [0, 0, 1, 1])
+    unrelated = sample("other", [1, 0, 1, 0])
+    assert not peak._packed_fields([packed, first, unrelated])
+    assert set(peak._packed_fields([packed, first, second, unrelated])) == {
+        ("packed", "first", 4),
+        ("packed", "second", 4),
+    }

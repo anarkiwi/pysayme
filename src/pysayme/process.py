@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ctypes
 import resource
+import sys
 
 from . import backend, churn, workers
 from .runtime import reset_peak, status
@@ -50,6 +51,11 @@ MALLOC = {
 
 class _Mallinfo2(ctypes.Structure):  # pylint: disable=too-few-public-methods
     _fields_ = [(name, ctypes.c_size_t) for name in _FIELDS]
+
+
+def maxrss_bytes(usage):
+    """Normalize getrusage's resident high-water mark to bytes."""
+    return usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
 
 
 def _mallinfo2():
@@ -108,7 +114,7 @@ class Counters:
             "rss_peak": _or_absent(peak), "malloc": ABSENT,
             "children_minor_faults": children.ru_minflt - held["children_minor"],
             "children_major_faults": children.ru_majflt - held["children_major"],
-            "children_maxrss": children.ru_maxrss * 1024,
+            "children_maxrss": maxrss_bytes(children),
         }  # fmt: skip
         if malloc is not None:
             grown = (

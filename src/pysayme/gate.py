@@ -37,8 +37,8 @@ key (in brackets) to [tool.pysayme.allow] in pyproject.toml with the reason as t
 value."""
 
 FACTS_HOW = """\
-Each line above is an array a project function returned that held memory it need not, as
-the memory facts showed it (pysayme churn collect; docs/efficiency/memory.md). Its key names the
+Each line above identifies a potential saving in array memory or copying from measured
+project calls (pysayme churn collect; docs/efficiency/memory.md). Its key names the
 function and what was found. Only if it is deliberate, add its key (in brackets) to
 [tool.pysayme.allow] in pyproject.toml with the reason as the value."""
 
@@ -197,6 +197,13 @@ def scan(cfg):
             cfg.min_shingles,
             (marks, (tc, ti, tm, ts)),
         )
+    if cfg.reached is not None:
+        matches = [
+            m
+            for m in matches
+            if cfg.includes(m.project.path, m.project.qualname)
+            or (m.local and cfg.includes(m.library.path, m.library.qualname))
+        ]
     out = {m.key(): str(m) for m in matches}
     kinds = {m.key(): "local" if m.local else "library" for m in matches}
     consts = find_constants(
@@ -206,6 +213,8 @@ def scan(cfg):
         _scope(cfg, proj_consts, lib_consts, allowed),
     )
     for p, lib in consts:
+        if not cfg.includes(p.path, p.line):
+            continue
         key = allow_key(p, lib.qualname)
         kinds[key] = "constant"
         out[key] = (
@@ -213,7 +222,11 @@ def scan(cfg):
             f"{lib.qualname} ({lib.where()})"
         )
     if cfg.behaviour:
-        project = behaviour.project_candidates(files)
+        project = [
+            p
+            for p in behaviour.project_candidates(files)
+            if cfg.includes(p.path, p.qualname)
+        ]
         narrow = None if allowed is None else _narrow(cfg, by_name, allowed)
         found = behaviour.find(
             project,
@@ -402,7 +415,11 @@ def check(cfg, found=None, owners=None, kinds=None):
     (``narrow:``, ``retain:``, ...) are `check_facts`'; neither is judged here."""
     if found is None:
         found, owners, kinds = scan(cfg)
-    allow = {k: v for k, v in cfg.allow.items() if not claims.judged(k)}
+    allow = {
+        k: v
+        for k, v in cfg.allow.items()
+        if not claims.judged(k) and (cfg.reached is None or k in found)
+    }
     return _verdict(
         cfg,
         allow,
@@ -411,7 +428,7 @@ def check(cfg, found=None, owners=None, kinds=None):
         claims.Verifier(cfg, owners),
         narrowing=narrowings(cfg),
         redundant=[f'ignore-dists "{k}"' for k in cfg.redundant],
-        unchecked=unchecked(cfg),
+        unchecked=unchecked(cfg) if cfg.reached is None else [],
         kinds=kinds or {},
     )
 

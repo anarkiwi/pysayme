@@ -1,9 +1,12 @@
 """The probes backend of the memory facts: what changing a returned array changes."""
 
 # pylint: disable=protected-access
+import io
 import json
+import os
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -71,7 +74,9 @@ def fixture_probed(tmp_path_factory):
     (where / "tests").mkdir()
     (where / "tests" / "test_proj.py").write_text(TESTS)
     out = where / "f.jsonl"
-    collect(where, out, "--backend", "probes", "--min-bytes", "4096")
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("OPENBLAS_NUM_THREADS", "1")
+        collect(where, out, "--backend", "probes", "--min-bytes", "4096")
     return out
 
 
@@ -330,6 +335,48 @@ def test_the_watch_notes_candidates_and_changes_its_target(here):
     assert target.applied == 1 and not target.candidates
 
 
+def test_worker_return_ownership_and_order(monkeypatch):
+    watch = probes.Watch(min_bytes=64)
+    monkeypatch.setattr(watch, "name", lambda _: "proj.py")
+
+    def observed(x):
+        watch.returned(observed.__code__, 0, x[1:])
+        watch.returned(observed.__code__, 0, x[:1].copy())
+        watch.returned(observed.__code__, 0, x.copy())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(observed, np.arange(128)).result(timeout=10)
+    observed(np.arange(256))
+    assert [row[4] for row in watch.prints] == [1, 1, 1, 0, 0, 0]
+    candidate = watch.candidates[(watch.prints[0][0], -1)]
+    assert candidate["first"] == 2 and candidate["shape"] == (256,)
+    watch.target = (watch.prints[0][0], -1, "void@zero")
+    sample = np.ones(8)
+    watch.returned(observed.__code__, 0, sample)
+    assert not sample.any() and watch.applied == 1
+
+
+def test_project_file_guards_leave_reads_and_memory_streams_alone(
+    tmp_path, monkeypatch
+):
+    watch = probes.Watch()
+    watch.tool = 1
+    code = sys._getframe().f_code
+    monkeypatch.setattr(watch, "name", lambda co: "proj.py" if co is code else "")
+    watch.audit("open", ("data", "r", os.O_RDONLY))
+    watch.audit("open", (1, "w", os.O_WRONLY))
+    watch.called(code, 0, io.BytesIO().write, b"data")
+    watch.called(code, 0, os.write, 1)
+    assert watch.skip is None
+    with pytest.raises(PermissionError):
+        watch.audit("open", ("data", "w", os.O_WRONLY))
+    assert watch.skip == "file_write"
+    with (tmp_path / "data").open("wb") as stream:
+        for function, arg in [(stream.write, b"data"), (os.write, stream.fileno())]:
+            with pytest.raises(PermissionError):
+                watch.called(code, 0, function, arg)
+
+
 THREADED = {
     "proj.py": """
         import numpy as np
@@ -341,13 +388,21 @@ THREADED = {
 
         def total(n):
             return float(made(n).sum())
+
+
+        def other(n):
+            return np.arange(n)
+
+
+        def worker_total(n):
+            return int(other(n).sum())
     """,
     "tests/test_proj.py": """
         import threading
 
         import pytest
 
-        from proj import total
+        from proj import total, worker_total
 
         HELD = threading.Event()
 
@@ -361,7 +416,7 @@ THREADED = {
 
 
         def test_b_worker():
-            worker = threading.Thread(target=total, args=(1 << 14,))
+            worker = threading.Thread(target=worker_total, args=(1 << 14,))
             worker.start()
             worker.join()
 
@@ -395,25 +450,30 @@ def test_no_fork_while_threads_run_and_skips_are_not_failures(tmp_path):
     )  # fmt: skip
     why = {r["test"].rpartition("::")[2]: r for r in facts.skipped}
     assert why["test_b_skipped"]["why"] == "skipped"
-    assert why["test_d_after"]["why"] == "threads"
-    assert why["test_d_after"]["threads"]["python"] == ["holder"]
+    assert "test_d_after" not in why
     assert "test_a_before" not in why
-    assert why["test_b_worker"]["why"] == "threaded"
-    assert why["test_c_starts_a_thread"]["why"] == "threaded"
+    assert "test_b_worker" not in why
     assert why["test_b_changed_output"]["why"] == "file_write"
     assert not (tmp_path / "counterfactual").exists()
     assert why["test_b_writes"]["why"] == "file_write"
     assert len((tmp_path / "result").read_text().splitlines()) == 1
-    assert [r["test"] for r in facts.probes] == ["tests/test_proj.py::test_a_before"]
+    assert [r["test"] for r in facts.probes] == [
+        "tests/test_proj.py::test_a_before",
+        "tests/test_proj.py::test_b_worker",
+        "tests/test_proj.py::test_d_after",
+    ]
 
 
-def test_threads_started_since_are_named(monkeypatch):
-    seen = probes.Threads()
-    assert seen.since() is None
-    monkeypatch.setattr(probes, "_TASKS", "/nonexistent")
-    assert probes.threads()[0] is None
-    seen.native = None
-    assert seen.since() is None
+def test_fork_requires_a_single_thread(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(probes.threading, "active_count", lambda: 1)
+    monkeypatch.setattr(os, "listdir", lambda _: ["a"])
+    assert probes._can_fork()
+    monkeypatch.setattr(probes.threading, "active_count", lambda: 2)
+    assert not probes._can_fork()
+    monkeypatch.setattr(probes.threading, "active_count", lambda: 1)
+    monkeypatch.setattr(os, "listdir", lambda _: ["a", "b"])
+    assert not probes._can_fork()
 
 
 def test_a_forked_child_runs_torch_on_one_thread(monkeypatch):
@@ -428,10 +488,79 @@ def test_a_forked_child_runs_torch_on_one_thread(monkeypatch):
     probes.single_threaded()
 
 
-def test_unsafe_fork_is_rejected(monkeypatch):
+def test_fresh_interpreter_replays_selected_test(tmp_path, monkeypatch):
+    write_tree(tmp_path, THREADED)
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setenv(probes.ENV, "facts")
-    with pytest.raises(pytest.UsageError, match="--backend arrays"):
-        probes.pytest_configure(None)
-    with pytest.raises(pytest.UsageError, match="macOS"):
-        probes.run(None)
+    monkeypatch.setattr(probes, "_fork", lambda *_: pytest.fail("unsafe fork"))
+    config = types.SimpleNamespace(
+        rootpath=tmp_path,
+        inipath=None,
+        invocation_params=types.SimpleNamespace(dir=tmp_path),
+    )
+    item = types.SimpleNamespace(
+        config=config, nodeid="tests/test_proj.py::test_a_before"
+    )
+    base = probes.run(item, min_bytes=4096)
+    assert base["passed"] and ("proj.py:made", -1) in base["candidates"]
+    variant = probes.run(item, ("proj.py:made", -1, "void@zero"))
+    assert variant["applied"] == 1 and not variant["passed"]
+    assert not (tmp_path / "result").exists()
+
+
+def test_replay_detects_preopened_output_and_abnormal_exit(tmp_path, monkeypatch):
+    write_tree(
+        tmp_path,
+        {
+            "test_io.py": """
+            import os
+
+            OUTPUT = open("result", "ab")
+
+            def test_write():
+                OUTPUT.write(b"x")
+
+            def test_exit():
+                os._exit(17)
+        """,
+        },
+    )
+    monkeypatch.setattr(probes, "_can_fork", lambda: False)
+    config = types.SimpleNamespace(
+        rootpath=tmp_path,
+        inipath=None,
+        invocation_params=types.SimpleNamespace(dir=tmp_path),
+    )
+    prober = probes.Prober()
+    for name in ("test_write", "test_exit"):
+        prober.probe(types.SimpleNamespace(config=config, nodeid=f"test_io.py::{name}"))
+    assert [r["why"] for r in prober.rows] == ["file_write", "died"]
+    assert (tmp_path / "result").read_bytes() == b""
+
+
+def test_order_between_workers_does_not_change_verdict():
+    a = ("a", "x", "X", True, 1)
+    b = ("b", "y", "Y", True, 2)
+    c = ("c", "z", "Z", True, 1)
+    base = {"prints": [a, b, c], "outcome": 1}
+    moved = {"prints": [(*b[:4], 1), (*a[:4], 2), (*c[:4], 2)], "outcome": 1}
+    assert probes.unstable(base, moved) == set()
+    assert probes.compare(base, moved, "other", set()) == (True, True)
+    reordered = {**base, "prints": [c, b, a]}
+    assert probes.unstable(base, reordered) is None
+    assert probes.compare(base, reordered, "other", set()) == (False, False)
+
+
+@pytest.mark.parametrize("failure", ["again", "void@nan", "half:0:hi@zero", "round"])
+def test_lost_variant_invalidates_the_entire_test(failure):
+    prober = probes.Prober()
+    run, calls = _runs({"void@nan": "decision"})
+
+    def interrupted(item, target, floor):
+        if (target and target[2] == failure) or (failure == "again" and calls):
+            return None
+        return run(item, target, floor)
+
+    prober.run = interrupted
+    prober.probe(Item())
+    assert prober.rows == [{"kind": "probe_skip", "test": Item.nodeid, "why": "died"}]
+    assert not any(prober.counts.values())

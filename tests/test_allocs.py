@@ -285,3 +285,35 @@ def test_the_plugin_tracks_each_test_and_writes_once(here, tmp_path):
     facts = churn.load(out)
     assert facts.tests["t::churny"]["volume"] >= 8 * (1 << 21)
     assert not os.path.exists(held) and watch.spec() == {"native": False}
+
+
+def test_startup_allocations_are_separate_from_work(here):
+    stacks = allocs._Stacks(allocs.naming.Names())  # pylint: disable=protected-access
+    filename = here.__file__
+    caller = ("churny", filename, 9)
+    module = ("<module>", filename, 4)
+    compile_frame = ("compile", "/lib/numba/core/dispatcher.py", 1)
+    for frame, label in ((module, "<module>"), (compile_frame, "<jit>")):
+        _, within, func, charged = stacks._resolve(  # pylint: disable=protected-access
+            [caller, frame]
+        )
+        assert within.startswith(label)
+        assert func == "proj.py:" + label and charged == (func,)
+        facts = churn.Facts()
+        facts.add(
+            {
+                "kind": "volume",
+                "func": func,
+                "self": 500,
+                "self_allocations": 1,
+                "inclusive": 500,
+                "inclusive_allocations": 1,
+            },
+            0,
+        )
+        rules = policy.Policy(churn_min_bytes=1)
+        assert not policy.churn_functions(facts, rules)
+        assert (
+            policy.churn_functions(facts, rules.but(include_imports=True))[0]["func"]
+            == func
+        )

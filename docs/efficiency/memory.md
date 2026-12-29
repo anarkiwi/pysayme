@@ -11,6 +11,31 @@ saved facts and fail a build: `churn gate` on a regression between two runs
 ([A regression gate](#a-regression-gate)), and `churn verdicts` on a new memory finding
 against the allowlist ([Verdicts](#verdicts-findings-a-gate-fails-on)).
 
+## Retention across distinct inputs
+
+Run a synchronous Python function with distinct integer keys in the same interpreter.
+
+```sh
+pysayme retention myproject.cache:lookup --runs 8 --min-bytes 4096
+```
+
+The function receives `0` through `7` in this example. For other inputs, write
+a one-argument wrapper that uses the key to select a different input. The
+command imports from the current directory and installed packages. It runs
+real code with its usual side effects. Use a target that is safe to repeat.
+
+PySayMe discards each result and collects garbage before sampling live
+allocations. The first call sets the baseline. A site qualifies when its live
+bytes increase on every subsequent call and total growth reaches
+`--min-bytes`. At least three calls are required. The default is five.
+A cache that fills and then plateaus stops qualifying. A bounded cache can
+still grow throughout a short run, so test beyond its capacity.
+
+The report uses tracemalloc allocations whose recorded stack includes the
+target file. Native allocators outside tracemalloc, intermittent growth and
+retention beyond the recorded stack depth can escape detection. For separate
+processes use `churn collect --repeat` to measure run-to-run variation.
+
 ## Memory across notebook cells
 
 In IPython or Jupyter, run `%load_ext pysayme.cells` once. After each cell,
@@ -68,7 +93,7 @@ gate judge.
 | peak focus | `pysayme peak` (one rerun per ranked call; `--no-focus` skips) | the lines live at the call's peak, printed | one test rerun per ranked call, a snapshot at each new high | [Commands](#commands) |
 | memray | `churn collect --backend memray` (`pysayme[churn]`) | `site`, `volume`, `test` | low | [How the memray backend attributes](#how-the-memray-backend-attributes) |
 | arrays | `churn collect --backend arrays`; `trace-memory = true` | `array`, `replica`, `retain`, `kernel` | about 2x | [How the arrays backend measures](#how-the-arrays-backend-measures), [Arrays beside a trace](#arrays-beside-a-trace-trace-memory) |
-| probes | `churn collect --backend probes` | `probe`, `probe_skip` | each test forked once observed and once per change; 120 s alarm a child | [How the probes backend changes arrays](#how-the-probes-backend-changes-arrays) |
+| probes | `churn collect --backend probes` | `probe`, `probe_skip` | isolated observations and one child per change, 120 s limit per child | [How the probes backend changes arrays](#how-the-probes-backend-changes-arrays) |
 | process counters | `churn collect --backend process` | `process` (with `children_*`) | about 2x | [How the process backend counts](#how-the-process-backend-counts) |
 | copies | `churn collect --backend copies` | `copy`, `tracemalloc` | 2x to 3x | [How the copies backend sees a copy](#how-the-copies-backend-sees-a-copy) |
 | GIL stalls and waits | `churn collect --backend gil` | `gil`, `gil_site`, `gil_wait_site` | a thread wake per tick (1 ms); two `/proc` reads per thread per sample (10 ms) | [How the gil backend counts](#how-the-gil-backend-counts) |
@@ -93,10 +118,8 @@ What every backend can and cannot see:
   with a `kernel` field and a `kernel` record for the calling line.
 - **Worker processes**: followed while they exit normally; see
   [Worker processes](#worker-processes) for what is lost.
-- **Forking**: the probes backend forks each test, and does not when threads were started
-  since the first test ran (`probe_skip`, `why: "threads"`), as a fork with a live thread
-  pool deadlocks. A forked child with torch imported runs torch on one thread
-  (`torch.set_num_threads(1)`), as the OpenMP team the parent started is not in it.
+- **Probe isolation** uses a fresh interpreter on macOS and whenever the parent
+  has other threads. See [Probe isolation and verdicts](probes.md).
 
 ## Commands
 
@@ -156,7 +179,8 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   ([The XLA coverage check](#the-xla-coverage-check-peak---floor)).
   Focus snapshots are taken at geometrically spaced memory increases. Each focus rerun
   shows progress and stops after 1800 seconds by default; `--focus-timeout SECONDS`
-  changes that bound. The survey ranking is still printed when a focus times out.
+  changes that bound. A timeout preserves the latest complete checkpoint when
+  available. See [partial focus and startup filtering](focus.md).
   Focus also reports the positive process RSS high-water growth beyond traced growth as
   an untracked estimate, with a sampled call site when available. This residual can
   include runtime and measurement overhead; it does not identify an allocator. It is
@@ -174,6 +198,8 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   backend's tests under another interpreter ([What the GIL costs](#what-the-gil-costs)).
   `--sampler py-spy` samples the gil backend's threads from outside the test process
   ([The py-spy sampler](#the-py-spy-sampler)).
+- **`churn report --reached-by NODEID`** runs the selected tests to [filter
+  sites](../workflow.md#reports-for-selected-tests). Saved totals still cover the original run.
 - **`churn report`** applies the policy to facts files, merged. It prints the peak
   sections if `tracemalloc` facts are present, the churn sections if memray facts are,
   the returned-array sections if `arrays` facts are, the probe sections if `probes`
@@ -182,7 +208,7 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   facts are (joined by line key with memray's `site` records), and the GIL stall
   and wait sections if `gil` facts are, with what the GIL costs where a free-threaded
   run's `gil` facts are loaded beside a GIL run's.
-- **`churn verdicts`** judges the arrays and probes facts' findings against
+- **`churn verdicts`** judges the arrays, copies and probes facts' findings against
   `[tool.pysayme.allow]` (`--config`, default `pyproject.toml`) with the policy
   (`--policy`); `--all` prints allowlisted findings too. See
   [Verdicts](#verdicts-findings-a-gate-fails-on).
@@ -229,7 +255,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `kernel` | `arrays` | one project line, its function and the numba kernel (`path:qualname` of its Python function) it called: calls, and the eight tests that called it most |
 | `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
-| `probe_skip` | `probes` | a test not probed, and why: `failed` or `skipped` when observed, `died`, `unstable` (two observed runs returned in a different order), `threaded` (concurrent execution), `file_write` (file output), or `threads` (forking was unsafe; `threads` holds the count of `native` threads and the names of the `python` ones started since the first test) |
+| `probe_skip` | `probes` | a test without a verdict and its reason, one of `failed`, `skipped`, `died`, `unstable` or `file_write`. See [Probe isolation and verdicts](probes.md). |
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
 | `process` (worker) | `tracemalloc`, memray, `arrays`, `copies`, `process`, `gil` | one worker process a test started: the test's id (`test`), its `pid`, its `parent` pid, how it started (`start`: `spawn` or `fork`), the `backend`, and the counters above over its life |
 | `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), the eight tests with the most bytes, `direction` (`same`, `h2d`, `d2h` or `d2d`) and, for torch's calls, `bytes_from: "shape"` |
@@ -443,11 +469,9 @@ slower than either alone.
 
 ### How the probes backend changes arrays
 
-The probes backend requires a safe fork and is disabled on macOS. Use
-`--backend arrays` on macOS to collect returned arrays without modifying them.
-
-Each test is first run in forked children, then as usual. The children fork after
-collection and after the test's session and module fixtures are set up. One child observes the test: `sys.monitoring` digests
+Each test first runs in isolated children, then as usual. See
+[Probe isolation and verdicts](probes.md) for replay, thread ordering and file output.
+In each child, `sys.monitoring` digests
 every value project code returns, in order. A float is digested twice: in full, and in a
 `decisions` digest that keeps only its dtype and shape, so a change to floats alone shows
 apart from a change to an index, a count, a mask or a shape. The arrays of at least 64 kB
@@ -456,34 +480,9 @@ are candidates. A test whose observed run failed, or skipped, is not probed. A t
 another library's array on the CPU is probed through an ndarray over its memory; one on a
 device is digested by its dtype, shape and device only, and never probed.
 
-PySayMe discards the entire test's probe results if a run starts a Python
-thread or observes a Python return on another thread (`threaded`). The return
-order can depend on scheduling. If project code opens a path for writing via
-Python's audited `open`, the child blocks that open and reports `file_write`.
-The ordinary test runs without that hook. Probes cannot compare file contents
-or isolate external effects such as native writes, existing descriptors,
-subprocesses or network requests. Use probes only on isolated tests.
-
-A fork copies only the thread that forks. A thread pool another thread held a lock of
-(torch's intra-op pool, OpenMP's, a DataLoader's) deadlocks the child the first time it is
-used there. So before a test is forked, the threads the process runs are compared with
-those it ran before its first test: Python's (`threading.enumerate()`) and, on Linux, the
-native ones (`/proc/self/task`). If any was started since, the test is not forked and its
-`probe_skip` says `threads`. Pools started at import, as OpenBLAS's is, were already
-running before the first test and do not stop a probe. A suite whose first torch test
-starts torch's pool is probed up to that test only.
-
-Threads already running at the first test are not compared, and torch's OpenMP team is
-often one of them: a test module that runs a tensor operation as it is imported starts
-it during collection. A forked child has none of the team's threads, and its first
-parallel region would wait for them until the alarm ends it (`died`). So in a child,
-with torch imported, `torch.set_num_threads(1)` runs before the test, as torch's own
-`DataLoader` workers do: torch's (and MKL's) work runs on the child's one thread, in
-every child of the test alike.
-
 Up to six candidates a test, the largest first, each in at most two tests, are probed. A
 second observed run finds the functions whose digests differ run to run; they are left
-out of every comparison, and a test whose returns come in another order is not probed.
+out of every comparison, and a test whose per-thread return sequences differ is skipped.
 Each probe is a child of its own, in which the target's return is changed in place:
 - **Whole** (`void`): filled with NaN, then zero, then a huge finite value, then a comb
   (huge every seventh element, zero between), each while the last left the run as
@@ -517,7 +516,7 @@ whole process's, every thread's; each xdist worker writes its own.
 
 Each test's record also has `getrusage(RUSAGE_CHILDREN)`: `children_minor_faults` and
 `children_major_faults`, the faults of the child processes that ended and were waited for
-during the test, and `children_maxrss`, the largest resident high-water mark of any child
+during the test, and `children_maxrss` (in bytes on Linux and macOS), the largest resident high-water mark of any child
 waited for so far in the session (the kernel keeps one maximum, not one per test). A worker
 still running at the end of its test is counted in the test that waits for it.
 
@@ -750,7 +749,7 @@ volume memray charged to it, when both were loaded.
 The `tracemalloc`, memray, `arrays`, `copies`, `process` and `gil` backends follow the
 processes a test starts: a torch `DataLoader`'s workers, a `multiprocessing` pool, a
 `ProcessPoolExecutor`, a `subprocess` running Python (`pysayme.workers`). The probes
-backend does not: it forks its own children.
+backend runs its own isolated children and does not follow workers.
 - **Spawned** (the `spawn` and `forkserver` start methods, `subprocess`): while a test runs,
   `PYSAYME_CHILD` names the backend, the facts file and the test, and `PYTHONPATH` starts
   with `pysayme/_child`, whose `sitecustomize.py` (the bootstrap `trace-children` uses)
@@ -991,7 +990,7 @@ These are advice: `churn report` exits 0 whatever they find.
 
 ### Verdicts: findings a gate fails on
 
-`policy.verdict(facts, rules)` turns the arrays and probes backends' facts into findings
+`policy.verdict(facts, rules)` turns the arrays, copies and probes backends' facts into findings
 keyed for `[tool.pysayme.allow]`. It returns `(found, occurred, notes)`: key to message,
 every key that held at any size, and the advice. `pysayme churn verdicts FACTS...` judges
 them against the allowlist (`gate.check_facts(cfg, facts, rules)` is the API): a new key
@@ -999,13 +998,13 @@ fails, an entry is stale when its key held nowhere in the facts, and an entry ne
 reason. Only the keys of the backends loaded are judged, so a `void:` entry is not stale
 in a run that had no probes. It prints the new findings (`--all`: every finding), what to
 do about them, the allowlist's problems and the notes, as `pysayme check` does. It exits 0
-when the verdicts pass, 1 when they fail, and 2 when the files hold no arrays or probes
-facts. Facts do not record deselected tests, so a stale entry always fails: collect the
-facts from the full test run. `churn report` prints the findings after the advice and
-never fails.
+when the verdicts pass, 1 when they fail, and 2 when the files hold no arrays, copies or probes
+facts or a probe died. Facts do not record deselected tests, so a stale entry always fails: collect the
+facts from the full test run. `churn report` prints findings as advice and exits 2 if a probe died.
 
 | Key | Finding |
 |---|---|
+| `astype:line -> dtype` | a measured `ndarray.astype` copy with identical resolved source and destination dtypes, at least `memory-min-bytes` in total. Use `copy=False` only when aliasing is safe. Unknown and structured dtypes are excluded. |
 | `narrow:func[i] -> stored:narrowest` | a return held wider than every return's values need, when the width is proved the code's: a `complex128` exact as `complex64`; a complex array with no imaginary part in two or more tests; an integer array whose range is fixed, at `narrow-sizes` element counts or more; a float array of at most `alphabet-distinct` values, each recurring at least `alphabet-reuse` times in every return |
 | `replica:func -> earlier` | a return holding the values of a live array another function returned, in other memory |
 | `broadcast:func[i] -> axis a` | every slice along the axis equal, at `broadcast-calls` returns or more, and not along every axis |

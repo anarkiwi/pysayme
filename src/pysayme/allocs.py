@@ -150,9 +150,15 @@ class _Stacks:
         frame first."""
         project = []
         tested = False
+        startup = ""
         for function, filename, lineno in frames:
+            module = naming.COMPILERS.get(function)
+            if module and filename.endswith("/" + module.replace(".", "/") + ".py"):
+                startup = "<jit>"
             rel = self.names.project(filename)
             if rel:
+                if function == "<module>" and not startup:
+                    startup = "<module>"
                 project.append((function, filename, lineno, rel))
             elif not tested and trace.project_file(filename):
                 tested = trace.testing(trace.relative(filename, self.names.base))
@@ -164,6 +170,9 @@ class _Stacks:
         within = ""
         if innermost is not None and not self.names.project(innermost[1]):
             within = f"{naming.dependency(innermost[1])}:{innermost[2]}"
+        if startup:
+            owner = f"{rel}:{startup}"
+            return site, f"{startup} {within}".rstrip(), owner, (owner,)
         funcs = []
         for function, filename, lineno, rel in project:
             func = f"{rel}:{self.defs.qualname(filename, lineno, function)}"

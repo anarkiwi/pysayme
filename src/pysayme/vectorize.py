@@ -993,5 +993,6 @@ def find(files, cfg):
         for f in scan(text, rel, cfg):
             if f.tier == LIKELY and cfg.vectorize_confidence != LIKELY:
                 continue
-            out.setdefault(f.key(), f)
+            if cfg.includes(rel, f.line):
+                out.setdefault(f.key(), f)
     return out

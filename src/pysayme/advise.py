@@ -1113,7 +1113,11 @@ def advise(
             text, rel, cfg, libs, profile=profile, keep_unprofiled=keep_unprofiled
         )
     found = [
-        a for a in found if a.score >= min_score and (not kinds or a.kind in kinds)
+        a
+        for a in found
+        if a.score >= min_score
+        and (not kinds or a.kind in kinds)
+        and cfg.includes(a.path, a.line)
     ]
     found.sort(key=lambda a: (-a.score, a.path, a.line))
     return found[:top] if top else found

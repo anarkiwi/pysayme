@@ -286,3 +286,36 @@ def test_a_header_s_versions_are_read_without_importing_the_libraries():
         "assert (got['numpy'], got['scipy']) == (numpy.__version__, scipy.__version__)"
     )
     launch([sys.executable, "-c", code], check=True)
+
+
+def test_dead_probe_cannot_pass_as_empty(tmp_path, capsys, monkeypatch):
+    from pysayme import cli, probes  # pylint: disable=import-outside-toplevel
+
+    path = tmp_path / "out.jsonl"
+    churn.append(
+        path, [probes.header(), {"kind": "probe_skip", "test": "lost", "why": "died"}]
+    )
+    for verb in ("verdicts", "report", "diff"):
+        args = [str(path)] * (2 if verb == "diff" else 1)
+        assert main(["churn", verb, *args]) == 2
+        assert "probe process died for lost" in capsys.readouterr().err
+    args = ["churn", "collect", "--backend", "probes", "--facts", str(path), "--append"]
+    saved = path.read_bytes()
+    monkeypatch.setattr(
+        cli, "_pytest", lambda *args: type("Result", (), {"returncode": -9})
+    )
+    assert main(args) == 2
+    assert "pytest exited -9" in capsys.readouterr().err
+    assert path.read_bytes() == saved
+
+
+def test_probe_worker_crash_survives_other_worker_facts(tmp_path, capsys):
+    from pysayme import probes  # pylint: disable=import-outside-toplevel
+
+    path = tmp_path / "workers.jsonl"
+    churn.append(path, [probes.header()])
+    controller = probes.Plugin(path)
+    controller.pytest_handlecrashitem("t.py::test_lost")
+    controller.pytest_sessionfinish(None)
+    assert main(["churn", "verdicts", str(path)]) == 2
+    assert "test_lost" in capsys.readouterr().err

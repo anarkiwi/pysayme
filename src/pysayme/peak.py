@@ -1,34 +1,13 @@
-"""Per-invocation peak memory of project functions, and the lines that hold it.
+"""Survey and focus of project calls with tracemalloc (docs/efficiency/focus.md).
 
-Two passes over the test suite, both with ``tracemalloc`` (numpy reports its buffers to it):
+Survey tracks nested peaks on the main thread. Each entry resets the peak and
+charges the caller for its allocations so far. Each return folds the callee's
+peak back into the caller's. The facts include array argument and result bytes,
+startup context, and the highest nested call. Policy ranks those facts.
 
-1. **Survey** (``PYSAYME_PEAK=<records>``): ``sys.monitoring`` numbers each project call
-   and keeps, per call, the most memory held above what was held at its start (its
-   ``excess``), with the bytes of its array arguments and of the arrays it returned. A
-   nested call keeps its own peak: ``reset_peak`` at each entry, and the parent folds the
-   peak it had reached and each child's into its own. ``over`` is ``excess - max(in,
-   out)``, what a call held beyond its inputs and its result; ``ratio`` is ``over`` for
-   their size (the larger of the two). Per function the call with the highest ratio and
-   the one with the most ``over`` are kept, with the test each ran in and the callee the
-   peak was reached inside, if any. Inputs count the arrays of any array-API library, in
-   containers and in objects' fields (``self``) too. A first call at an input size that a
-   later call as large held under half of, and that left at least half the difference
-   allocated when it returned, paid a one-time cost (a cache, a plan): it is left out, and
-   counted. So is a call that imported a module and left at least half its peak behind.
-   A test that starts, stops, clears or resets ``tracemalloc`` itself is survived where
-   it can be (`Guard`) and named.
-2. **Focus** (``PYSAYME_PEAK_FOCUS=<func>``), one test at a time: while the function runs,
-   every call is watched. At geometrically spaced increases in traced memory, a snapshot
-   (25 frames) is taken; the last one, near the peak, gives the live blocks the call made,
-   by the project line and the line inside the dependency that allocated them. The peak
-   inside each C call (memory a numpy or LAPACK routine allocates and frees before it
-   returns) is charged to the Python line that made the call, the dependency's own line
-   when a library made it.
-   With ``PYSAYME_PEAK_GIVEN``, the survey's input size, a call of that size that repeats
-   one already made in the test is reported before a first call.
-
-The survey runs apart from ``trace``: digesting arrays for the repeat check allocates,
-and would be counted in every peak.
+Focus watches a single function, retaining a geometrically sampled snapshot and
+the transient peaks of C calls. The CLI requests an atomic checkpoint during
+this rerun so a terminated process can still contribute observations.
 """
 
 from __future__ import annotations
@@ -37,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import json
 import linecache
 import os
 import sys
@@ -70,6 +50,7 @@ ENV = "PYSAYME_PEAK"
 FOCUS = ENV + "_FOCUS"
 #: The input size, in bytes, of the call the survey ranked: a focus prefers one that size.
 GIVEN = ENV + "_GIVEN"
+CHECKPOINT = ENV + "_CHECKPOINT"
 #: Smallest excess, in bytes, a call is recorded with; smallest block or C peak reported.
 MIN_BYTES = policy.MIN_BYTES
 BLOCK = 1 << 16
@@ -265,6 +246,9 @@ _is_tracing, _traced = guard.is_tracing, guard.traced
 # -- the survey ------------------------------------------------------------------------------
 
 
+_JIT = "<jit>"
+
+
 class Survey(guard.Traced):
     """Each project call's excess over the memory held at its start (main thread only),
     written as facts (`pysayme.churn`): per function and input size, histograms of every
@@ -277,7 +261,7 @@ class Survey(guard.Traced):
         super().__init__()
         self.names = naming.Names()
         self.min_bytes = min_bytes
-        # [func, frame id, entry, inner, in, within, valid, modules at entry]
+        # [func, frame id, entry, inner, in, within, valid, modules at entry, startup]
         self.stack: list = []
         self.facts = churn.Recorder(min_bytes)
         self.scope = "-"
@@ -299,10 +283,17 @@ class Survey(guard.Traced):
         if self.stack and peak > self.stack[-1][3]:
             self.stack[-1][3], self.stack[-1][5] = peak, within
 
+    def _name(self, code, frame):
+        compiler = naming.COMPILERS.get(code.co_name)
+        if compiler and frame.f_globals.get("__name__") == compiler:
+            return _JIT
+        return self.names.watched(code)
+
     def started(self, code, _offset):
         if _ident() != _MAIN:
             return None
-        func = self.names.watched(code)
+        frame = _frame(1)
+        func = self._name(code, frame)
         if not func:
             return sys.monitoring.DISABLE
         tracing = _is_tracing()
@@ -310,37 +301,45 @@ class Survey(guard.Traced):
             self.guard.note("stopped")
             self.lost()
         self.tracing = tracing
-        frame = _frame(1)
-        given = _given(code, frame)
+        startup = self.stack[-1][8] if self.stack else None
+        if func == _JIT:
+            startup = "jit"
+        elif code.co_name == "<module>":
+            startup = "import"
+        given = 0 if func == _JIT else _given(code, frame)
         current, peak = _traced()
         self._charge(peak, None)  # the parent's own
         self.guard.reset(peak)
         self.stack.append(
-            [func, id(frame), current, current, given, None, tracing, len(sys.modules)]
-        )
+            [func, id(frame), current, current, given, None, tracing, len(sys.modules), startup]
+        )  # fmt: skip
         return None
 
     def returned(self, code, _offset, value, frame=None):
         """`frame`: the frame that returned, the caller's when not given."""
         if _ident() != _MAIN:
             return None
-        func = self.names.watched(code)
-        if not func:
-            return sys.monitoring.DISABLE
         if frame is None:
             frame = _frame(1)
+        func = self._name(code, frame)
+        if not func:
+            return sys.monitoring.DISABLE
         while self.stack and self.stack[-1][1] != id(frame):
             self.stack.pop()  # a frame left without an event: forget it
         if not self.stack:
             return None
-        _, _, entry, inner, given, within, valid, modules = self.stack.pop()
+        _, _, entry, inner, given, within, valid, modules, startup = self.stack.pop()
         current, peak = _traced()
         if peak > inner:
             inner, within = peak, None
         self._charge(inner, func)
-        if valid and _is_tracing():
+        if valid and _is_tracing() and func != _JIT:
             imported = len(sys.modules) > modules
-            held = (inner - entry, current - entry, frame, imported)
+            if within == _JIT:
+                startup, within = "jit", None
+            elif within and within.endswith(":<module>"):
+                startup = "import"
+            held = (inner - entry, current - entry, frame, imported, startup)
             self._record(func, held, given, value, within)
             # The record's own allocations, made while the call's locals are still alive,
             # would raise the caller's high-water mark above the call's peak: they are
@@ -356,7 +355,7 @@ class Survey(guard.Traced):
     def _record(self, func, held, given, value, within) -> None:
         """`held`: the excess, what was still held above the start at the return, the
         returning frame, and whether a module was imported during the call."""
-        excess, after, frame, imported = held
+        excess, after, frame, imported, startup = held
         self.facts.later(func, given, excess)
         if excess < self.min_bytes:
             return
@@ -365,7 +364,7 @@ class Survey(guard.Traced):
             {"func": func, "test": self.scope, "excess": excess,
              "over": excess - max(given, made), "given": given, "made": made,
              "kept": after - made - _dying(frame, value), "within": within,
-             "imported": imported}
+             "imported": imported, "startup": startup}
         )  # fmt: skip
 
     def records(self) -> list[dict]:
@@ -414,9 +413,13 @@ class Focus(guard.Traced):
     """Every call made while `func` runs: the live blocks at its high-water mark and the
     peaks inside C calls, by line."""
 
-    def __init__(self, func: str, min_bytes=BLOCK, given: int | None = None):
+    def __init__(
+        self, func: str, min_bytes=BLOCK, given: int | None = None, checkpoint=None
+    ):
         super().__init__()
         self.func = func
+        self.checkpoint = checkpoint
+        self.deferred = checkpoint is not None
         self.names = naming.Names()
         self.min_bytes = min_bytes
         self.given = given  # the input size the survey ranked, if it said
@@ -438,8 +441,9 @@ class Focus(guard.Traced):
 
     def _reset(self):
         self.entry = self.high = self.next = self.peak = 0
+        self.checkpoint_at = BLOCK
         self.snapshot = None
-        self.calls: list = []  # [entry, inner peak, line, name, nested peak]
+        self.calls: list = []  # [entry, inner peak, filename, line, nested peak]
         self.c_peaks: dict = {}
         self.rss_start = None
         self.rss_high = None
@@ -479,6 +483,9 @@ class Focus(guard.Traced):
             if self.pools and key < max(self.pools):
                 self.code = None
                 return None
+            if self.deferred:
+                self.trace(FRAMES)
+                self.deferred = False
             self._reset()
             self.code = code
             self.key = key
@@ -491,7 +498,7 @@ class Focus(guard.Traced):
                 self.rss_enabled = False
             self.rss_high = self.rss_start
             self.high = self.entry
-            self.next = self.entry + BLOCK
+            self.checkpoint_at = self.next = self.entry + BLOCK
             events = sys.monitoring.events
             sys.monitoring.set_events(
                 self.inner,
@@ -516,17 +523,40 @@ class Focus(guard.Traced):
         self.returned(code, offset, None)
 
     # tool B: everything while it runs
+    def _save(self, record):
+        """Publish one complete record in the CLI's private directory."""
+        path = self.checkpoint
+        with open(path + ".tmp", "w", encoding="utf-8") as out:
+            out.write(json.dumps(record) + "\n")
+        os.replace(path + ".tmp", path)
+
+    def _peaks(self):
+        return sorted(([*k, v] for k, v in self.c_peaks.items()), key=lambda t: -t[2])[
+            :LINES
+        ]
+
     def _watch(self):
         current = _traced()[0]
+        if (
+            self.checkpoint
+            and not self.pools
+            and max(current, self.peak) >= self.checkpoint_at
+        ):
+            frame = _frame(2)
+            while frame.f_code.co_filename == __file__ and frame.f_back:
+                frame = frame.f_back
+            sample = self.names.line(frame.f_code.co_filename, frame.f_lineno)
+            excess = max(current, self.peak) - self.entry
+            self._save(
+                {"func": self.func, "excess": excess,
+                 "sample": sample, "live": [], "c_peaks": self._peaks()}
+            )  # fmt: skip
+            self.checkpoint_at = self.entry + 2 * excess
         if current >= self.next:
             self.snapshot = None
             self.snapshot = tracemalloc.take_snapshot()
             self.high = _traced()[0]
             self.next = self.high + max(BLOCK, self.high - self.entry)
-
-    def _caller(self):
-        frame = _frame(2)
-        return self.names.line(frame.f_code.co_filename, frame.f_lineno)
 
     def _array_facts(self, array):
         ident = id(array)
@@ -648,8 +678,10 @@ class Focus(guard.Traced):
         current, peak = _traced()
         self._raise(peak)
         self.guard.reset(peak)
-        name = arraylike.static(function, "__qualname__") or type(function).__name__
-        self.calls.append([current, current, self._caller(), name, 0])
+        frame = _frame(1)
+        self.calls.append(
+            [current, current, frame.f_code.co_filename, frame.f_lineno, 0]
+        )
         return None
 
     def c_returned(self, _code, _offset, function, _arg):
@@ -657,8 +689,8 @@ class Focus(guard.Traced):
             return None
         if _python(function):
             return None
-        entry, inner_peak, line, name, nested = self.calls.pop()
-        self.rss_candidate = line
+        entry, inner_peak, filename, lineno, nested = self.calls.pop()
+        self.rss_candidate = (filename, lineno)
         peak = max(inner_peak, _traced()[1])
         self.peak = max(self.peak, peak)
         transient = peak - entry
@@ -669,11 +701,12 @@ class Focus(guard.Traced):
         # A C call (a dispatcher, a class) whose peak a call inside it mostly reached is
         # charged to that inner call, the line that allocated.
         if transient >= self.min_bytes and nested < NESTED * transient:
-            key = (line, name)
+            name = arraylike.static(function, "__qualname__") or type(function).__name__
+            key = (self.names.line(filename, lineno), name)
             self.c_peaks[key] = max(self.c_peaks.get(key, 0), transient)
         self.rss_calls += 1
         if self.rss_calls % RSS_INTERVAL == 0:
-            self._sample_rss(line)
+            self._sample_rss(self.rss_candidate)
         self._watch()
         return None
 
@@ -741,7 +774,9 @@ class Focus(guard.Traced):
             "high": self.high - self.entry,
             "untracked": untracked,
             "untracked_at": (
-                self.rss_line if isinstance(untracked, int) and untracked else None
+                self.names.line(*self.rss_line)
+                if isinstance(untracked, int) and untracked and self.rss_line
+                else None
             ),
             "narrow": sorted(
                 (
@@ -778,13 +813,13 @@ class Focus(guard.Traced):
             "live": sorted(([*k, v] for k, v in live.items()), key=lambda t: -t[2])[
                 :LINES
             ],
-            "c_peaks": sorted(
-                ([*k, v] for k, v in self.c_peaks.items()), key=lambda t: -t[2]
-            )[:LINES],
+            "c_peaks": self._peaks(),
         }
         shown = {place for place, _, _ in self.pools[self.key]["live"]}
         self.pools[self.key]["keys"] = {p: k for p, k in keys.items() if p in shown}
         self.snapshot = None
+        if self.checkpoint:
+            self._save(self.best)
 
     def start(self) -> bool:
         """Tool A on, tool B registered with its events off (`started` turns them on
@@ -807,11 +842,13 @@ class Focus(guard.Traced):
             trace.release_tool(self.outer)
             self.outer = None
             return False
-        self.trace(FRAMES, afresh=True)
+        if not self.deferred:
+            self.trace(FRAMES, afresh=True)
         return True
 
     def begin(self, test: str) -> None:
-        self.resume()
+        if not self.deferred:
+            self.resume()
         self.scope = test
 
     def records(self) -> list[dict]:
@@ -833,7 +870,11 @@ def _watch(min_bytes: int):
     """The survey, or with `FOCUS` set a focus (`GIVEN`: the input size)."""
     focus, given = os.environ.get(FOCUS), os.environ.get(GIVEN)
     if focus:
-        return Focus(focus, given=int(given) if given else None)
+        return Focus(
+            focus,
+            given=int(given) if given else None,
+            checkpoint=os.environ.get(CHECKPOINT),
+        )
     return Survey(min_bytes)
 
 
@@ -858,6 +899,8 @@ def _python(function) -> bool:
     """Whether a callable runs Python code of its own: a function, a method, or a C
     wrapper of one (``functools.lru_cache``, ``functools.wraps``). Read from its type and
     fields: a project object's attribute hooks are not run."""
+    if isa(function, (types.BuiltinFunctionType, types.MethodDescriptorType)):
+        return False
     inner = function.__func__ if isa(function, types.MethodType) else function
     return isa(inner, types.FunctionType) or (
         arraylike.static(inner, "__wrapped__") is not None
@@ -867,7 +910,11 @@ def _python(function) -> bool:
 def _focus_lines(focus: dict) -> list[str]:
     """The additional details collected during one focus run."""
     out = []
-    if not focus.get("repeat", True):
+    if focus.get("partial"):
+        place = focus.get("sample")
+        detail = f"sampled near {place}" if place else "best completed call"
+        out.append(f"    partial focus ({detail}): {mb(focus['excess'])} above entry")
+    if not focus.get("repeat", True) and not focus.get("partial"):
         out.append(
             "    focus: the test made no second call at this size; one-time costs may be in it"
         )

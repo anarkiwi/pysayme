@@ -44,6 +44,7 @@ have no reason.
 | [`pysayme org OWNER`](docs/duplicates/organization.md) | duplicates | no | shared Python bodies across GitHub repositories |
 | `pysayme rank` | duplicates | no | look-alikes written in another shape |
 | `pysayme advise` | efficiency | no | loops worth vectorizing, parallelizing or JIT-compiling; GIL-bound thread pools |
+| [`pysayme retention module:callable`](docs/efficiency/memory.md#retention-across-distinct-inputs) | efficiency | no | live allocations growing across calls |
 | `pysayme peak` | efficiency | no | calls ranked by peak memory |
 | `pysayme churn collect` / `report` / `diff` | efficiency | no | memory and GIL facts, judged by a policy |
 

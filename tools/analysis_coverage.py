@@ -10,6 +10,7 @@ from time import perf_counter
 from affine_check import check, module
 from affine_model import extract, index_coverage
 from numerical_baseline import resolve, snapshot_parser, sources
+from pysayme.process import maxrss_bytes
 from pysayme import Config, advise, vectorize
 
 
@@ -147,7 +148,7 @@ def measure(repo, package, revision, oracle=None, emit=None):
         "oracle": oracle,
         "analysis_seconds": elapsed,
         "comparison_seconds": perf_counter() - start - elapsed,
-        "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "peak_kib": maxrss_bytes(resource.getrusage(resource.RUSAGE_SELF)) // 1024,
         **report,
     }
 

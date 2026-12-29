@@ -228,7 +228,7 @@ def line_key(filename: str, lineno: int, shown: str) -> str:
 
 
 def mb(n) -> str:
-    """Bytes as megabytes, or kilobytes under 0.1 MB."""
+    """Format byte counts in megabytes or kilobytes for smaller values."""
     return f"{n / 1e6:.1f} MB" if abs(n) >= 1e5 else f"{n / 1e3:.0f} kB"
 
 
@@ -297,8 +297,7 @@ class Histogram:
         return self
 
     def percentile(self, p: float):
-        """The upper edge of the bin holding the `p`-th percentile; the exact extremes at
-        0 and 100. None when empty."""
+        """Return the percentile bin ceiling, exact endpoints or None when empty."""
         if not self.count:
             return None
         if p >= 100:
@@ -372,13 +371,14 @@ class Recorder:
         if first:
             got["seen"].add(call["given"])
         call["first_at_size"] = first
+        startup = call["imported"] or call.get("startup")
         if first and len(got["firsts"]) < CAPS["firsts"]:
             call["later"] = math.inf
             got["firsts"].append(call)
-        elif call["imported"] and len(got["imported"]) < CAPS["imported"]:
+        elif startup and len(got["imported"]) < CAPS["imported"]:
             got["imported"].append(call)
         else:
-            if first or call["imported"]:
+            if first or startup:
                 got["dropped"] += 1
             self._ordinary(got, call)
 
@@ -424,6 +424,8 @@ class Recorder:
             for call in sorted(kept.values(), key=lambda c: c["seq"]):
                 later = call["later"]
                 row = {"kind": "call", **{k: call[k] for k in CALL_FIELDS}}
+                if call.get("startup"):
+                    row["startup"] = call["startup"]
                 row["later"] = None if later is None or later == math.inf else later
                 out.append(row)
         for func, (calls, given, excess) in sorted(self.totals.items()):
@@ -456,8 +458,8 @@ class Facts:
     free-threaded build), `gil_sites` and `gil_waits` ((line, node id) -> its ``gil_site``
     or ``gil_wait_site`` record) and `gil_workers` (the worker processes' ``gil``
     records), and
-    what ``churn collect --repeat`` measured of run-to-run noise: `noise` ((key, metric)
-    -> its spread) and `noise_runs` (the most runs it was measured over; 0: never).
+    run-to-run noise from repeated collections. `noise` maps each key and metric
+    to its spread. `noise_runs` gives the maximum repeat count.
     """
 
     def __init__(self):
@@ -942,7 +944,7 @@ def _joined(one: str, other: str) -> str:
     return ",".join(sorted({n for n in f"{one},{other}".split(",") if n}))
 
 
-def load(paths) -> Facts:
+def load(paths, include=None) -> Facts:
     """`Facts` of one path or several, each possibly appended to by several workers: a
     ``run`` header starts each worker's records."""
     if isinstance(paths, (str, Path)):
@@ -953,5 +955,6 @@ def load(paths) -> Facts:
         for record in read_records(path):
             if record.get("kind") == "run":
                 worker += 1
-            facts.add(record, max(worker, 0))
+            if include is None or include(record):
+                facts.add(record, max(worker, 0))
     return facts

@@ -7,6 +7,7 @@ import resource
 from time import perf_counter
 
 from numerical_baseline import resolve, snapshot_parser, sources
+from pysayme.process import maxrss_bytes
 from pysayme import Config, vectorize
 from pysayme.vecexpr import _assigned_name
 
@@ -198,7 +199,7 @@ def measure(repo, package, revision, backend):
         "import_s": imported - start,
         "scan_s": perf_counter() - imported,
         "detect_s": elapsed,
-        "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "peak_kib": maxrss_bytes(resource.getrusage(resource.RUSAGE_SELF)) // 1024,
     }
 
 
