@@ -10,6 +10,7 @@ docker build -t pysayme-mlir:19 tools/mlir
 source .venv/bin/activate
 python -m tools.lab extract tools/lab/corpus.toml
 python -m tools.lab lower
+python -m tools.lab audit
 python -m tools.lab represent
 python -m tools.lab guards
 python -m tools.lab --opt docker trial scalar canonicalize cse loop-invariant-code-motion
@@ -25,6 +26,45 @@ snapshot and writes `train.json` and `holdout.json` with IR, per-loop exclusions
 expectations and whole-program regression verdicts. Trial runs only the training
 split. The result includes observations keyed by IR symbol, a state digest
 and elapsed nanoseconds including process startup.
+
+## Production loop audit
+
+Run `python -m tools.lab audit` after extraction. The audit uses the
+production analyzers with default configuration, without loading project
+modules, requiring an MLIR executable or running xDSL. If lowering reports
+are present, both splits must match the stored loop inventory. The audit
+then joins projection eligibility and per-task rejection reasons by
+program and occurrence ID. Repeat `--project NAME` to select projects.
+
+`audit.md` summarizes decisions and review flags. `audit.json` includes
+one record per `for`, `while` or `async for` statement, keyed by
+`program_id:op_id`. The source denominator includes class bodies, compiled
+functions and async iteration even when the analyzers skip them. It
+excludes comprehensions. Scope and parent IDs refer to occurrences in
+the same program. For a first review of parallelism advice, run
+
+```sh
+jq -r '.loops[] | select(.review | length > 0) |
+  [.project, .path, .line, .scope, .dependency, (.review | join(", "))] |
+  @tsv' build/lab/audit.json
+```
+
+- `advisor` records the decision reached by the cost model, available
+  trip and cost estimates, and loop findings before ranking or score cuts.
+  An outer recommendation can suppress advice on a nested loop.
+- `vectorizer` records the loop matcher outcome before confidence filtering
+  and deduplication. Expression-only findings are outside this count.
+- `cfg` separates missing headers, unreachable loops and unsupported syntax
+  inside or outside the loop. Outside syntax can still affect incoming state.
+- `memory`, `sites`, `scalar_hints` and `origins` retain evidence from the
+  shared scope. Join site IDs to `operations.parquet`. An unresolved call
+  here means the production container analysis did not classify the call.
+  The lab's experimental library summaries are separate.
+- `review` compares parallel or concurrent advice with dependence and
+  control-flow evidence. The advisor assumes pure callees. An unknown
+  dependency indicates uncertainty. A carried value or shared write
+  deserves inspection, including whether a collection can be privatized.
+  Flags can overlap and never suppress or change production advice.
 
 ## Structural coverage
 

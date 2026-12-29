@@ -47,6 +47,9 @@ jobs:
           python -m tools.lab --work build/before diagnose
           python -m tools.lab --work build/before recommend
           python -m tools.lab lower
+          python -m tools.lab audit
+          cp build/lab/audit.{json,md} build/analysis/
+          cat build/lab/audit.md >> "$GITHUB_STEP_SUMMARY"
           python -m tools.lab represent
           python -m tools.lab guards
           cp build/lab/guards.json build/analysis/

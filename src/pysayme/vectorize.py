@@ -269,25 +269,29 @@ class _Scope(FlowScope):
 
     # -- loops --------------------------------------------------------------------
     def source(self, it, target, check_small=True):
-        src = self._source(it, target)
+        return self.source_decision(it, target, check_small)[0]
+
+    def source_decision(self, it, target, check_small=True):
+        src, reason = self._source(it, target)
         if src is None or not check_small:
-            return src
+            return src, reason
         arrays = list(src.elems.values()) + [root for root, _ in src.bounds]
         if any(
             isinstance(_array(a), ast.Name) and _array(a).id in self.small
             for a in arrays
         ):
-            return None
-        return src
+            return None, "small array"
+        return src, None
 
     def _source(self, it, target):
         if isinstance(it, ast.Call):
             full = self.res(it.func)
             args = it.args
             if full == "zip" and len(args) >= 2:
-                return self._zip(it, target)
+                src = self._zip(it, target)
+                return src, None if src else "unsupported zip"
             if full in ("enumerate", "range") and it.keywords:
-                return None
+                return None, "iterator keywords"
             if (
                 full == "enumerate"
                 and len(args) == 1
@@ -299,8 +303,8 @@ class _Scope(FlowScope):
                     and all(isinstance(t, ast.Name) for t in target.elts)
                 ):
                     i, v = target.elts
-                    return Src(i.id, {v.id: args[0]}, ((_array(args[0]), 0),))
-                return None
+                    return Src(i.id, {v.id: args[0]}, ((_array(args[0]), 0),)), None
+                return None, "enumerate target"
             if full == "range" and 1 <= len(args) <= 2 and isinstance(target, ast.Name):
                 lo = 0
                 if len(args) == 2:
@@ -308,19 +312,21 @@ class _Scope(FlowScope):
                         isinstance(args[0], ast.Constant)
                         and isinstance(args[0].value, int)
                     ):
-                        return None
+                        return None, "nonconstant range start"
                     lo = args[0].value
                 stop = args[-1]
                 arr, hi = self.bound(stop)
                 if arr is not None and self.kind(arr) in ARRAYISH:
-                    return Src(target.id, {}, ((_array(arr), hi),), lo)
+                    return Src(target.id, {}, ((_array(arr), hi),), lo), None
                 if isinstance(stop, ast.Constant) and isinstance(stop.value, int):
                     if stop.value - lo < self.cfg.vectorize_min_trip:
-                        return None
-                return Src(target.id, {}, (), lo)
-        if self.kind(_array(it)) in ARRAYISH and isinstance(target, ast.Name):
-            return Src(None, {target.id: it})
-        return None
+                        return None, "below minimum trip count"
+                return Src(target.id, {}, (), lo), None
+        if self.kind(_array(it)) in ARRAYISH:
+            if not isinstance(target, ast.Name):
+                return None, "unpacked array target"
+            return Src(None, {target.id: it}), None
+        return None, "no inferred array input"
 
     def _zip(self, it, target):
         """The `Src` of ``zip(A, B, ...)``, which stops with its shortest operand.
@@ -393,7 +399,7 @@ class _Finder:
             Finding(self.rel, node.lineno, self.qual, idiom, target, src, after, tier)
         )
 
-    def run(self):
+    def run(self, trace=None):
         nodes = self.sc.nodes()
         done = set()
         for n in nodes:
@@ -404,11 +410,30 @@ class _Finder:
                 if isinstance(n, ast.ListComp):
                     self.comp(n, None, n, done)
         for n in self.sc.iterations():
+            start = len(self.out)
             self.grow(n)
-            if isinstance(n, ast.For) and id(n) not in done:
-                f = self.loop(n, done)
+            if id(n) in done:
+                reason = "covered by outer loop"
+            elif isinstance(n, ast.While):
+                reason = "while without growth"
+            else:
+                f, reason = self.loop(n, done)
                 if f:
                     self.add(n, *f)
+            if trace is not None:
+                emitted = self.out[start:]
+                trace[n] = {
+                    "reason": "matched" if emitted else reason,
+                    "findings": [
+                        {
+                            "idiom": item.idiom,
+                            "target": item.target,
+                            "tier": item.tier,
+                            "line": item.line,
+                        }
+                        for item in emitted
+                    ],
+                }
         return self.out
 
     # -- calls: builtin reducers on arrays, comprehension consumers ------------------
@@ -531,30 +556,32 @@ class _Finder:
     def loop(self, node, done):
         sc = self.sc
         if node.orelse:
-            return None
+            return None, "loop else"
         if any(isinstance(s, ast.For) for s in node.body):
             nested = vecnest.rewrite(sc, node, done)
             if nested:
-                return nested
-        src = sc.source(node.iter, node.target)
+                return nested, "matched"
+        src, reason = sc.source_decision(node.iter, node.target)
         if src is None:
-            return None
+            return None, reason
         body = [s for s in node.body if not isinstance(s, ast.Pass)]
         if (not src.elems and src.base is None) or any(
             isinstance(s, ast.For) for s in body
         ):
-            return self.outer(body, done)
+            return self.outer(body, done), "no outer idiom"
         v = _Vec(sc, src, _stores(body))
         self.node = node
         try:
             found = self.match(body, src, v)
         except _Opaque:
-            return None
-        if found is None or not all(sc.dead(node, n) for n in _names(node.target)):
-            return None
+            return None, "opaque expression"
+        if found is None:
+            return None, "no body idiom"
+        if not all(sc.dead(node, n) for n in _names(node.target)):
+            return None, "live loop target"
         if v.stored and not sc.apart(v.stored, v.reads):
-            return None
-        return found
+            return None, "possible alias"
+        return found, "matched"
 
     def live(self, name):
         """Whether the loop being matched must leave accumulator `name` as it does."""
@@ -564,7 +591,7 @@ class _Finder:
         inner = [s for s in body if isinstance(s, ast.For)]
         if len(inner) != 1:
             return None
-        f = self.loop(inner[0], done)
+        f, _ = self.loop(inner[0], done)
         if not f or f[0] not in ("REDUCE", "MAP", "STENCIL"):
             return None
         rest = [s for s in body if s is not inner[0]]
@@ -912,6 +939,19 @@ def scopes(tree, cfg, aliases=None):
             yield qual, fn, scope
 
 
+def trace_loops(scope, rel, qual, trace):
+    """Run the production matcher and record loop decisions before ranking."""
+    return _Finder(scope, rel, qual).run(trace)
+
+
+def array_imported(aliases, cfg):
+    return any(v.split(".")[0] in cfg.array_libs for v in aliases.values())
+
+
+def excluded(rel, cfg):
+    return any(fnmatch(rel, p) for p in cfg.vectorize_exclude)
+
+
 def scan(source, rel, cfg):
     """Findings in one file's `source`."""
     try:
@@ -919,7 +959,7 @@ def scan(source, rel, cfg):
     except SyntaxError:
         return []
     aliases = import_map(tree)
-    if not any(v.split(".")[0] in cfg.array_libs for v in aliases.values()):
+    if not array_imported(aliases, cfg):
         return []
     out = []
     for qual, _, sc in scopes(tree, cfg, aliases):
@@ -930,7 +970,7 @@ def scan(source, rel, cfg):
 def read_sources(files, cfg):
     """(rel, text) of every readable file of `files` that `cfg.vectorize_exclude` keeps."""
     for path, rel, _ in files:
-        if any(fnmatch(rel, p) for p in cfg.vectorize_exclude):
+        if excluded(rel, cfg):
             continue
         try:
             yield rel, path.read_text(encoding="utf-8")

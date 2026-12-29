@@ -24,7 +24,7 @@ the GIL.
 """
 
 # pylint: disable=too-many-branches,too-many-return-statements,too-many-locals
-# pylint: disable=protected-access,too-many-boolean-expressions
+# pylint: disable=protected-access,too-many-boolean-expressions,too-many-lines
 
 from __future__ import annotations
 
@@ -300,6 +300,10 @@ class _Advisor:
         self.measured = measured
         self.out, self.marked = [], {}
         self.iterations = scope.iterations()
+        self.trace = ctx.get("trace")
+        if self.trace is not None:
+            for node in self.iterations:
+                self.trace[node] = {"reason": "not visited", "findings": []}
         self.listish, self.strs = self.containers()
 
     @analysis
@@ -439,6 +443,18 @@ class _Advisor:
     def run(self):
         self.walk(self.sc.body, [], _Gil(self))
         pairs = {a.line for a in self.out if a.kind == "PAIRWISE"}
+        if self.trace is not None:
+            for node in self.iterations:
+                record = self.trace[node]
+                if node.lineno in pairs:
+                    record["findings"] = [
+                        f for f in record["findings"] if f["kind"] == "PAIRWISE"
+                    ]
+                    record["reason"] = "pairwise override"
+                elif record["findings"]:
+                    record["reason"] = "reported"
+                elif record["reason"] == "reported":
+                    record["reason"] = "unprofiled"
         return [a for a in self.out if a.kind == "PAIRWISE" or a.line not in pairs]
 
     def walk(self, stmts, chain, gil):
@@ -448,7 +464,9 @@ class _Advisor:
             self.algorithmic(s, chain)
             gil.threads(s, chain)
             if s in self.iterations:
-                self.loop(s, chain)
+                reason = self.loop(s, chain)
+                if self.trace is not None:
+                    self.trace[s]["reason"] = reason
                 self.walk(s.body + s.orelse, chain + [s], gil)
             else:
                 self.walk(_children(s), chain, gil)
@@ -483,14 +501,23 @@ class _Advisor:
             )
         )  # fmt: skip
 
+        if self.trace is not None and node in self.iterations:
+            self.trace[node]["findings"].append(
+                {"kind": kind, "line": node.lineno, "score": self.out[-1].score}
+            )
+
     # -- loops --------------------------------------------------------------------
     def loop(self, node, chain):
         trip = self.trip(node)
+        if self.trace is not None:
+            self.trace[node]["trip"] = trip
         if trip < self.ctx["min_trip"]:
-            return
+            return "below minimum trip count"
         cost = self.stmt_cost(node)
+        if self.trace is not None:
+            self.trace[node]["cost"] = cost
         if any(self.marked.get(id(c)) for c in chain):
-            return  # the outermost loop already carries the advice
+            return "outer loop advised"
         found = self._proved().get(node.lineno)
         if found:
             self.marked[id(node)] = "VECTORIZE"
@@ -501,11 +528,18 @@ class _Advisor:
                 f"{found.idiom}, ~{trip} array elements",
                 f"{found.after}  (numpy.{found.target})",
             )
-            return
+            return "reported"
         targets = _names(node.target) if isinstance(node, ast.For) else set()
         fl = _flow(node, targets)
         carried = fl.carried()
         per_iter = self.block_cost(node.body)
+        if self.trace is not None:
+            self.trace[node].update(
+                per_iteration=per_iter,
+                carried=len(carried),
+                shared=len(fl.shared),
+                early=fl.early,
+            )
         base = f"~{trip} iterations, per-iteration weight {per_iter:.0f}"
         if carried:
             if self.numeric(node):
@@ -513,11 +547,19 @@ class _Advisor:
                 self.add(node, "JIT", cost, f"{base}; carried: {', '.join(carried)}")
             elif cost >= self.ctx["serial_cost"]:
                 self.add(node, "SERIAL", cost, f"{base}; carried: {', '.join(carried)}")
-            return
-        if fl.shared or fl.early or per_iter < PER_ITER or cost < MIN_COST:
-            return
+            else:
+                return "carried below serial cost"
+            return "reported"
+        if fl.shared:
+            return "shared write"
+        if fl.early:
+            return "early exit or suspension"
+        if per_iter < PER_ITER:
+            return "below iteration cost"
+        if cost < MIN_COST:
+            return "below total cost"
         if fl.collect and self.sc.effects(node).containers.reused_outputs:
-            return
+            return "reused collection output"
         io = self.has_io(node)
         kind = "CONCURRENT" if io else "PARALLEL"
         self.marked[id(node)] = kind
@@ -527,6 +569,7 @@ class _Advisor:
             else ""
         )
         self.add(node, kind, cost, f"{base}; no carried state, no shared writes{extra}")
+        return "reported"
 
     def has_io(self, node):
         return any(
@@ -948,8 +991,34 @@ def scan(
         tree = ast.parse(source)
     except SyntaxError:
         return []
+    return trace_loops(
+        tree,
+        rel,
+        cfg,
+        vectorize.scopes(tree, cfg),
+        None,
+        libs,
+        serial_cost,
+        profile,
+        keep_unprofiled,
+    )
+
+
+def trace_loops(
+    tree,
+    rel,
+    cfg,
+    scopes,
+    trace,
+    libs=(),
+    serial_cost=50_000,
+    profile=None,
+    keep_unprofiled=False,
+):
+    """Return unranked advice and optionally record decisions keyed by loop node."""
     defs, fns = function_index(tree)
     ctx = {
+        "trace": trace,
         "defs": defs,
         "fns": fns,
         "min_trip": cfg.vectorize_min_trip,
@@ -959,7 +1028,7 @@ def scan(
         "serial_cost": serial_cost,
     }
     out = []
-    for qual, fn, sc in vectorize.scopes(tree, cfg):
+    for qual, fn, sc in scopes:
         if not profile:
             measured = None
         elif fn is None:
