@@ -43,6 +43,7 @@ FRAME = struct.Struct(">I")
 FRAME_MAX = 1 << 24
 #: Where `status` reads and `reset_peak` writes each process's memory.
 PROC = "/proc"
+_HAS_PROC = os.path.isdir(PROC)
 #: Where `cpu_total` reads the cgroup's CPU quota: v2's ``cpu.max``, v1's quota and period.
 CPU_QUOTA = (
     "/sys/fs/cgroup/cpu.max",
@@ -122,13 +123,20 @@ def describe(obj):
         return None
     name = getattr(obj, "__qualname__", None) or getattr(obj, "__name__", "")
     owner = getattr(obj, "__module__", None)
+    signature = _signature(obj)
+    doc = _first_line(getattr(obj, "__doc__", None))
+    numpy = sys.modules.get("numpy")
+    if type(obj).__name__ == "ufunc" and numpy and vars(numpy).get(name) is obj:
+        owner = owner or "numpy"
+        if signature in (None, "(*args, **kwargs)") and doc.startswith(name + "("):
+            signature = doc[len(name) :].replace("[,", ",").replace("])", ")")
     return (
         "compiled",
         owner if isinstance(owner, str) else None,
         name,
         type(obj).__name__,
-        _signature(obj),
-        _first_line(getattr(obj, "__doc__", None)),
+        signature,
+        doc,
     )
 
 
@@ -285,7 +293,7 @@ def cpu_total():
 
 def status(pid="self") -> dict:
     """``VmRSS`` and ``VmHWM`` of process `pid`, in bytes; none that cannot be read."""
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" or not _HAS_PROC:
         try:
             proc = psutil.Process(None if pid == "self" else pid)
             return {"VmRSS": proc.memory_info().rss}
@@ -316,7 +324,7 @@ def peak(pid="self"):
 
 def _worker_memory(pid):
     """Budget against sampled RSS where the kernel exposes no peak."""
-    return resident(pid) if sys.platform == "darwin" else peak(pid)
+    return resident(pid) if sys.platform == "darwin" or not _HAS_PROC else peak(pid)
 
 
 def reset_peak(pid="self") -> bool:

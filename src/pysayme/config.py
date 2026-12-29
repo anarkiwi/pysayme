@@ -104,6 +104,12 @@ class Config:
     trace_tests: bool = False
     trace_pytest_args: list = field(default_factory=list)
 
+    reached: set | None = None
+
+    def includes(self, path, location):
+        """Whether the selected tests reached this qualified name or line number."""
+        return self.reached is None or (path, location) in self.reached
+
     def test_thresholds(self):
         """(copy, inlined, min-shingles, min-inlined) for test code: TESTS
         overridden by ``[tool.pysayme.tests]``."""
@@ -285,7 +291,15 @@ def redundant_ignores(cfg, project):
     ]
 
 
-_DERIVED = ("base", "progress", "runtime", "optional", "project", "redundant")
+_DERIVED = (
+    "reached",
+    "base",
+    "progress",
+    "runtime",
+    "optional",
+    "project",
+    "redundant",
+)
 _KEYS = {
     f.name.replace("_", "-"): f.name for f in fields(Config) if f.name not in _DERIVED
 }

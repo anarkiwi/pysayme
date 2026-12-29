@@ -1,5 +1,8 @@
 """The process backend of the memory facts: each test's faults, resident mark and arena."""
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 from conftest import collect
@@ -142,3 +145,13 @@ def test_a_policy_file_names_the_process_settings(tmp_path):
     path.write_text('process-by = "nonsense"\n')
     with pytest.raises(ValueError, match="process-by"):
         policy.read_policy(path)
+
+
+def test_resident_units(monkeypatch):
+    usage = SimpleNamespace(ru_maxrss=4096)
+    assert process.maxrss_bytes(usage) == (
+        4096 if sys.platform == "darwin" else 4096 * 1024
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert process.maxrss_bytes(usage) == 4096
+    assert runtime.resident() > 0

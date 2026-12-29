@@ -64,7 +64,7 @@ jobs:
           python-version: "3.12"
       - name: Smoke test checkout discovery, indexing and worker isolation
         env:
-          AGENT_GUARDS_WORKSTEAL_EXEMPT: Six smoke tests exercise native worker pools with runtime dependencies only.
+          AGENT_GUARDS_WORKSTEAL_EXEMPT: Focused smoke tests exercise native worker pools with runtime dependencies only.
         run: >-
           uv run --locked --no-dev pytest -o addopts= -p no:pysayme
           tests/test_gate_cli.py::test_cli_check
@@ -72,7 +72,14 @@ jobs:
           tests/test_sources.py::test_index_files_parallel_equals_serial
           tests/test_runtime.py::test_workers_isolate_and_reuse
           tests/test_runtime.py::test_an_idle_child_leaves_by_itself_with_a_tracker_of_its_own
-          tests/test_probes.py::test_unsafe_fork_is_rejected
+          tests/test_trace_gate.py::test_check_trace_judges_the_traced_run
+          tests/test_probes.py::test_fresh_interpreter_replays_selected_test
+          tests/test_process.py::test_resident_units
+          tests/test_process.py::test_each_test_has_its_counters
+      - name: Verify NumPy 1.26 introspection
+        env:
+          AGENT_GUARDS_WORKSTEAL_EXEMPT: Single compatibility test with runtime dependencies only.
+        run: uv run --locked --no-dev --with numpy==1.26.4 pytest -o addopts= -p no:pysayme tests/test_runtime.py::test_describe_compiled
 
   arrays:
     runs-on: ubuntu-latest

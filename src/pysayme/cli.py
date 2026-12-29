@@ -24,6 +24,7 @@ from . import (
     gate,
     gil,
     interpreter,
+    memory_args,
     notes,
     org,
     peak,
@@ -31,6 +32,8 @@ from . import (
     probes,
     process,
     pyspy,
+    reached,
+    retention,
     semantic,
     sources,
     vectorize,
@@ -38,9 +41,8 @@ from . import (
 )
 from .config import load_config
 
-COMMANDS = ("check", "org", "rank", "vectorize", "advise", "peak", "churn")
+COMMANDS = ("check", "org", "rank", "vectorize", "advise", "peak", "churn", "retention")
 NO_NOISE = " (no noise estimate: churn collect --repeat 2 makes one)"
-FOCUS_TIMEOUT = 30 * 60
 
 
 def _common(p):
@@ -58,199 +60,8 @@ def _common(p):
         default=None,
         help="do not import dependencies to find their public names",
     )
+    reached.argument(p)
     p.add_argument("roots", nargs="*", help="project directories or files")
-
-
-def _ranking(p):
-    """The default policy's settings a command line can override (`policy.Policy`)."""
-    p.add_argument("--policy", help="a TOML file of policy settings")
-    p.add_argument("--top", type=int, help="calls to rank (0: all; default 10)")
-    p.add_argument(
-        "--min-bytes",
-        type=int,
-        help=f"smallest excess recorded and ranked (default {policy.MIN_BYTES})",
-    )
-    p.add_argument(
-        "--by",
-        choices=policy.RANKS,
-        help="rank by what a call held beyond its inputs and result for their size "
-        "(ratio, the default) or in bytes",
-    )
-
-
-def _churn(sub):
-    c = sub.add_parser(
-        "churn",
-        help="collect memory facts from a test run, or judge saved ones with a policy",
-    )
-    c.set_defaults(introspect=None, roots=None)
-    verbs = c.add_subparsers(dest="verb", required=True)
-    r = verbs.add_parser(
-        "report", help="the policy's ranking and notes, from facts files (runs no test)"
-    )
-    _ranking(r)
-    r.add_argument(
-        "--churn-by", choices=policy.CHURN, help="rank lines by (default volume)"
-    )
-    r.add_argument(
-        "--churn-functions-by",
-        choices=policy.FUNCTIONS_BY,
-        help="rank functions by their own volume, with callees, or for their inputs "
-        "(default self)",
-    )
-    r.add_argument("--churn-top", type=int, help="lines and functions to rank by churn")
-    r.add_argument(
-        "--process-by",
-        choices=policy.PROCESS_BY,
-        help="rank tests' process counters by (default rss_growth)",
-    )
-    r.add_argument("facts", nargs="+", help="facts files (pysayme churn collect)")
-    j = verbs.add_parser(
-        "verdicts",
-        help="fail (exit 1) on the arrays and probes facts' findings that are new "
-        "against [tool.pysayme.allow], or on stale entries (runs no test)",
-    )
-    j.add_argument("--policy", help="a TOML file of policy settings")
-    j.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
-    j.add_argument("--all", action="store_true", help="include allowlisted findings")
-    j.add_argument("facts", nargs="+", help="facts files (pysayme churn collect)")
-    d = verbs.add_parser(
-        "diff",
-        help="per-measure deltas between two facts files, as JSON lines (runs no test)",
-    )
-    d.add_argument("before", help="the facts of the run compared with")
-    d.add_argument("after", help="the facts of the run compared")
-    d.add_argument("--out", help="write the deltas here, not to stdout")
-    d.add_argument(
-        "--all", action="store_true", help="every measure, not only those that changed"
-    )
-    t = verbs.add_parser(
-        "gate",
-        help="fail (exit 1) on measures that grew past the policy's limits between two "
-        "facts files, outside run-to-run noise (runs no test)",
-    )
-    t.add_argument("--policy", help="a TOML file of policy settings")
-    t.add_argument(
-        "--ratio", type=float, help=f"least growth ratio (default {policy.GATE_RATIO})"
-    )
-    t.add_argument(
-        "--min-bytes",
-        type=int,
-        help=f"least growth of a measure in bytes (default {policy.GATE_MIN_BYTES})",
-    )
-    t.add_argument(
-        "--min-count",
-        type=int,
-        help=f"least growth of a measure that counts (default {policy.GATE_MIN_COUNT})",
-    )
-    t.add_argument(
-        "--min-seconds",
-        type=float,
-        help=f"least growth of a measure in seconds (default {policy.GATE_MIN_SECONDS})",
-    )
-    t.add_argument(
-        "--deltas", help="judge the delta rows churn diff wrote here, not two files"
-    )
-    t.add_argument("facts", nargs="*", help="the facts before and after (two files)")
-    g = verbs.add_parser("collect", help="run the tests and write their memory facts")
-    g.add_argument(
-        "--repeat",
-        type=int,
-        default=1,
-        help="run the tests this many times; keep the first run's facts and each "
-        "measure's spread over all of them (a noise estimate for churn diff)",
-    )
-    g.add_argument(
-        "--backend",
-        choices=tuple(BACKENDS),
-        default="tracemalloc",
-        help="tracemalloc: each call's peak (the peak survey); memray: every "
-        "allocation's volume and lifetime, by line (needs pysayme[churn]); arrays: "
-        "what the arrays project functions return hold (dtype, values, views, "
-        "replicas); probes: what changing a returned array changes downstream (each "
-        "test rerun in forked children); process: each test's page faults, resident "
-        "high-water mark and malloc arena; copies: the bytes numpy's copying and "
-        "converting calls left held, and their dtypes, by project line; gil: the "
-        "time each test's threads waited on a call that held the GIL, and queued "
-        "behind it, by line",
-    )
-    g.add_argument("--facts", required=True, help="the facts file to write")
-    g.add_argument(
-        "--append", action="store_true", help="add to the facts file, not replace it"
-    )
-    g.add_argument(
-        "--min-bytes",
-        type=int,
-        help="tracemalloc: the smallest excess a call record is kept for; arrays: "
-        f"the smallest array measured (default {arrays.MIN_BYTES}); probes: the "
-        f"smallest array probed (default {probes.MIN_BYTES})",
-    )
-    g.add_argument(
-        "--no-children",
-        action="store_true",
-        help="measure the test processes alone, not the worker processes tests start "
-        "(DataLoader, multiprocessing; PYSAYME_CHILDREN=0)",
-    )
-    g.add_argument(
-        "--stall-ms",
-        type=float,
-        help=f"gil: the least lateness of the heartbeat counted as a stall (default "
-        f"{gil.STALL_MS:g}; {gil.STALL_ENV})",
-    )
-    g.add_argument(
-        "--sample-ms",
-        type=float,
-        help=f"gil: the interval between samples of the threads' states (default "
-        f"{gil.SAMPLE_MS:g}; {gil.SAMPLE_ENV})",
-    )
-    g.add_argument(
-        "--sampler",
-        choices=pyspy.SAMPLERS,
-        default=gil.SAMPLER,
-        help="gil: heartbeat: a thread in the test process samples the others (stalls "
-        "too; waits a lower bound); py-spy: py-spy and /proc read the threads from "
-        "outside the process, unbiased by the GIL (waits only; needs ptrace and "
-        "pysayme[gil]; no xdist)",
-    )
-    g.add_argument(
-        "--python",
-        help="gil: run the tests under this interpreter: a path, used as it is, or a "
-        "version uv provides (3.14t), in .pysayme/venv-<version> under the project with "
-        "the project and its extras installed; a free-threaded build runs with PYTHON_GIL=0",
-    )
-    g.add_argument("--native", action="store_true", help="memray: native stacks too")
-    g.add_argument("--keep-captures", help="memray: keep each test's capture here")
-    g.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
-
-
-def _runners(sub):
-    """``pysayme peak``: run the tests, rank calls by peak memory."""
-    k = sub.add_parser(
-        "peak",
-        help="rank project calls by memory held beyond their inputs and result, and "
-        "name the lines (in dependencies too) that held it (advice; never fails)",
-    )
-    k.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
-    k.set_defaults(introspect=None, roots=None)
-    _ranking(k)
-    k.add_argument(
-        "--facts", help="keep the facts file here (pysayme churn report reads it)"
-    )
-    k.add_argument("--no-focus", action="store_true", help="rank only, run no focus")
-    k.add_argument(
-        "--focus-timeout",
-        type=float,
-        default=FOCUS_TIMEOUT,
-        metavar="SECONDS",
-        help=f"maximum time for each focus rerun (default {FOCUS_TIMEOUT:g})",
-    )
-    k.add_argument(
-        "--floor",
-        action="store_true",
-        help="also say whether each ranked function would lower through XLA (jax.numpy): "
-        "a static coverage check, no floor is measured",
-    )
-    k.add_argument("pytest_args", nargs="*", help="arguments for pytest (after --)")
 
 
 def parser():
@@ -332,13 +143,14 @@ def parser():
     r.add_argument("--depth", type=int, default=2, help="library call depth")
     r.add_argument("--top", type=int, default=3)
     r.add_argument("--min-score", type=float, default=0.3)
-    _runners(sub)
-    _churn(sub)
+    memory_args.arguments(sub, BACKENDS)
     return ap
 
 
 def _advise(a):
     cfg = load_config(a.config, roots=a.roots or None, vectorize_min_trip=a.min_trip)
+    if a.reached_by and not reached.collect(cfg, a.reached_by):
+        return 2
     files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
     prof = None
     if a.profile:
@@ -428,6 +240,7 @@ def _peak(a):
                     **env,
                     peak.ENV: out,
                     peak.FOCUS: row["func"],
+                    peak.CHECKPOINT: out + ".partial",
                     peak.GIVEN: str(row["given"]),
                 }
                 _, timed_out = _focus(
@@ -445,12 +258,18 @@ def _peak(a):
                     a.focus_timeout,
                     f"pysayme: focus {row['func']}",
                 )
-                got = churn.read_records(out)
+                got = churn.read_records(run_env[peak.CHECKPOINT] if timed_out else out)
                 focus = got[0] if got else None
                 if timed_out:
+                    if focus:
+                        focus["partial"] = True
+                    detail = (
+                        "partial focus"
+                        if focus
+                        else "survey result without focus details"
+                    )
                     print(
-                        f"pysayme: focus timed out after {a.focus_timeout:g}s; "
-                        "showing the survey result without focus details",
+                        f"pysayme: focus timed out after {a.focus_timeout:g}s; showing {detail}",
                         file=sys.stderr,
                     )
             print("\n".join(peak.report(row, focus)))
@@ -613,6 +432,25 @@ def _sampler(a, python):
     return found
 
 
+def _probe_failed(facts):
+    for record in facts.skipped:
+        if record["why"] == "died":
+            print(f"pysayme: probe process died for {record['test']}", file=sys.stderr)
+            return True
+    return False
+
+
+def _valid_probes(code, path):
+    if code not in (0, 1):
+        print(f"pysayme: probe pytest exited {code}", file=sys.stderr)
+        return False
+    observed = churn.load(path)
+    if not observed.headers:
+        print("pysayme: pytest wrote no probe facts", file=sys.stderr)
+        return False
+    return not _probe_failed(observed)
+
+
 def _churn_collect(a):
     """``pysayme churn collect``: run the tests with a backend writing facts; with
     ``--repeat N``, N times, keeping the first run's facts and the spread of every measure
@@ -634,7 +472,8 @@ def _churn_collect(a):
         os.remove(a.facts)
     repeat = max(a.repeat, 1)
     with tempfile.TemporaryDirectory() as tmp:
-        paths = [a.facts] if repeat == 1 else [
+        staged = repeat > 1 or (a.backend == "probes" and a.append)
+        paths = [a.facts] if not staged else [
             os.path.join(tmp, f"run{at}.jsonl") for at in range(repeat)
         ]  # fmt: skip
         for path in paths:
@@ -646,13 +485,16 @@ def _churn_collect(a):
                 done = pyspy.collect(spy, python, a.pytest_args, env, path, sample)
             else:
                 done = _pytest(plugin, a.pytest_args, env, python)
-        if repeat > 1:
+            if a.backend == "probes" and not _valid_probes(done.returncode, path):
+                return 2
+        if staged:
             runs = [churn.load(path) for path in paths]
             with open(paths[0], encoding="utf-8") as first:
                 text = first.read()
             with open(a.facts, "a", encoding="utf-8") as out:
                 out.write(text)
-            churn.append(a.facts, churn.noise(runs))
+            if repeat > 1:
+                churn.append(a.facts, churn.noise(runs))
     facts = churn.load(a.facts)
     print(
         f"pysayme: {a.facts}: {len(facts.headers)} processes, {len(facts.funcs)} "
@@ -670,6 +512,8 @@ def _pair(paths):
     """The facts of the two files `paths`, or None, said on stderr, where one has none."""
     pair = tuple(churn.load(one) for one in paths)
     for path, facts in zip(paths, pair):
+        if _probe_failed(facts):
+            return None
         if not facts.headers:
             print(f"pysayme: no facts in {path}", file=sys.stderr)
             return None
@@ -760,9 +604,11 @@ def _churn_gate(a):
     return 1 if found else 0
 
 
-def _saved(paths):
+def _saved(paths, include=None):
     """The facts of `paths`, merged; None, said on stderr, where they hold none."""
-    facts = churn.load(paths)
+    facts = churn.load(paths, include=include)
+    if _probe_failed(facts):
+        return None
     if not facts.headers:
         print("pysayme: no facts in " + ", ".join(paths), file=sys.stderr)
         return None
@@ -770,8 +616,18 @@ def _saved(paths):
 
 
 def _churn_report(a):
-    """``pysayme churn report``: the policy over saved facts; no test runs."""
-    facts = _saved(a.facts)
+    """Rank saved facts, optionally selecting reached code with a test run."""
+    include = None
+    if a.reached_by:
+        cfg = load_config(a.config, discover=False)
+        if not reached.collect(cfg, a.reached_by):
+            return 2
+        include = reached.records(cfg)
+        print(
+            "pysayme: showing reached sites with totals from the saved run",
+            file=sys.stderr,
+        )
+    facts = _saved(a.facts, include)
     if facts is None:
         return 2
     notes.report(facts, _policy(a))
@@ -780,14 +636,15 @@ def _churn_report(a):
 
 def _churn_verdicts(a):
     """``pysayme churn verdicts``: the memory verdicts of saved facts against the allowlist
-    (`gate.check_facts`); exit 1 when they fail, 2 without arrays or probes facts."""
+    (`gate.check_facts`); exit 1 when they fail, 2 without arrays, copies or probes facts.
+    """
     facts = _saved(a.facts)
     if facts is None:
         return 2
     if not policy.judged_keys(facts):
         print(
-            "pysayme: no arrays or probes facts in " + ", ".join(a.facts)
-            + " (churn collect --backend arrays or probes)",
+            "pysayme: no arrays, copies or probes facts in " + ", ".join(a.facts)
+            + " (churn collect --backend arrays, copies or probes)",
             file=sys.stderr,
         )  # fmt: skip
         return 2
@@ -826,6 +683,8 @@ def _vectorize(a):
     }
     cfg = load_config(a.config, roots=a.roots or None, **over)
     files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
+    if a.reached_by and not reached.collect(cfg, a.reached_by):
+        return 2
     found = {k: str(f) for k, f in vectorize.find(files, cfg).items()}
     result = gate.check(cfg, found, kinds=dict.fromkeys(found, "vectorize"))
     result.how = gate.VECTORIZE_HOW
@@ -954,13 +813,9 @@ def main(argv=None):
     if not argv or argv[0] not in COMMANDS + ("-h", "--help", "--version"):
         argv.insert(0, "check")
     a = parser().parse_args(argv)
-    if a.command == "org":
-        return org.run(a)
-    over = {k: getattr(a, k, None) for k in ("dists", "jobs", "copy", "inlined")}
-    flags = ("private", "cache", "self_join", "behaviour", "vectorize", "stdlib")
-    over.update({k: getattr(a, k, None) for k in flags})
-    over["introspect"] = a.introspect
     alone = {
+        "retention": retention.run,
+        "org": org.run,
         "vectorize": _vectorize,
         "advise": _advise,
         "peak": _peak,
@@ -968,16 +823,24 @@ def main(argv=None):
     }
     if a.command in alone:
         return alone[a.command](a)
+    over = {k: getattr(a, k, None) for k in ("dists", "jobs", "copy", "inlined")}
+    flags = ("private", "cache", "self_join", "behaviour", "vectorize", "stdlib")
+    over.update({k: getattr(a, k, None) for k in flags})
+    over["introspect"] = a.introspect
     cfg = load_config(a.config, roots=a.roots or None, **over)
     inward = a.command == "check" and (cfg.self_join or cfg.vectorize)
     if not cfg.dists and not inward:
         print("pysayme: no dependencies to check against", file=sys.stderr)
+        return 2
+    if a.reached_by and not reached.collect(cfg, a.reached_by):
         return 2
     if a.command == "rank":
         files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
         lib, proj, background = semantic.corpus(
             cfg.dists, files, a.depth, cfg.introspect
         )
+        if cfg.reached is not None:
+            proj = {k: v for k, v in proj.items() if cfg.includes(*k.rsplit(":", 1))}
         ranks = semantic.ranked(lib, proj, background, a.top)
         for key, hits in sorted(ranks.items()):
             hits = [h for h in hits if h[0] >= a.min_score]

@@ -35,7 +35,7 @@ summary:
 | `behaviour` | [duplicates](duplicates/behaviour.md) | runs project and dependency callables on probes | yes | slow; executes dependency code | release or scheduled job |
 | trace | [efficiency](efficiency/trace.md) | runs the tests traced | yes | digests every traced array | a CI job on chosen tests |
 | `churn gate` | [efficiency](efficiency/memory.md#a-regression-gate) | compares facts from two runs | yes, on regression | one measured run per side | a PR job with a baseline from `main` |
-| memory verdicts (`churn verdicts`) | [efficiency](efficiency/memory.md#verdicts-findings-a-gate-fails-on) | judges saved arrays and probes facts against the allowlist | yes | arrays about 2x; probes forks every test | scheduled job |
+| memory verdicts (`churn verdicts`) | [efficiency](efficiency/memory.md#verdicts-findings-a-gate-fails-on) | judges saved arrays, copies and probes facts against the allowlist | yes | arrays about 2x; probes rerun tests | scheduled job |
 | `rank` | duplicates | static | never | the index, then a sparse product | by hand |
 | `advise`, `advise --profile` | efficiency | static, or a cProfile file | never | as cheap as parsing | by hand |
 | `peak`, `peak --floor` | efficiency | runs the tests under `tracemalloc`, then reruns the top ones | never | about 2x, plus a rerun per ranked call | by hand |
@@ -45,6 +45,31 @@ summary:
 | GIL cost (`churn collect --backend gil --python 3.14t`, `churn report A B`) | [efficiency](efficiency/memory.md#what-the-gil-costs) | runs the tests on a free-threaded build and joins each test's wall time with a GIL run's | never | an environment uv makes under the project, then a second run of the tests | by hand, or a scheduled job |
 | `churn diff` | efficiency | compares two facts files | never | reads two files | CI, as input to your own thresholds |
 | `tools/*.py` | both | explains one finding or one run | never | one pair, function or run | by hand |
+
+## Reports for selected tests
+
+```sh
+pysayme advise --reached-by tests/test_io.py::test_decode
+pysayme check --reached-by tests/test_io.py --reached-by tests/test_parse.py
+pysayme churn report saved.jsonl --reached-by tests/test_io.py
+```
+
+`check`, `advise`, `vectorize`, `rank` and `churn report` accept repeated
+pytest paths or node IDs relative to the config directory. This runs pytest.
+PySayMe observes Python lines during test execution, including fixtures,
+in the pytest process and xdist workers. Collection and separately launched
+children are outside that scope. A failed selection or test run exits 2.
+
+Function findings require a reached function. For a local duplicate either
+side may be reached. Loop and site findings require their source line to
+execute. Filtering precedes ranking. Partial static checks skip stale-entry
+and unchecked-file audits. With `--trace`, the trace reruns the selected tests.
+
+For saved reports, use the same checkout and configuration that produced
+the facts. The filter selects sites and functions, keeping their original
+aggregate measurements. To measure only those tests, select them at collection
+with `pysayme churn collect --facts subset.jsonl -- tests/test_io.py` or
+`pysayme peak -- tests/test_io.py`.
 
 ## In CI
 
@@ -124,8 +149,8 @@ apply thresholds of your own, run `churn diff` and read its JSON lines. See
 
 ### Memory verdicts
 
-The arrays and probes backends' findings (`narrow:`, `replica:`, `broadcast:`, `retain:`,
-`void:`, `partial:`) use the allowlist. `churn verdicts` fails on them:
+The arrays, copies and probes backends' findings (`narrow:`, `replica:`, `broadcast:`, `retain:`,
+`astype:`, `void:`, `partial:`) use the allowlist. `churn verdicts` fails on them:
 
 ```bash
 pysayme churn collect --backend arrays --facts f.jsonl -- -n 4 tests
@@ -134,9 +159,9 @@ pysayme churn verdicts f.jsonl --policy p.toml
 ```
 
 It exits 1 on a new finding, a stale entry or an entry without a reason, and 2 when the
-files hold no arrays or probes facts. `gate.check_facts` is the same judgement as an API.
+files lack judgeable memory facts or a probe died. `gate.check_facts` is the same judgement as an API.
 
-The probes backend forks each test once for every change it makes, so collect its facts on
+The [probes backend](efficiency/probes.md) reruns each test once for every change it makes, so collect its facts on
 a schedule.
 
 ### A cross-repository survey

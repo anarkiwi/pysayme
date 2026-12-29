@@ -13,6 +13,7 @@ from tqdm import tqdm
 
 from invariant_trial import native, trials
 from numerical_baseline import resolve, snapshot_parser, sources
+from pysayme.process import maxrss_bytes
 
 
 def _scan(source, path, lookup):
@@ -76,8 +77,9 @@ def measure(repo, package, revision, backend, root):
         "new_loops": sorted(eligible - baseline),
         "new_hits": sorted(found - known),
         "infer_s": seconds,
-        "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-        "child_peak_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
+        "peak_kib": maxrss_bytes(resource.getrusage(resource.RUSAGE_SELF)) // 1024,
+        "child_peak_kib": maxrss_bytes(resource.getrusage(resource.RUSAGE_CHILDREN))
+        // 1024,
     }
 
 

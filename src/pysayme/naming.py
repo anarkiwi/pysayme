@@ -31,6 +31,18 @@ SUSPENDS = 0x20 | 0x80 | 0x100 | 0x200
 #: The main thread, which every watch measures alone.
 MAIN = threading.main_thread().ident
 
+#: Compiler entry points, qualified by the frame's defining module.
+COMPILERS = {
+    "_compile_for_args": "numba.core.dispatcher",
+    "compile": "numba.core.dispatcher",
+    "compile_extra": "numba.core.compiler",
+    "compile_ir": "numba.core.compiler",
+    "_compile": "torch._dynamo.convert_frame",
+    "compile_fx": "torch._inductor.compile_fx",
+    "backend_compile": "jax._src.compiler",
+    "backend_compile_and_load": "jax._src.compiler",
+}
+
 _STDLIB = {
     os.path.join(os.path.realpath(sysconfig.get_paths()[k]), "")
     for k in ("stdlib", "platstdlib")

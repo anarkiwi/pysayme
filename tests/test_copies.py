@@ -238,3 +238,27 @@ def test_a_test_that_measures_its_own_memory_sees_its_own_numbers(tmp_path, back
     ]  # fmt: skip
     if backend == "copies":
         assert {c["func"] for c in facts.copies.values()} == {"proj.py:work"}
+
+
+def test_same_dtype_copy_has_its_own_verdict(project, capsys):
+    with (project / "proj.py").open("a") as handle:
+        handle.write(
+            "\ndef duplicate(x):\n"
+            "    held = x.astype(x.dtype)\n"
+            "    shared = x.astype(x.dtype, copy=False)\n"
+            "    return held, shared\n"
+        )
+    with (project / "tests/test_proj.py").open("a") as handle:
+        handle.write(
+            "\ndef test_duplicate():\n"
+            "    from proj import duplicate\n"
+            "    duplicate(np.arange(8192, dtype=np.float64))\n"
+        )
+    out = project / "copies.jsonl"
+    facts = collect(project, out, "--backend", "copies", passed=True)
+    found, occurred, _ = policy.verdict(facts)
+    (key,) = found
+    assert key.startswith("astype:proj.py:") and key.endswith(" -> <f8")
+    assert occurred == {key} and "copy=False" in found[key]
+    assert main(["churn", "verdicts", str(out)]) == 1
+    assert "same-dtype astype" in capsys.readouterr().out

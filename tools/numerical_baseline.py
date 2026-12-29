@@ -15,6 +15,7 @@ from time import perf_counter
 from tqdm import tqdm
 
 from gate_history import git
+from pysayme.process import maxrss_bytes
 from pysayme import Config, advise, vectorize
 
 
@@ -127,7 +128,7 @@ def measure(repo: Path, package: str, revision: str = "HEAD", *, flow=False) -> 
         "tiers": tiers,
         "digest": digest.hexdigest(),
         "seconds": costs,
-        "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "peak_kib": maxrss_bytes(resource.getrusage(resource.RUSAGE_SELF)) // 1024,
     }
 
 

@@ -1,7 +1,7 @@
 """The probes backend (docs/efficiency/memory.md): what changing a returned array
 changes downstream.
 
-``PYSAYME_PROBES=<facts>`` and ``-p pysayme.probes`` run each test first in forked children:
+``PYSAYME_PROBES=<facts>`` and ``-p pysayme.probes`` run each test first in isolated children:
 once to observe it and once more for each counterfactual. The array a project function
 returned to a project caller is changed in place as it returns, and every value project
 code returns afterwards is digested, with the test's outcome:
@@ -17,13 +17,10 @@ test and array, whether every value returned downstream (``same``) or every non-
 here: whether an array is dead, half unread or wider than its tests need is a policy's
 (`pysayme.policy`).
 
-The children are forked after collection and after the test's session and module fixtures
-are set up. External effects can escape the child. A test is probed
-only when its observed run passed (a ``probe_skip`` says ``failed`` or ``skipped``
-otherwise). Forking while other threads run can deadlock the child (a thread pool's lock,
-held by a thread the child does not have): a test is not probed, and ``probe_skip`` says
-``threads``, when the process runs threads it did not run before the first test, Python's
-(`threading`) or native ones (``/proc/self/task``), such as torch's or OpenMP's pools.
+A fresh pytest interpreter replays the selected node on macOS and when forking
+is unsafe. Only a single-threaded Linux process can use the fork shortcut.
+External effects can escape the child. A failed, skipped, or inconclusive observation
+or a dead child invalidates the test's probes.
 Up to `PER_TEST` arrays a test (the largest first), and each array in up to `PER_FUNC`
 tests, are probed.
 """
@@ -33,14 +30,20 @@ from __future__ import annotations
 # pylint: disable=protected-access
 
 import hashlib
+import io
+import json
 import os
-import pickle
 import select
 import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import types
 from collections import defaultdict
+from operator import itemgetter
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -50,7 +53,7 @@ from . import arraylike, churn, naming, policy, trace
 from .arraylike import isa
 from .arrays import returned
 
-_THREAD_START = threading.Thread.start.__code__
+_REPLAY = "PYSAYME_PROBE_REPLAY"
 ENV = "PYSAYME_PROBES"
 BACKEND = "probes"
 #: Smallest array, in bytes, probed.
@@ -58,7 +61,7 @@ MIN_BYTES = policy.PROBES_MIN_BYTES
 #: Arrays probed in one test (the largest first), and tests each array is probed in.
 PER_TEST = 6
 PER_FUNC = 2
-#: Seconds a forked run may take.
+#: Seconds a probe run may take.
 TIMEOUT = 120
 #: Members of a container, and levels of fields, digested.
 MEMBERS = 256
@@ -274,7 +277,8 @@ class Watch(trace.Tool):
         self.applied = 0
         self.tool = None
         self.names = naming.Names()
-        self.owner = threading.get_ident()
+        self.workers = {threading.current_thread(): 0}
+        self.lock = threading.Lock()
         self.skip = None
 
     def audit(self, event, args):
@@ -300,8 +304,6 @@ class Watch(trace.Tool):
 
     def returned(self, code, _offset, value):
         try:
-            if threading.get_ident() != self.owner or code is _THREAD_START:
-                self.skip = "threaded"
             if self.skip:
                 return None
             rel = self.name(code)
@@ -316,14 +318,21 @@ class Watch(trace.Tool):
 
     def seen(self, func, frame, code, value) -> None:
         """One return of project function `func` from `frame`."""
+        applied = 0
         if self.target is not None and func == self.target[0]:
             _, index, probe = self.target
             for at, one in _hosted(value):
                 if at == index and _own(frame, code, one) and perturb(one, probe):
-                    self.applied += 1
-        self.prints.append((func, *digest(value)))
-        if self.target is None:
-            self._note(func, frame, code, value)
+                    applied += 1
+        result = digest(value)
+        with self.lock:
+            self.applied += applied
+            worker = self.workers.setdefault(
+                threading.current_thread(), len(self.workers)
+            )
+            self.prints.append((func, *result, worker))
+            if self.target is None:
+                self._note(func, frame, code, value)
 
     def _note(self, func, frame, code, value) -> None:
         caller = frame.f_back
@@ -342,9 +351,35 @@ class Watch(trace.Tool):
             if one.nbytes > got["bytes"]:
                 got.update(bytes=one.nbytes, shape=one.shape, ndim=one.ndim)
 
+    def called(self, code, _offset, function, arg):
+        """Block direct writes through handles opened before the test."""
+        if not self.name(code):
+            return sys.monitoring.DISABLE
+        if function is os.write:
+            fd = arg
+        elif isa(
+            function, (types.BuiltinMethodType, types.MethodDescriptorType)
+        ) and function.__name__ in ("write", "writelines"):
+            stream = getattr(function, "__self__", arg)
+            if not isinstance(stream, io.IOBase):
+                return None
+            try:
+                fd = stream.fileno()
+            except (OSError, ValueError):
+                return None
+        else:
+            return None
+        if isinstance(fd, int) and fd > 2:
+            self.skip = "file_write"
+            raise PermissionError("file output during a PySayMe probe")
+        return None
+
     def start(self) -> bool:
         events = sys.monitoring.events
-        self.tool = trace.watch("pysayme.probes", {events.PY_RETURN: self.returned})
+        self.tool = trace.watch(
+            "pysayme.probes",
+            {events.PY_RETURN: self.returned, events.CALL: self.called},
+        )
         return self.tool is not None
 
 
@@ -371,41 +406,21 @@ def _own(frame, code, value) -> bool:
     )
 
 
-# -- forked runs -----------------------------------------------------------------------------
-
-_TASKS = "/proc/self/task"
+# -- isolated runs ---------------------------------------------------------------------------
 
 
-def threads() -> tuple[int | None, dict]:
-    """The native threads of this process (None where ``/proc`` cannot say), and its
-    Python threads alive: ``ident -> name``."""
+def _can_fork() -> bool:
+    """Fork only when the OS confirms that no other thread is running."""
+    if (
+        sys.platform != "linux"
+        or not hasattr(os, "fork")
+        or threading.active_count() != 1
+    ):
+        return False
     try:
-        native = len(os.listdir(_TASKS))
+        return len(os.listdir("/proc/self/task")) == 1
     except OSError:
-        native = None
-    return native, {t.ident: t.name for t in threading.enumerate()}
-
-
-class Threads:  # pylint: disable=too-few-public-methods
-    """The threads a process ran before its first test, and those it runs since: forking
-    with the latter running is not safe."""
-
-    def __init__(self):
-        self.native, self.python = threads()
-
-    def since(self) -> dict | None:
-        """``{"native": n, "python": [names]}`` of the threads started since, None if
-        none was."""
-        native, python = threads()
-        more = 0
-        if native is not None and self.native is not None:
-            more = max(native - self.native, 0)
-        names = sorted(
-            name for ident, name in python.items() if ident not in self.python
-        )
-        if not more and not names:
-            return None
-        return {"native": more, "python": names}
+        return False
 
 
 def single_threaded() -> None:
@@ -421,38 +436,95 @@ def single_threaded() -> None:
         pass
 
 
-def _child(item, target, min_bytes, write) -> None:
-    signal.alarm(TIMEOUT)
-    single_threaded()
+def _observe(item, target, min_bytes, nextitem):
     watch = Watch(target, min_bytes)
     sys.addaudithook(watch.audit)
-    watch.start()
+    if not watch.start():
+        raise RuntimeError("No monitoring tool available for probes")
     try:
-        reports = runtestprotocol(item, log=False, nextitem=item)
+        reports = runtestprotocol(item, log=False, nextitem=nextitem)
     finally:
         watch.stop()
-    payload = pickle.dumps(
+    return json.dumps(
         {
             "skip": watch.skip,
-            "outcome": tuple((r.when, r.outcome) for r in reports),
+            "outcome": [(r.when, r.outcome) for r in reports],
             "passed": all(r.outcome == "passed" for r in reports),
             "prints": watch.prints,
-            "candidates": watch.candidates,
+            "candidates": list(watch.candidates.items()),
             "applied": watch.applied,
         }
-    )
-    view = memoryview(payload)
-    while view:
-        view = view[os.write(write, view) :]
+    ).encode()
 
 
 class _Inconclusive(Exception):
     """One run invalidates the test's entire set of counterfactuals."""
 
 
-def run(item, target=None, min_bytes=MIN_BYTES):
-    """The forked run of `item`, observed or with `target` changed; None if it died."""
-    _require_fork()
+class Replay:  # pylint: disable=too-few-public-methods
+    """A fresh pytest session observing just the requested test."""
+
+    def __init__(self, path, nodeid, target, floor):
+        self.path, self.nodeid = Path(path), nodeid
+        self.target, self.floor = target, floor
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_protocol(
+        self, item, nextitem
+    ):  # pylint: disable=unused-argument
+        if item.nodeid == self.nodeid:
+            self.path.write_bytes(_observe(item, self.target, self.floor, None))
+        return True
+
+
+def _fresh(item, target, min_bytes):
+    config = item.config
+    root = config.rootpath
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory, "run.json")
+        env = os.environ.copy()
+        for key in (
+            ENV,
+            "PYTEST_ADDOPTS",
+            "PYTEST_XDIST_WORKER",
+            "PYTEST_XDIST_WORKER_COUNT",
+        ):
+            env.pop(key, None)
+        env[_REPLAY] = json.dumps([str(output), item.nodeid, target, min_bytes])
+        command = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "pysayme.probes",
+            "-p",
+            "no:pysayme",
+            "-p",
+            "no:cacheprovider",
+            "-o",
+            "addopts=",
+            "--rootdir",
+            str(root),
+            str(root / item.nodeid),
+        ]
+        if config.inipath:
+            command.extend(["-c", str(config.inipath)])
+        try:
+            subprocess.run(
+                command,
+                cwd=config.invocation_params.dir,
+                env=env,
+                timeout=TIMEOUT,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return output.read_bytes()
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+
+def _fork(item, target, min_bytes):
     sys.stdout.flush()
     sys.stderr.flush()
     out, write = os.pipe()
@@ -461,7 +533,10 @@ def run(item, target=None, min_bytes=MIN_BYTES):
         code = 0
         try:
             os.close(out)
-            _child(item, target, min_bytes, write)
+            signal.alarm(TIMEOUT)
+            single_threaded()
+            with os.fdopen(write, "wb") as stream:
+                stream.write(_observe(item, target, min_bytes, item))
         except BaseException:  # pylint: disable=broad-exception-caught
             code = 1
         finally:
@@ -480,38 +555,61 @@ def run(item, target=None, min_bytes=MIN_BYTES):
             break
         chunks.append(chunk)
     os.close(out)
-    os.waitpid(pid, 0)
+    _, status = os.waitpid(pid, 0)
+    return b"".join(chunks) if status == 0 else None
+
+
+def run(item, target=None, min_bytes=MIN_BYTES):
+    """Observe one isolated run of a test, returning None if it died."""
+    execute = _fork if _can_fork() else _fresh
+    payload = execute(item, target, min_bytes)
+    if not payload:
+        return None
     try:
-        result = pickle.loads(b"".join(chunks))
-    except Exception:  # pylint: disable=broad-exception-caught
+        result = json.loads(payload)
+        result["candidates"] = {tuple(k): v for k, v in result["candidates"]}
+    except (ValueError, KeyError, TypeError):
         return None
     if result["skip"]:
         raise _Inconclusive(result["skip"])
     return result
 
 
+def _sequences(result, left_out, *fields):
+    """Group ordered returns by thread, independent of worker completion order."""
+    project = itemgetter(0, *fields)
+    groups = defaultdict(list)
+    for row in result["prints"]:
+        if row[0] not in left_out:
+            groups[row[4] if len(row) > 4 else 0].append(project(row))
+    main = groups.pop(0, [])
+    return [main, *sorted(groups.values(), key=lambda seq: ([p[0] for p in seq], seq))]
+
+
 def unstable(one, two):
-    """The functions whose digests differ between two observed runs; None if their
-    sequences of returns differ."""
-    if [p[0] for p in one["prints"]] != [p[0] for p in two["prints"]]:
+    """Functions with different values, or None if the observed control flow changed."""
+    if one["outcome"] != two["outcome"]:
         return None
-    return {a[0] for a, b in zip(one["prints"], two["prints"]) if a[1:3] != b[1:3]}
+    left = _sequences(one, (), 1, 2)
+    right = _sequences(two, (), 1, 2)
+    if len(left) != len(right):
+        return None
+    changed = set()
+    for x, y in zip(left, right):
+        if [p[0] for p in x] != [p[0] for p in y]:
+            return None
+        changed.update(a[0] for a, b in zip(x, y) if a != b)
+    return changed
 
 
 def compare(base, got, func, left_out) -> tuple[bool, bool]:
-    """``(every value the same, every non-float value the same)`` of a changed run
-    against the observed one, leaving out `func`'s own returns and `left_out`; both
-    False if the outcome or the sequence of returns changed."""
+    """Whether full and decision digests agree in each thread's return order."""
     if got is None or base["outcome"] != got["outcome"]:
         return False, False
     left = left_out | {func}
-    one = [p for p in base["prints"] if p[0] not in left]
-    two = [p for p in got["prints"] if p[0] not in left]
-    if [p[0] for p in one] != [p[0] for p in two]:
-        return False, False
-    return (
-        all(a[1] == b[1] for a, b in zip(one, two)),
-        all(a[2] == b[2] for a, b in zip(one, two)),
+    return tuple(
+        _sequences(base, left, field) == _sequences(got, left, field)
+        for field in (1, 2)
     )
 
 
@@ -529,7 +627,12 @@ class Prober:
         self.counts: dict = defaultdict(int)
         self.rows: list = []
         self.run = run
-        self.threads: Threads | None = None
+
+    def _run(self, item, target=None):
+        result = self.run(item, target, self.min_bytes)
+        if result is None:
+            raise _Inconclusive("died")
+        return result
 
     def _unread(self, item, target, where, base, left_out):
         """Whether every fill of `where` in the target's returns left the run as observed
@@ -537,8 +640,8 @@ class Prober:
         """
         func, at = target
         for fill in FILLS:
-            got = self.run(item, (func, at, f"{where}@{fill}"), self.min_bytes)
-            if got is None or not got["applied"]:
+            got = self._run(item, (func, at, f"{where}@{fill}"))
+            if not got["applied"]:
                 return None
             if not compare(base, got, func, left_out)[0]:
                 return False
@@ -546,15 +649,6 @@ class Prober:
 
     def probe(self, item) -> None:
         """Probe `item`: one record per array probed, or one that says why none was."""
-        if self.threads is None:
-            self.threads = Threads()
-        running = self.threads.since()
-        if running is not None:
-            self.rows.append(
-                {"kind": "probe_skip", "test": item.nodeid, "why": "threads",
-                 "threads": running}
-            )  # fmt: skip
-            return
         try:
             self._probe(item)
         except _Inconclusive as exc:
@@ -563,9 +657,9 @@ class Prober:
             )
 
     def _probe(self, item):
-        base = self.run(item, None, self.min_bytes)
-        if base is None or not base["passed"]:
-            why = "died" if base is None else _not_passed(base["outcome"])
+        base = self._run(item)
+        if not base["passed"]:
+            why = _not_passed(base["outcome"])
             self.rows.append({"kind": "probe_skip", "test": item.nodeid, "why": why})
             return
         chosen = sorted(
@@ -578,8 +672,8 @@ class Prober:
         )[: self.per_test]
         if not chosen:
             return
-        again = self.run(item, None, self.min_bytes)
-        left_out = None if again is None else unstable(base, again)
+        again = self._run(item)
+        left_out = unstable(base, again)
         if left_out is None:
             self.rows.append(
                 {"kind": "probe_skip", "test": item.nodeid, "why": "unstable"}
@@ -620,8 +714,8 @@ class Prober:
                 if one is not None:
                     record["halves"][name] = one
         if got["dtype"][1:] in ("f8", "c16"):
-            rounded = self.run(item, (func, at, "round"), self.min_bytes)
-            if rounded is not None and rounded["applied"]:
+            rounded = self._run(item, (func, at, "round"))
+            if rounded["applied"]:
                 record["round"] = compare(base, rounded, func, left_out)[1]
         return record
 
@@ -648,21 +742,21 @@ class Plugin:
         self.count += 1
         self.prober.probe(item)
 
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_handlecrashitem(self, crashitem):
+        """Preserve worker loss even when another xdist worker writes valid facts."""
+        self.prober.rows.append(
+            {"kind": "probe_skip", "test": crashitem, "why": "died"}
+        )
+
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
-        if self.count:  # not an xdist controller: its workers ran the tests
+        if self.count or self.prober.rows:
             churn.append(self.path, self.prober.records())
 
 
-def _require_fork():
-    if sys.platform == "darwin":
-        raise pytest.UsageError(
-            "pysayme probes cannot safely fork on macOS. Use --backend arrays."
-        )
-    if not hasattr(os, "fork"):
-        raise pytest.UsageError("pysayme churn collect --backend probes needs os.fork")
-
-
 def pytest_configure(config):
-    if os.environ.get(ENV):
-        _require_fork()
-    churn.configure(config, ENV, MIN_BYTES, Plugin, "pysayme-probes")
+    replay = os.environ.pop(_REPLAY, None)
+    if replay:
+        config.pluginmanager.register(Replay(*json.loads(replay)), "pysayme-replay")
+    else:
+        churn.configure(config, ENV, MIN_BYTES, Plugin, "pysayme-probes")

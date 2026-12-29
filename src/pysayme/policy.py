@@ -107,7 +107,12 @@ NOT_PROJECT = ("(test)", "(other)")
 #: The verdicts' gate keys, by the backend whose facts judge them.
 NARROW, REPLICA, BROADCAST, RETAIN = "narrow:", "replica:", "broadcast:", "retain:"
 VOID, PARTIAL, PRECISION = "void:", "partial:", "precision:"
-KEYS = {"arrays": (NARROW, REPLICA, BROADCAST, RETAIN), "probes": (VOID, PARTIAL)}
+ASTYPE = "astype:"
+KEYS = {
+    "arrays": (NARROW, REPLICA, BROADCAST, RETAIN),
+    "probes": (VOID, PARTIAL),
+    "copies": (ASTYPE,),
+}
 #: Bytes a narrowing, replica or broadcast must hold to be a finding.
 MEMORY_MIN_BYTES = 4096
 #: Returns longer than one along an axis a broadcast must hold at.
@@ -249,6 +254,10 @@ def fold(facts: churn.Facts, policy: Policy = Policy()) -> dict:
             if paid > row["once_bytes"]:
                 row["once_bytes"], row["once_test"] = paid, call["test"]
             continue
+        if not policy.include_imports and (
+            call.get("startup") or call["func"].endswith(":<module>")
+        ):
+            continue
         one = {k: call[k] for k in churn.CALL_FIELDS if k != "func"}
         one["ratio"] = churn.ratio(call)
         if key == "ratio" and call["over"] < policy.min_bytes:
@@ -305,6 +314,10 @@ def touched(facts: churn.Facts) -> list[dict]:
     return list(facts.touched)
 
 
+def _rankable(row, policy):
+    return policy.include_imports or not row["func"].endswith((":<module>", ":<jit>"))
+
+
 def churn_lines(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
     """The lines that allocated the most, by `policy.churn_by`, the largest first: each
     site's counts, the mean allocation, the median lifetime (allocation-clock bytes), the
@@ -313,7 +326,7 @@ def churn_lines(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
     for site in facts.sites.values():
         if site["line"] in NOT_PROJECT and not policy.include_test_lines:
             continue
-        if site["volume"] < policy.churn_min_bytes:
+        if not _rankable(site, policy) or site["volume"] < policy.churn_min_bytes:
             continue
         made = site["volume"] + site["mapped"]
         tests = {t: v for t, v in site["tests"].items() if t != "..."}
@@ -346,7 +359,8 @@ def churn_functions(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]
     """
     rows = [
         {**r, "amplified": amplification(r, policy)} for r in facts.functions()
-        if r["volume"] is not None and r["volume"] >= policy.churn_min_bytes
+        if _rankable(r, policy) and r["volume"] is not None
+        and r["volume"] >= policy.churn_min_bytes
     ]  # fmt: skip
     by = {"self": "self_volume", "inclusive": "volume", "amplification": "amplified"}
     key = by[policy.churn_functions_by]
@@ -364,7 +378,8 @@ def temporary_churn(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]
     for row in facts.functions(metric="excess"):
         peak, volume = row["max"], row["self_volume"]
         if (
-            peak is None
+            not _rankable(row, policy)
+            or peak is None
             or peak <= 0
             or volume is None
             or volume < policy.churn_min_bytes
@@ -876,6 +891,29 @@ def sensitivity_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdic
     return out._replace(notes="\n".join(lines))
 
 
+def copy_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
+    """Measured copies made by astype without changing the dtype."""
+    out = Verdict({}, set(), "")
+    for row in facts.copies.values():
+        dtype = row["from"]
+        if (
+            row["callable"] != "ndarray.astype"
+            or dtype != row["to"]
+            or dtype == "?"
+            or np.dtype(dtype).kind == "V"
+            or row["calls"] == row["none"]
+        ):
+            continue
+        key = f"{ASTYPE}{row['line']} -> {dtype}"
+        out.occurred.add(key)
+        if row["copied"] >= policy.memory_min_bytes:
+            out.found[key] = (
+                f"{row['func']} copied {mb(row['copied'])} with same-dtype astype "
+                f"({dtype}). Use copy=False if sharing storage is safe [{key}]"
+            )
+    return out
+
+
 def verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
     """Every verdict the loaded backends' facts can give, merged: the memory findings with
     the arrays backend's facts, the sensitivity ones with the probes backend's."""
@@ -883,7 +921,8 @@ def verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
     parts = [
         one(facts, policy)
         for backend, one in (
-            ("arrays", memory_verdict), ("probes", sensitivity_verdict)
+            ("arrays", memory_verdict), ("probes", sensitivity_verdict),
+            ("copies", copy_verdict),
         )
         if backend in backends
     ]  # fmt: skip

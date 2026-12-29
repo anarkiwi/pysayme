@@ -9,6 +9,9 @@
   least 85% is measured on 3.14 (and in **arrays**), the other two run `--no-cov`.
   pysayme's own `[tool.pysayme]` table makes the suite gate pysayme against its own
   dependencies.
+- **macos** runs a Python 3.12 smoke suite for CLI checks, tracing, external roots,
+  worker isolation, fresh probe replay and memory counters. It also checks
+  NumPy 1.26 introspection.
 - **arrays**: the same suite on Python 3.13 with the `arrays` dependency group (CPU-only
   torch, numba, array-api-strict), which the tests of tensors and numba kernels need;
   then `tools/coverage_floor.py` holds every module to the floor on its own.
