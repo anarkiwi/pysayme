@@ -197,6 +197,8 @@ def analyze(scope, loop, task, reason):
     """Return required capabilities and hard exclusions for a projection."""
     if not reason:
         return set(), set()
+    if task == "fold":
+        return set(), {reason}
     probe = _Probe(scope, loop)
     if scope.effects(loop).unsupported:
         probe.barriers.add("unsupported or unreachable graph")

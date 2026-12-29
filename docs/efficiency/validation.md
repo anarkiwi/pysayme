@@ -248,5 +248,32 @@ The remaining 597 had the following source and body evidence.
 | Total | 597 | 118 | 56 | 538 |
 
 Tags overlap. The 56 reduction patterns include 25 with array or sequence
-evidence. Reviewing the calls and accumulator types in those examples
-would establish which are useful candidates for a reduction projection.
+evidence.
+
+### Ordered bitwise folds
+
+The [fold projection](lab.md#contracts) accepted one of the 25 application
+candidates. The table groups each candidate by the first applicable outcome.
+
+| Outcome | Loops |
+|---|---:|
+| Multiple statements or control flow | 16 |
+| Unpacked element | 3 |
+| Non-bitwise update | 3 |
+| No adjacent plain integer seed | 2 |
+| Accepted | 1 |
+
+The accepted loop accumulates the parity of selected bits in an integer
+word. The modeled operations are a shift-count check, a clamp, an arithmetic
+right shift, a mask and XOR. The held-out application matched all five.
+Across 2,713 application loops, 49 now have at least one projection.
+The other candidates include list concatenations, array updates and nested
+state transitions. Extending the integer fold to them would require additional
+type and effect evidence.
+
+The public corpus includes two fold training examples and one held-out
+example. At depth three with unit costs, Stoneburner selected canonicalization
+to remove an identity operation. The existing pass registry sufficed.
+Execution tests compare Python and MLIR before and after canonicalization
+on empty inputs, signed words, repeated elements and large shift counts.
+These checks concern the accumulator result within the projection contract.

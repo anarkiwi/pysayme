@@ -39,6 +39,23 @@ def inventory(data, projects):
     return loops
 
 
+def _fold_review(loops):
+    """Partition supported array and sequence candidates by first exclusion."""
+    outcomes = defaultdict(list)
+    for key, loop in loops.items():
+        evidence = loop.get("direct", {})
+        if evidence.get("source") not in ("array", "sequence"):
+            continue
+        tags = evidence["effects"]
+        if "reduction pattern" not in tags or "unsupported graph" in tags:
+            continue
+        if "fold" in loop["accepted"]:
+            outcomes["accepted"].append(key)
+        elif "fold" in loop["rejected"]:
+            outcomes[loop["rejected"]["fold"]["reason"]].append(key)
+    return {reason: sorted(ids) for reason, ids in outcomes.items()}
+
+
 def diagnose(data, projects):
     loops = inventory(data, projects)
     records = [
@@ -70,6 +87,7 @@ def diagnose(data, projects):
         "projects": projects,
         "loops": loops,
         "clusters": clusters,
+        "fold_review": _fold_review(loops),
         "covered": sum(bool(loop["accepted"]) for loop in loops.values()),
     }
 
@@ -175,6 +193,7 @@ def lines(data, plan):
                 largest[task] = group
     yield ""
     yield from _direct_lines(data["loops"])
+    yield from _fold_lines(data)
     if not largest:
         return
     yield "### Largest excluded group per projection"
@@ -183,3 +202,14 @@ def lines(data, plan):
         reasons = ", ".join(group["barriers"] + group["needs"])
         yield f"- {group['uncovered']} {task} — {reasons} — `{group['witness']}`"
     yield ""
+
+
+def _fold_lines(data):
+    review = data.get("fold_review")
+    if review:
+        yield "### Array and sequence reduction candidates"
+        yield ""
+        for outcome, ids in sorted(review.items()):
+            witness = min(data["loops"][key]["location"] for key in ids)
+            yield f"- {outcome} ({len(ids)}) — `{witness}`"
+        yield ""

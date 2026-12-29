@@ -22,6 +22,7 @@ PASSES = {
 }
 
 PASSES["index"] = PASSES["scalar"]
+PASSES["fold"] = PASSES["scalar"]
 
 
 def initial(projection, task):
@@ -33,12 +34,12 @@ def initial(projection, task):
 
 
 def observe(task, functions):
-    if task in ("scalar", "index"):
+    if task in ("scalar", "index", "fold"):
         return {name: scalar.observe(text) for name, text in functions.items()}
     return {name: "affine.parallel " in text for name, text in functions.items()}
 
 
-def _command(executable):
+def command(executable, tool=None):
     return (
         [
             "docker",
@@ -47,17 +48,17 @@ def _command(executable):
             "-i",
             "--network=none",
             "--entrypoint",
-            "mlir-opt-19",
+            tool or "mlir-opt-19",
             "pysayme-mlir:19",
         ]
         if executable == "docker"
-        else [executable]
+        else [tool or executable]
     )
 
 
 def version(executable):
     return subprocess.run(
-        [*_command(executable), "--version"],
+        [*command(executable), "--version"],
         text=True,
         stdout=subprocess.PIPE,
         timeout=120,
@@ -71,13 +72,13 @@ def run(task, functions, passes, executable):
         raise ValueError(f"illegal pipeline for {task}")
     if not functions:
         return {}, 0
-    command = _command(executable)
+    argv = command(executable)
     if passes:
-        command.append(f"--pass-pipeline=builtin.module(func.func({','.join(passes)}))")
+        argv.append(f"--pass-pipeline=builtin.module(func.func({','.join(passes)}))")
     marker = "// -----"
     start = perf_counter_ns()
     result = subprocess.run(
-        [*command, "--split-input-file"],
+        [*argv, "--split-input-file"],
         input=("\n" + marker + "\n").join(functions.values()) + "\n",
         text=True,
         check=True,

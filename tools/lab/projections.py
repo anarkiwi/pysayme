@@ -5,10 +5,10 @@ from collections import Counter
 
 from pysayme import Config, advise, vectorize
 from tools.affine_model import extract
-from . import direct, indices, requirements, scalar, store
+from . import direct, fold, indices, requirements, scalar, store
 
 EXTENSIONS = frozenset(("enumerate induction", "integer remainder"))
-KINDS = ("scalar", "affine", "index")
+KINDS = ("scalar", "affine", "index", "fold")
 
 
 def _frontend(program):
@@ -31,6 +31,8 @@ def _lower(scope, loop, name, case, extensions=EXTENSIONS):
     task = case["task"]
     if scope.effects(loop).unsupported:
         return None, "unsupported or unreachable graph"
+    if task == "fold":
+        return fold.lower(scope, loop, name)
     if task == "scalar":
         return scalar.lower(scope, loop, name)
     if task == "index":
@@ -61,6 +63,8 @@ def _requires(scope, loop, name, task):
         ):
             if scalar.lower(scope, loop, name, **{option: False})[0] is None:
                 yield feature
+    elif task == "fold":
+        yield "ordered bitwise accumulator"
     else:
         model, _ = extract(scope, loop)
         if model.trips is None:
