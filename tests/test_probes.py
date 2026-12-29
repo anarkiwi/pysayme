@@ -360,6 +360,23 @@ THREADED = {
             pytest.skip("not here")
 
 
+        def test_b_worker():
+            worker = threading.Thread(target=total, args=(1 << 14,))
+            worker.start()
+            worker.join()
+
+
+        def test_b_changed_output():
+            if not total(1 << 14) > 0:
+                with open("counterfactual", "w", encoding="ascii") as output:
+                    output.write("zero")
+
+
+        def test_b_writes():
+            with open("result", "a", encoding="ascii") as output:
+                output.write(str(total(1 << 14)) + "\\n")
+
+
         def test_c_starts_a_thread():
             threading.Thread(target=HELD.wait, name="holder", daemon=True).start()
 
@@ -380,7 +397,13 @@ def test_no_fork_while_threads_run_and_skips_are_not_failures(tmp_path):
     assert why["test_b_skipped"]["why"] == "skipped"
     assert why["test_d_after"]["why"] == "threads"
     assert why["test_d_after"]["threads"]["python"] == ["holder"]
-    assert "test_a_before" not in why and "test_c_starts_a_thread" not in why
+    assert "test_a_before" not in why
+    assert why["test_b_worker"]["why"] == "threaded"
+    assert why["test_c_starts_a_thread"]["why"] == "threaded"
+    assert why["test_b_changed_output"]["why"] == "file_write"
+    assert not (tmp_path / "counterfactual").exists()
+    assert why["test_b_writes"]["why"] == "file_write"
+    assert len((tmp_path / "result").read_text().splitlines()) == 1
     assert [r["test"] for r in facts.probes] == ["tests/test_proj.py::test_a_before"]
 
 

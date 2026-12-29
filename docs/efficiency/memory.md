@@ -11,6 +11,18 @@ saved facts and fail a build: `churn gate` on a regression between two runs
 ([A regression gate](#a-regression-gate)), and `churn verdicts` on a new memory finding
 against the allowlist ([Verdicts](#verdicts-findings-a-gate-fails-on)).
 
+## Memory across notebook cells
+
+In IPython or Jupyter, run `%load_ext pysayme.cells` once. After each cell,
+PySayMe prints the kernel's resident memory in bytes, the change since the
+previous cell and the total change since loading the extension. Use
+`%unload_ext pysayme.cells` to stop, or `%reload_ext pysayme.cells` to reset
+the baseline. Sampling keeps no references to cell outputs.
+
+Repeated positive changes can reveal accumulating memory. RSS includes
+background work, IPython output history and memory an allocator keeps for
+reuse. It cannot by itself establish a leak or identify the retaining object.
+
 ## Two kinds of memory use
 
 - **Peak** is the most a call held at once, above what was held when it started. It
@@ -217,7 +229,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `kernel` | `arrays` | one project line, its function and the numba kernel (`path:qualname` of its Python function) it called: calls, and the eight tests that called it most |
 | `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
-| `probe_skip` | `probes` | a test not probed, and why: `failed` or `skipped` when observed, `died`, `unstable` (two observed runs returned in a different order), or `threads` (forking was unsafe; `threads` holds the count of `native` threads and the names of the `python` ones started since the first test) |
+| `probe_skip` | `probes` | a test not probed, and why: `failed` or `skipped` when observed, `died`, `unstable` (two observed runs returned in a different order), `threaded` (concurrent execution), `file_write` (file output), or `threads` (forking was unsafe; `threads` holds the count of `native` threads and the names of the `python` ones started since the first test) |
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
 | `process` (worker) | `tracemalloc`, memray, `arrays`, `copies`, `process`, `gil` | one worker process a test started: the test's id (`test`), its `pid`, its `parent` pid, how it started (`start`: `spawn` or `fork`), the `backend`, and the counters above over its life |
 | `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), the eight tests with the most bytes, `direction` (`same`, `h2d`, `d2h` or `d2d`) and, for torch's calls, `bytes_from: "shape"` |
@@ -435,8 +447,7 @@ The probes backend requires a safe fork and is disabled on macOS. Use
 `--backend arrays` on macOS to collect returned arrays without modifying them.
 
 Each test is first run in forked children, then as usual. The children fork after
-collection and after the test's session and module fixtures are set up, so nothing a probe
-does reaches the run that counts. One child observes the test: `sys.monitoring` digests
+collection and after the test's session and module fixtures are set up. One child observes the test: `sys.monitoring` digests
 every value project code returns, in order. A float is digested twice: in full, and in a
 `decisions` digest that keeps only its dtype and shape, so a change to floats alone shows
 apart from a change to an index, a count, a mask or a shape. The arrays of at least 64 kB
@@ -444,6 +455,14 @@ apart from a change to an index, a count, a mask or a shape. The arrays of at le
 are candidates. A test whose observed run failed, or skipped, is not probed. A tensor or
 another library's array on the CPU is probed through an ndarray over its memory; one on a
 device is digested by its dtype, shape and device only, and never probed.
+
+PySayMe discards the entire test's probe results if a run starts a Python
+thread or observes a Python return on another thread (`threaded`). The return
+order can depend on scheduling. If project code opens a path for writing via
+Python's audited `open`, the child blocks that open and reports `file_write`.
+The ordinary test runs without that hook. Probes cannot compare file contents
+or isolate external effects such as native writes, existing descriptors,
+subprocesses or network requests. Use probes only on isolated tests.
 
 A fork copies only the thread that forks. A thread pool another thread held a lock of
 (torch's intra-op pool, OpenMP's, a DataLoader's) deadlocks the child the first time it is

@@ -473,11 +473,15 @@ class Focus(guard.Traced):
             return None
         self.depth += 1
         if self.depth == 1:
-            self.code = code
-            self._reset()
             given = _given(code, _frame(1))
-            self.key = (given == self.given, given in self.sizes)
+            key = (given == self.given, given in self.sizes)
             self.sizes.add(given)
+            if self.pools and key < max(self.pools):
+                self.code = None
+                return None
+            self._reset()
+            self.code = code
+            self.key = key
             self.valid = _is_tracing()
             self.entry, _ = _traced()
             self.guard.reset()
@@ -501,9 +505,8 @@ class Focus(guard.Traced):
         if _ident() != _MAIN or not self.depth:
             return None
         self.depth -= 1
-        if not self.depth:
+        if not self.depth and self.code is not None:
             sys.monitoring.set_events(self.inner, 0)
-            self._watch()
             self.peak = max(self.peak, _traced()[1])
             self._close()
         return None
@@ -688,9 +691,14 @@ class Focus(guard.Traced):
     def _close(self):
         excess = self.peak - self.entry
         held = self.pools.get(self.key)
-        if not self.valid or not _is_tracing():
+        if (
+            not self.valid
+            or not _is_tracing()
+            or (held is not None and excess <= held["excess"])
+        ):
             self.snapshot = None
             return
+        self._watch()
         self._sample_rss(self.rss_line or self.rss_candidate)
         untracked = RSS_ABSENT
         if self.rss_enabled:
@@ -703,8 +711,6 @@ class Focus(guard.Traced):
                 traced_growth = max(0, excess)
                 untracked = max(0, rss_growth - traced_growth - page)
         self.arrays = self._inspect_arrays()
-        if held is not None and excess <= held["excess"]:
-            return
         live: dict = {}
         keys: dict = {}
         if self.snapshot is not None:

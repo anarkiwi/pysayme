@@ -121,3 +121,24 @@ def f(xs):
     assert "private results" in finding.action
     assert "merge in input order" in finding.action
     assert "no shared writes" not in finding.why
+
+
+@pytest.mark.parametrize("view", ["", ".items()", ".keys()", ".values()"])
+def test_small_formatting_dictionary(view):
+    (record,) = _trace(
+        "def show(x):\n"
+        "    fields = {'x': x, 'y': 2}\n"
+        f"    for field in fields{view}: print(f'{{field}}')\n"
+    )
+    assert record["trip"] == 2 and not record["findings"]
+
+
+def test_dictionary_expansion_or_intervening_mutation_is_unknown():
+    records = _trace("""
+def show(extra):
+    for key in {'x': 1, **extra}: print(key)
+    d = {}
+    d.update(extra)
+    for key in d: print(key)
+""")
+    assert [r["trip"] for r in records] == [advise.UNKNOWN_TRIP] * 2

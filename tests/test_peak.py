@@ -391,6 +391,7 @@ def test_a_focus_marks_unavailable_rss_as_absent(monkeypatch):
     focus.valid = True
     focus.key = (False, False)
     focus.entry = 0
+    focus.next = peak.BLOCK
     focus.peak = 1 << 20
     focus.rss_enabled = False
     monkeypatch.setattr(peak, "_is_tracing", lambda: True)
@@ -398,6 +399,47 @@ def test_a_focus_marks_unavailable_rss_as_absent(monkeypatch):
     best = focus.best
     assert best is not None
     assert best["untracked"] == peak.RSS_ABSENT
+
+
+def test_focus_skips_lower_priority_sizes_and_tracks_the_next_repeat(here, monkeypatch):
+    x = np.ones(128)
+    focus = peak.Focus("proj.py:padded", given=x.nbytes)
+    snapshots = []
+    monkeypatch.setattr(
+        peak.tracemalloc, "take_snapshot", lambda: snapshots.append(None)
+    )
+    assert focus.start()
+    try:
+        here.padded(x)
+        first = len(snapshots)
+        initial = focus.best or {}
+        assert first and not initial["repeat"]
+        here.padded(x[:32])
+        here.padded(x[:32])
+        assert len(snapshots) == first
+        here.padded(x)
+        repeat = focus.best or {}
+        assert len(snapshots) > first and repeat["repeat"]
+    finally:
+        focus.stop()
+
+
+def test_focus_only_analyzes_improving_peaks(monkeypatch):
+    focus = peak.Focus("proj.py:focused")
+    focus.key = (True, True)
+    focus.next = peak.BLOCK
+    inspected = []
+    monkeypatch.setattr(peak, "_is_tracing", lambda: True)
+    monkeypatch.setattr(peak, "_traced", lambda: (0, focus.peak))
+    monkeypatch.setattr(
+        focus, "_inspect_arrays", lambda: inspected.append(focus.peak) or []
+    )
+    for size in (100, 50, 100, 150):
+        focus.peak = size
+        focus._close()
+    assert inspected == [100, 150]
+    best = focus.best or {}
+    assert best["excess"] == 150
 
 
 GUARDED = """
