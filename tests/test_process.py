@@ -70,6 +70,7 @@ def test_the_report_joins_memray_s_view_of_the_same_tests(project, capsys):
 
 def test_counters_degrade_to_absent(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "PROC", str(tmp_path / "none"))
+    monkeypatch.setattr(process, "status", dict)
     monkeypatch.setattr(process, "_mallinfo2", lambda: None)
     counters = process.Counters()
     counters.begin("t")
@@ -82,7 +83,7 @@ def test_counters_degrade_to_absent(monkeypatch, tmp_path):
         "absent",
         "exact",
     )
-    assert not process.reset_peak() and not process.status()
+    assert not process.reset_peak()
 
 
 def test_the_arena_and_the_mark_are_read_where_they_can_be():

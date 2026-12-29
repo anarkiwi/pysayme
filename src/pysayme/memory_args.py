@@ -1,6 +1,6 @@
 """Argument definitions for memory measurement and reporting commands."""
 
-from . import arrays, gil, policy, probes, pyspy, reached
+from . import arrays, gil, policy, probes, pyspy, reached, retention
 
 FOCUS_TIMEOUT = 30 * 60
 
@@ -122,6 +122,11 @@ def _churn(sub, backends):
         "time each test's threads waited on a call that held the GIL, and queued "
         "behind it, by line",
     )
+    g.add_argument(
+        "--void-only",
+        action="store_true",
+        help="probes: check unused arrays only, skipping half-array and rounding replays",
+    )
     g.add_argument("--facts", required=True, help="the facts file to write")
     g.add_argument(
         "--append", action="store_true", help="add to the facts file, not replace it"
@@ -213,6 +218,12 @@ def arguments(sub, backends):
     )
     retained.add_argument(
         "--runs", type=int, default=5, help="calls on keys 0 through N-1"
+    )
+    retained.add_argument(
+        "--frames",
+        type=int,
+        default=retention.FRAMES,
+        help=f"stack depth (default {retention.FRAMES}, 1 for faster process-wide sampling)",
     )
     retained.add_argument(
         "--min-bytes",

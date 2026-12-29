@@ -2,6 +2,8 @@
 
 import functools
 import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 
 import numpy as np
 import pytest
@@ -36,6 +38,9 @@ def test_retention_cli(tmp_path, monkeypatch, capsys):
     assert main(["retention", "holding:keep", "--runs", "3"]) == 0
     text = capsys.readouterr().out
     assert "holding.py:2" in text and "bytes retained" in text
+    assert main(["retention", "holding:keep", "--frames", "1"]) == 0
+    text = capsys.readouterr().out
+    assert "across the process" in text and "holding.py:2" in text
     for bad in ("unknown", "holding:fail", "holding:lazy"):
         assert main(["retention", bad]) == 2
     assert not tracemalloc.is_tracing()
@@ -47,3 +52,41 @@ def test_retention_cli(tmp_path, monkeypatch, capsys):
         assert tracemalloc.is_tracing()
     finally:
         tracemalloc.stop()
+
+
+def test_retention_worker_module(tmp_path, monkeypatch):
+    (tmp_path / "worker_arrays.py").write_text(
+        "import numpy as np\n"
+        "def allocate(): return np.zeros(65536, dtype=np.uint8)\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    allocate = import_module("worker_arrays").allocate
+    held = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def keep(_):
+            held.append(pool.submit(allocate).result())
+
+        rows = retention.growth(keep, 4, 65536, progress=False)
+    assert any(
+        site.filename == allocate.__code__.co_filename
+        and site.lineno == 2
+        and end - start >= 3 * 65536
+        for site, start, end in rows
+    )
+
+
+def test_retention_plateau(tmp_path, monkeypatch, capsys):
+    (tmp_path / "bounded_arrays.py").write_text(
+        "from functools import lru_cache\n"
+        "import numpy as np\n"
+        "@lru_cache(8)\n"
+        "def keep(i): return np.zeros(65536, dtype=np.uint8)\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert main(["retention", "bounded_arrays:keep", "--runs", "12"]) == 0
+    output = capsys.readouterr().out
+    growing, plateau = output.split("other sites with net growth")
+    assert "bounded_arrays.py:4" not in growing
+    held = plateau.split("bounded_arrays.py:4: ")[1].split(" bytes still held")[0]
+    assert int(held.replace(",", "")) >= 8 * 65536

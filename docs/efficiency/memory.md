@@ -25,15 +25,21 @@ command imports from the current directory and installed packages. It runs
 real code with its usual side effects. Use a target that is safe to repeat.
 
 PySayMe discards each result and collects garbage before sampling live
-allocations. The first call sets the baseline. A site qualifies when its live
-bytes increase on every subsequent call and total growth reaches
-`--min-bytes`. At least three calls are required. The default is five.
-A cache that fills and then plateaus stops qualifying. A bounded cache can
-still grow throughout a short run, so test beyond its capacity.
+allocations. The first call sets the baseline. The report separates sites
+that grew on every subsequent call from other sites with net growth. The
+latter include caches that filled and then plateaued. Their final bytes
+include allocations from the first call. Both sections require net growth
+of at least `--min-bytes`. At least three calls are required. The default
+is five. Test beyond a bounded cache's capacity to see it plateau.
 
-The report uses tracemalloc allocations whose recorded stack includes the
-target file. Native allocators outside tracemalloc, intermittent growth and
-retention beyond the recorded stack depth can escape detection. For separate
+PySayMe groups live tracemalloc blocks by allocation line when the recorded
+stack includes the target file or starts in Python's threading or thread
+pool module. The default stack depth is 16. Increase `--frames` to reach
+deeper callers, or use `--frames 1` for faster process-wide sampling.
+Single-frame mode includes allocation lines without checking the caller.
+Join workers before returning and avoid unrelated background work, which
+can also appear in the report. Native allocators outside tracemalloc and
+stacks too deep to include either source can escape detection. For separate
 processes use `churn collect --repeat` to measure run-to-run variation.
 
 ## Memory across notebook cells
@@ -181,10 +187,12 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   shows progress and stops after 1800 seconds by default; `--focus-timeout SECONDS`
   changes that bound. A timeout preserves the latest complete checkpoint when
   available. See [partial focus and startup filtering](focus.md).
-  Focus also reports the positive process RSS high-water growth beyond traced growth as
-  an untracked estimate, with a sampled call site when available. This residual can
-  include runtime and measurement overhead; it does not identify an allocator. It is
-  absent when Linux cannot reset or read the process high-water mark.
+  Focus reports peak resident memory for the call. When the process high-water
+  mark cannot be reset, a new process record during the call gives its peak.
+  Otherwise focus labels the largest observed RSS sample as a sampled peak.
+  Samples can miss short spikes. The untracked estimate shows positive RSS
+  growth beyond traced growth, with a sampled call site when available.
+  This residual can include runtime and measurement overhead.
   At the peak, focus inspects large arrays held by the active call stack and reports
   narrower fitting integer dtypes, ranges, and allocation sites. It also flags candidate
   packed/split arrays and arrays built by `repeat(arange(...), counts)`; those matches
@@ -255,7 +263,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `kernel` | `arrays` | one project line, its function and the numba kernel (`path:qualname` of its Python function) it called: calls, and the eight tests that called it most |
 | `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
 | `probe` | `probes` | one array a project function returned to a project caller, probed in one test: `test`, `func`, `index`, `bytes`, `dtype`, `shape`, the values project code returned after it (`downstream`) and those holding a non-float value (`decisions`), the functions left out as `unstable`, whether a change could be `applied`, and whether every value downstream and the outcome held under every fill of the whole array (`void`), of each half along each axis (`halves`, `"0:lo"` -> bool), and, for `float64` or `complex128`, whether every non-float value and the outcome held when rounded (`round`) |
-| `probe_skip` | `probes` | a test without a verdict and its reason, one of `failed`, `skipped`, `died`, `unstable` or `file_write`. See [Probe isolation and verdicts](probes.md). |
+| `probe_skip` | `probes` | a test or array without a verdict and its reason, one of `failed`, `skipped`, `died`, `unstable` or `file_write`. See [Probe isolation and verdicts](probes.md). |
 | `process` | `process` | one test: `minor_faults` and `major_faults` over it, the resident set at its start and end (`rss_start`, `rss_end`) and its high-water mark during it (`rss_peak`), in bytes, and glibc's malloc arena after it (`malloc`: `arena`, `in_use`, `free`, `mapped`, `releasable`, `arena_grown`); each `absent` where it cannot be read |
 | `process` (worker) | `tracemalloc`, memray, `arrays`, `copies`, `process`, `gil` | one worker process a test started: the test's id (`test`), its `pid`, its `parent` pid, how it started (`start`: `spawn` or `fork`), the `backend`, and the counters above over its life |
 | `copy` | `copies` | one line key (as `site` names it), function, callable and dtype pair (`from`, `to`) in one process: calls, the bytes they left held (`copied`, and a histogram), the calls that copied nothing (`none`), the eight tests with the most bytes, `direction` (`same`, `h2d`, `d2h` or `d2d`) and, for torch's calls, `bytes_from: "shape"` |

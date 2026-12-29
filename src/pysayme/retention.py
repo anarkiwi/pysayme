@@ -6,56 +6,76 @@ import gc
 import inspect
 import os
 import sys
+import threading
 import tracemalloc
+from collections import defaultdict
+from concurrent.futures import thread
 from importlib import import_module
 from operator import attrgetter
 
 from tqdm import tqdm
 
+FRAMES = 16
 
-def _sample(selected):
+
+def _sample(target, index, filename):
+    target(index)
     gc.collect()
-    snapshot = tracemalloc.take_snapshot().filter_traces(selected)
-    return {row.traceback[0]: row.size for row in snapshot.statistics("lineno")}
+    snapshot = tracemalloc.take_snapshot()
+    if snapshot.traceback_limit == 1:
+        return {
+            row.traceback[0]: row.size
+            for row in snapshot.statistics("lineno")
+            if row.traceback[0].filename not in (__file__, tracemalloc.__file__)
+        }
+    sites = defaultdict(int)
+    for row in snapshot.statistics("traceback"):
+        stack = row.traceback
+        if stack[0].filename in (threading.__file__, thread.__file__) or any(
+            frame.filename == filename for frame in stack
+        ):
+            sites[stack[-1]] += row.size
+    return sites
 
 
-def growth(target, runs, min_bytes, progress=True):
-    """Return sites growing every call after the first, with baseline and final bytes."""
+def _measure(target, runs, min_bytes, progress, frames):
     if runs < 3 or min_bytes < 0:
         raise ValueError("retention needs at least 3 runs and nonnegative --min-bytes")
     if tracemalloc.is_tracing():
         raise RuntimeError("retention requires a fresh tracemalloc session")
     filename = inspect.getfile(inspect.unwrap(target))
-    selected = [tracemalloc.Filter(True, filename, all_frames=True)]
-    with tqdm(
-        range(runs), desc="retention", unit="call", disable=not progress
-    ) as steps:
-        tracemalloc.start(16)
+    with tqdm(total=runs, desc="retention", unit="call", disable=not progress) as steps:
+        tracemalloc.start(frames)
         try:
-            for index in steps:
-                target(index)
-                current = _sample(selected)
-                if index == 0:
-                    baseline = current
-                else:
-                    growing = {
-                        site
-                        for site, size in current.items()
-                        if size > previous.get(site, 0)
-                    }
-                    if index == 1:
-                        candidates = growing
-                    else:
-                        candidates.intersection_update(growing)
+            previous = baseline = _sample(target, 0, filename)
+            steps.update()
+            for index in range(1, runs):
+                current = _sample(target, index, filename)
+                if index == 1:
+                    candidates = set(current)
+                candidates = {
+                    site
+                    for site in candidates
+                    if current.get(site, 0) > previous.get(site, 0)
+                }
                 previous = current
+                steps.update()
         finally:
             tracemalloc.stop()
-    rows = [
-        (site, baseline.get(site, 0), current[site])
-        for site in candidates
-        if current[site] - baseline.get(site, 0) >= min_bytes
-    ]
-    return sorted(rows, key=lambda r: (r[1] - r[2], r[0].filename, r[0].lineno))
+    sustained, other = [], []
+    for site, end in previous.items():
+        start = baseline.get(site, 0)
+        if end > start and end - start >= min_bytes:
+            rows = sustained if site in candidates else other
+            rows.append((site, start, end))
+    for rows in sustained, other:
+        rows.sort(key=lambda r: (r[1] - r[2], r[0].filename, r[0].lineno))
+    return sustained, other
+
+
+def growth(target, runs, min_bytes, progress=True, *, frames=FRAMES):
+    """Return sites growing every call after the first, with baseline and final bytes."""
+    return _measure(target, runs, min_bytes, progress, frames)[0]
 
 
 def run(args):
@@ -76,11 +96,21 @@ def run(args):
             or inspect.isasyncgenfunction(target)
         ):
             raise TypeError("wrap async or generator targets in a synchronous function")
-        rows = growth(target, args.runs, args.min_bytes)
+        rows, other = _measure(target, args.runs, args.min_bytes, True, args.frames)
     except Exception as exc:  # pylint: disable=broad-exception-caught
         print(f"pysayme: retention failed for {args.target}: {exc}", file=sys.stderr)
         return 2
+    if args.frames == 1:
+        print("Single-frame retention includes allocations across the process.")
     print(f"{args.target}: {len(rows)} sites grew after every call since the first")
     for site, start, end in rows:
         print(f"  {site}: +{end-start:,} bytes retained ({start:,} to {end:,})")
+    if other:
+        print(
+            f"{args.target}: {len(other)} other sites with net growth (including plateaus)"
+        )
+        for site, start, end in other:
+            print(
+                f"  {site}: {end:,} bytes still held (+{end-start:,} since first call)"
+            )
     return 0

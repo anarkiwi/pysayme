@@ -445,6 +445,8 @@ class Focus(guard.Traced):
         self.snapshot = None
         self.calls: list = []  # [entry, inner peak, filename, line, nested peak]
         self.c_peaks: dict = {}
+        self.rss_baseline = None
+        self.rss_sampled = False
         self.rss_start = None
         self.rss_high = None
         self.rss_line = None
@@ -492,10 +494,12 @@ class Focus(guard.Traced):
             self.valid = _is_tracing()
             self.entry, _ = _traced()
             self.guard.reset()
-            self.rss_start = runtime.status().get("VmRSS")
-            self.rss_enabled = self.rss_start is not None and runtime.reset_peak()
-            if self.rss_enabled and runtime.status().get("VmHWM") is None:
-                self.rss_enabled = False
+            self.rss_sampled = not runtime.reset_peak()
+            status = runtime.status()
+            self.rss_start = status.get("VmRSS")
+            self.rss_enabled = self.rss_start is not None
+            self.rss_baseline = status.get("VmHWM")
+            self.rss_sampled |= self.rss_baseline is None
             self.rss_high = self.rss_start
             self.high = self.entry
             self.checkpoint_at = self.next = self.entry + BLOCK
@@ -662,7 +666,13 @@ class Focus(guard.Traced):
     def _sample_rss(self, line=None):
         if not self.rss_enabled:
             return
-        high = runtime.status().get("VmHWM")
+        status = runtime.status()
+        high = status.get("VmHWM")
+        if self.rss_sampled:
+            if self.rss_baseline is not None and high and high > self.rss_baseline:
+                self.rss_sampled = False
+            else:
+                high = status.get("VmRSS")
         if high is None:
             self.rss_enabled = False
         elif high > self.rss_high:
@@ -772,6 +782,8 @@ class Focus(guard.Traced):
             "repeat": self.key[1],
             "touched": sorted(self.guard.touched.get(self.scope, ())),
             "high": self.high - self.entry,
+            "rss_peak": self.rss_high if self.rss_enabled else None,
+            "rss_sampled": self.rss_sampled,
             "untracked": untracked,
             "untracked_at": (
                 self.names.line(*self.rss_line)
@@ -925,31 +937,28 @@ def _focus_lines(focus: dict) -> list[str]:
         out.append(f"    live at the peak: {place}{via}: {mb(size)}")
     for line, name, size in focus["c_peaks"]:
         out.append(f"    peak inside {name}, called at {line}: +{mb(size)}")
+    if focus.get("rss_peak") is not None:
+        label = "sampled peak" if focus.get("rss_sampled") else "peak"
+        out.append(f"    {label} resident memory: {mb(focus['rss_peak'])}")
     gap = focus.get("untracked", RSS_ABSENT)
-    if gap == RSS_ABSENT:
-        out.append("    RSS beyond tracemalloc (untracked estimate): unavailable")
-    elif gap:
+    if gap != RSS_ABSENT and gap:
         place = focus.get("untracked_at")
         via = f" near {place}" if place else ""
         out.append(
             f"    RSS beyond tracemalloc (untracked estimate): about {mb(gap)}{via}"
         )
-    else:
+    elif gap == 0 and not focus.get("rss_sampled"):
         out.append("    RSS beyond tracemalloc (untracked estimate): no positive gap")
     for array in focus.get("narrow", ()):
-        site = array["site"] or "allocation site unavailable"
+        site = f" at {array['site']}" if array.get("site") else ""
         lo, hi = array["range"]
         out.append(
-            f"    narrowable live array at {site}: {array['dtype']} -> "
+            f"    narrowable live array{site}: {array['dtype']} -> "
             f"{array['fits']} ({lo}..{hi}), {mb(array['bytes'])}"
         )
-    for array in focus.get("array_unavailable", ()):
-        site = array["site"] or "allocation site unavailable"
-        out.append(
-            f"    live array at {site}: {array['dtype']}, {mb(array['bytes'])}; "
-            f"range unavailable ({array['why']})"
-        )
     for candidate in focus.get("packed_candidates", ()):
+        if not (candidate.get("packed") and candidate.get("field")):
+            continue
         out.append(
             f"    candidate packed/split arrays: {candidate['packed']} and "
             f"{candidate['field']} ({mb(candidate['bytes'])})"

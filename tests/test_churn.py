@@ -262,9 +262,11 @@ def test_churn_collect_sets_each_backend_s_variables(tmp_path, monkeypatch):
     for name, (module, _) in cli.BACKENDS.items():
         a = argparse.Namespace(
             backend=name, no_children=name == "copies", min_bytes=None, native=True,
+            void_only=name == "probes",
             keep_captures=None, stall_ms=5.0, sample_ms=None,
         )  # fmt: skip
         env, plugin = cli._backend(a, path)  # pylint: disable=protected-access
+        assert (env.get("PYSAYME_PROBES_VOID_ONLY") == "1") == (name == "probes")
         assert (env.get("PYSAYME_GIL_STALL_MS") == "5.0") == (name == "gil")
         assert "PYSAYME_GIL_SAMPLE_MS" not in env
         assert plugin == module.__name__ and env[module.ENV] == path

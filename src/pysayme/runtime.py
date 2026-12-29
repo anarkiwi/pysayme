@@ -13,6 +13,7 @@ import multiprocessing.connection  # with popen_spawn_posix: not first imported 
 import multiprocessing.popen_spawn_posix
 import os
 import pickle
+import resource
 import secrets
 import select
 import signal
@@ -296,7 +297,11 @@ def status(pid="self") -> dict:
     if sys.platform == "darwin" or not _HAS_PROC:
         try:
             proc = psutil.Process(None if pid == "self" else pid)
-            return {"VmRSS": proc.memory_info().rss}
+            values = {"VmRSS": proc.memory_info().rss}
+            if proc.pid == os.getpid():
+                high = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                values["VmHWM"] = high if sys.platform == "darwin" else high * 1024
+            return values
         except psutil.Error:
             return {}
     out = {}
@@ -330,6 +335,8 @@ def _worker_memory(pid):
 def reset_peak(pid="self") -> bool:
     """Start process `pid`'s `peak` again from its present resident memory; whether it
     could be."""
+    if not _HAS_PROC or sys.platform == "darwin":
+        return False
     try:
         with open(f"{PROC}/{pid}/clear_refs", "w", encoding="ascii") as out:
             out.write("5")
@@ -407,18 +414,15 @@ def _kill(pid):
     pending SIGKILL, so what the child started before it died is in the group
     when the group is signalled; a child killed before it made its group ran no
     task and has none."""
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except PermissionError:
-        # Darwin reports EPERM for a group containing only a zombie.
-        if sys.platform != "darwin" or not _left(pid):
-            raise
+    for send in (os.kill, os.killpg):
+        try:
+            send(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # Darwin can report EPERM for an unreaped zombie.
+            if sys.platform != "darwin" or not _left(pid):
+                raise
 
 
 _TAGS = {

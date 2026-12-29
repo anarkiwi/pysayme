@@ -10,11 +10,18 @@ pysayme churn report probes.jsonl
 The ordinary test still runs once. Observations and [array changes](memory.md#how-the-probes-backend-changes-arrays)
 each run in a disposable child with a 120 second timeout.
 
+For an unused-array check, add `--void-only` before `--`. This keeps the
+whole-array checks and skips half-array and precision replays. The facts
+header lists only `void` as measured.
+
 ## Selecting the child
 
 On macOS, PySayMe starts a fresh interpreter for each replay. Linux can fork
 when Python and `/proc/self/task` both report one thread. A native pool, a
 live Python worker or an unavailable thread count selects fresh replay too.
+The probe CLI defaults OpenBLAS, MKL and OpenMP to one thread to avoid
+starting idle pools. Explicit thread settings take precedence. Boolean arrays
+need one replay per region because every fill inverts the same bits.
 
 Fresh replay selects the pytest node ID in the original working directory
 with the same root and config file. It clears pytest addopts and runs without
@@ -31,13 +38,21 @@ completion order. A change in how a pool distributes work can still change
 these sequences. Functions whose values vary between observations are left
 out of comparisons.
 
-A `probe_skip` record gives the reason a test has no verdict.
+Each child gets a private directory for pytest temporary fixtures and Python's
+default temporary files. The parent removes it even if the child dies. PySayMe
+compares the relative paths and contents of audited temporary outputs that
+remain at teardown. Deleted files and intermediate writes are unobserved.
+
+A `probe_skip` record gives the reason a test or array has no verdict.
+An array-specific skip names its `func` and `index`.
 
 - `failed` or `skipped` means the first observation did not pass.
-- `unstable` means the observations disagreed on the outcome or return sequences.
-- `file_write` means project code attempted file output. PySayMe blocks audited
-  opens for writing and direct writes to standard Python file handles or
-  descriptors above 2 in the probe. The ordinary test can still write.
+- `unstable` means the observations disagreed on the outcome, return sequences or temporary outputs.
+- `file_write` means a replay changed temporary outputs or attempted a blocked
+  write. PySayMe blocks audited opens for writing outside the private directory
+  and direct writes to unrecognized file handles or descriptors above 2.
+  A blocked baseline skips the test. A write specific to a changed array skips
+  that array alone. The ordinary test can still write.
 - `died` means a child failed to produce a result, including a timeout or
   abnormal exit. Losing any observation or changed run discards all probe
   results for that test. Collection and the CLI commands judging these facts

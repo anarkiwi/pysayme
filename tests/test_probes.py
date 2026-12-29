@@ -258,6 +258,18 @@ def test_the_prober_records_each_probe_s_outcome():
     assert len(prober.rows) == 2
 
 
+def test_void_only_stops_at_first_observed_change():
+    prober = probes.Prober(void_only=True)
+    prober.run, calls = _runs({"void@nan": "float"})
+    prober.probe(Item())
+    assert calls == [None, None, ("p.py:f", -1, "void@nan")]
+    header = prober.records()[0]
+    record = prober.rows[0]
+    assert header["metrics"] == ["void"]
+    assert header["exactness"]["partial"] == "absent"
+    assert record["void"] is False and not record["halves"] and record["round"] is None
+
+
 def test_the_prober_records_what_it_could_not_probe():
     prober = probes.Prober(min_bytes=1)
     prober.run, _ = _runs({"void@nan": "none"})
@@ -465,6 +477,7 @@ def test_no_fork_while_threads_run_and_skips_are_not_failures(tmp_path):
 
 
 def test_fork_requires_a_single_thread(monkeypatch):
+    monkeypatch.setattr(os, "fork", lambda: None, raising=False)
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(probes.threading, "active_count", lambda: 1)
     monkeypatch.setattr(os, "listdir", lambda _: ["a"])
@@ -564,3 +577,86 @@ def test_lost_variant_invalidates_the_entire_test(failure):
     prober.probe(Item())
     assert prober.rows == [{"kind": "probe_skip", "test": Item.nodeid, "why": "died"}]
     assert not any(prober.counts.values())
+
+
+def test_temporary_inputs_and_array_specific_output(tmp_path):
+    write_tree(
+        tmp_path,
+        {
+            "proj.py": """
+                import numpy as np
+
+                def unused():
+                    return np.arange(8192)
+
+                def saved():
+                    return np.arange(8192)
+
+                def compute(path):
+                    unused()
+                    path.write_bytes(saved().tobytes())
+                    return 1
+            """,
+            "tests/test_temp.py": """
+                import tempfile
+                from proj import compute
+
+                def test_data(tmp_path):
+                    (tmp_path / "input").write_bytes(b"")
+                    with tempfile.TemporaryDirectory() as scratch:
+                        with open(scratch + "/data", "wb") as stream:
+                            stream.write(b"input")
+                    assert compute(tmp_path / "output") == 1
+            """,
+        },
+    )
+    facts = collect(
+        tmp_path,
+        tmp_path / "out.jsonl",
+        "--backend",
+        "probes",
+        "--void-only",
+        passed=True,
+    )
+    assert facts.headers[0]["metrics"] == ["void"]
+    assert [(r["func"], r["void"]) for r in facts.probes] == [("proj.py:unused", True)]
+    assert [(r["func"], r["why"]) for r in facts.skipped] == [
+        ("proj.py:saved", "file_write")
+    ]
+
+
+def test_boolean_perturbations_are_identical():
+    prober = probes.Prober()
+    run, calls = _runs({})
+
+    def boolean(item, target, floor):
+        result = run(item, target, floor)
+        result["candidates"]["p.py:f", -1]["dtype"] = "|b1"
+        return result
+
+    prober.run = boolean
+    prober.probe(Item())
+    assert calls == [None, None, ("p.py:f", -1, "void@nan")]
+    assert prober.rows[0]["void"]
+
+
+def test_temporary_guard_checks_paths_and_relative_file_identity(tmp_path):
+    scratch = tmp_path / "work"
+    scratch.mkdir()
+    outside = tmp_path / "output"
+    outside.touch()
+    watch = probes.Watch(scratch=scratch)
+    first, second = scratch / "a", scratch / "b"
+    first.symlink_to(outside)
+    assert not watch._temporary(first)
+    first.unlink()
+    first.hardlink_to(outside)
+    assert not watch._temporary(first)
+    first.unlink()
+    assert watch._temporary(first) and watch._temporary(second)
+    first.write_bytes(b"a")
+    second.write_bytes(b"b")
+    before = watch.files()
+    first.write_bytes(b"b")
+    second.write_bytes(b"a")
+    assert watch.files() != before

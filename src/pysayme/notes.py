@@ -202,9 +202,10 @@ def _probe_notes(facts, rules):
     for r in found["precision"]:
         print(f"  {named(r)}: in {trace.plural(r['tests'], 'test')}")
     if found["skipped"]:
-        print(f"\npysayme: {len(found['skipped'])} tests not probed:")
+        print(f"\npysayme: {len(found['skipped'])} inconclusive probes:")
         for r in found["skipped"][:LISTED]:
-            print(f"  {r['test']}: {r['why']}")
+            target = f" {r['func']}[{r['index']}]" if "func" in r else ""
+            print(f"  {r['test']}{target}: {r['why']}")
 
 
 def size(n):
