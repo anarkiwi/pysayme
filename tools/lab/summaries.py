@@ -5,6 +5,8 @@ from collections import defaultdict, deque
 
 from pysayme.vecexpr import _is_array_annotation
 
+from . import numeric
+
 
 def _annotation(node, scope):
     if isinstance(node, ast.Constant):
@@ -105,34 +107,41 @@ def _dependencies(scopes, sources, results, edges):
         results[call.func] = ("function", "read")
     for load, source in sources.items():
         users[source].append(load)
+    operators = []
     for node in results:
-        if isinstance(node, ast.BinOp):
-            users[node.left].append(node)
-            users[node.right].append(node)
-    return users, summaries
+        if args := numeric.operands(node):
+            operators.append(node)
+            for arg in args:
+                users[arg].append(node)
+    return users, summaries, operators
 
 
-def refine(scopes, sources, results, binary, edges, modeled):
-    """Revisit consumers only when an operand or summary gains evidence."""
-    users, summaries = _dependencies(scopes, sources, results, edges)
-    pending = deque(summaries)
-    for call in modeled:
-        pending.extend(users[call])
+def refine(scopes, sources, results, edges, modeled, local):
+    """Revisit consumers when a kind, effect or exact builtin type becomes known."""
+    users, summaries, operators = _dependencies(scopes, sources, results, edges)
+    exact = numeric.seeds(results, modeled)
+    pending = deque([*sources, *operators, *summaries])
     while pending:
         node = pending.popleft()
+        proven = False
         if node in summaries:
             value = _summary(*summaries[node], results)
         elif node in edges:
             value = results[edges[node]]
         elif node in sources:
             value = results[sources[node]][0], "read"
+            proven = node in local and sources[node] in exact
         else:
-            value = binary(node, results)
-        if results.get(node) != value:
+            value = numeric.evaluate(node, results, exact)
+            proven = value[1] == "pure"
+        if results.get(node) != value or (proven and node not in exact):
+            if proven:
+                exact.add(node)
             results[node] = value
             pending.extend(users[node])
     for fn in summaries:
         del results[fn]
+    return exact
 
 
 def _observations(scope, edges, modeled):

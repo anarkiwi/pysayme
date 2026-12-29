@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import experiment, pipeline, projections, store
+from . import cohort, experiment, pipeline, projections, store
 
 
 def _arguments():
@@ -20,6 +20,7 @@ def _arguments():
         "--disable", action="append", choices=sorted(projections.EXTENSIONS), default=[]
     )
     lower.add_argument("--output", type=Path)
+    actions.add_parser("cohort").add_argument("--baseline", required=True, type=Path)
     actions.add_parser("verify").add_argument("--baseline", required=True, type=Path)
     actions.add_parser("diagnose").add_argument(
         "--project", action="append", default=[]
@@ -38,27 +39,39 @@ def _arguments():
     return parser.parse_args()
 
 
+def _lower(args, directory):
+    output = args.output or args.work
+    output.mkdir(parents=True, exist_ok=True)
+    summary = {}
+    for split in ("train", "holdout"):
+        data = projections.project(
+            directory, split, projections.EXTENSIONS.difference(args.disable)
+        )
+        (output / f"{split}.json").write_text(
+            json.dumps(data, sort_keys=True), encoding="utf-8"
+        )
+        summary[split] = {k: len(data[k]) for k in ("cases", "checks", "rejected")}
+    return summary
+
+
 def main():
     args = _arguments()
     directory = args.work / "facts"
     if args.command == "extract":
         summary = store.extract(args.manifest, directory)
     elif args.command == "lower":
-        output = args.output or args.work
-        output.mkdir(parents=True, exist_ok=True)
-        summary = {}
-        for split in ("train", "holdout"):
-            data = projections.project(
-                directory, split, projections.EXTENSIONS.difference(args.disable)
-            )
-            (output / f"{split}.json").write_text(
-                json.dumps(data, sort_keys=True), encoding="utf-8"
-            )
-            summary[split] = {k: len(data[k]) for k in ("cases", "checks", "rejected")}
+        summary = _lower(args, directory)
     elif args.command == "represent":
         from . import representation  # pylint: disable=import-outside-toplevel
 
         summary = representation.run(args.work, args.project, args.emit)
+    elif args.command == "cohort":
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+        comparison = cohort.compare(
+            baseline, experiment.read(args.work, "representation")
+        )
+        experiment.save(args.work, "cohort", comparison)
+        summary = comparison["counts"]
     elif args.command == "verify":
         summary = experiment.verify(args.work, args.baseline)
     elif args.command == "explore":
