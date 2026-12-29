@@ -12,6 +12,8 @@ from pysayme.iteration import _builtin
 from pysayme.origins import propagate
 from pysayme.vecexpr import ARRAY, CASTS, FRESH
 
+from . import summaries
+
 _UNKNOWN = ("dynamic", "unknown")
 _ACCESS = {ast.Load: "read", ast.Store: "write", ast.Del: "delete"}
 _BUILTINS = {
@@ -51,7 +53,10 @@ def _hints(tree):
                 name = item.asname or item.name.partition(".")[0]
                 target = imported.get(name, "") if node in top else ""
                 aliases[name] = target if aliases.get(name, target) == target else ""
-    for qual, _, scope in vectorize.scopes(tree, Config(), aliases):
+    scopes = {}
+    copies = {}
+    for qual, fn, scope in vectorize.scopes(tree, Config(), aliases):
+        scopes[fn] = scope
         hints.update(scope.scalar_hints())
         arrays = {p.arg: ARRAY for p in scope.params if scope.env.get(p.arg) == ARRAY}
         sources = propagate(
@@ -69,10 +74,12 @@ def _hints(tree):
             hints.update(calls)
         for load, source in sources.items():
             if isinstance(source, ast.AST):
+                if isinstance(source, ast.Call):
+                    copies[load] = source
                 hints[load] = calls.get(source) or _syntax(source)[0]
             else:
                 hints[load] = source
-    return hints
+    return hints, scopes, copies
 
 
 def _syntax(node):
@@ -129,9 +136,9 @@ def _binary(node, results):
     return kind, "pure" if exact else "unknown"
 
 
-def analyze(tree):
+def analyze(tree, links=None):
     """Return (value kind, local effect) by occurrence, including assignment targets."""
-    hints = _hints(tree)
+    hints, scopes, copies = _hints(tree)
     results = {}
     for node in reversed(list(ast.walk(tree))):
         if isinstance(node, ast.expr):
@@ -139,4 +146,7 @@ def analyze(tree):
                 _binary(node, results) if isinstance(node, ast.BinOp) else _syntax(node)
             )
             results[node.op_id] = hints.get(node, kind), effect
+    edges = summaries.refine(tree, scopes, copies, results, _binary)
+    if links is not None:
+        links.update(summaries.observations(scopes, edges))
     return results

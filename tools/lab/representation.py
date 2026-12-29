@@ -100,12 +100,17 @@ def _syntax(tree, loops):
     ids = {}
     records = list(facts.operation_rows(tree, ids, {}))
     nodes = list(ids)
-    hints = evidence.analyze(tree)
+    links = {}
+    hints = evidence.analyze(tree, links)
     children = defaultdict(lambda: defaultdict(list))
     for record in reversed(records):
         op, parent, field = record[:3]
         groups = children.pop(op, {})
         attrs = _attributes(nodes[op], record, hints, loops)
+        if op in links:
+            callee, observed = links[op]
+            attrs["callee"] = StringAttr(str(callee))
+            attrs["observed"] = StringAttr(json.dumps(observed))
         fields = list(reversed(groups))
         attrs["fields"] = StringAttr(json.dumps(fields))
         syntax = Syntax.create(
@@ -174,6 +179,13 @@ def _measure(syntax, records, results):
         if "effect" in attrs:
             effect = attrs["effect"].data
             value = attrs["value"].data
+            if "callee" in attrs:
+                stats["calls"][str(op)] = {
+                    "callee": int(attrs["callee"].data),
+                    "observed": json.loads(attrs["observed"].data),
+                    "value": value,
+                    "effect": effect,
+                }
             stats["effects"][effect] += 1
             if value != "target":
                 stats["values"][value] += 1
@@ -202,6 +214,7 @@ def represent(tree, graphs, loops):
             "effects": Counter(),
             "values": Counter(),
             "array_accesses": 0,
+            "calls": {},
             "gaps": {},
         }
         for op, (kind, parent, header, sid) in loops.items()
@@ -250,6 +263,7 @@ def run(work, projects, emit=False):
 
 def summarize(output):
     rows = list(output.values())
+    calls = [call for row in rows for call in row["calls"].values()]
     counts = Counter()
     impacted = Counter()
     sole = Counter()
@@ -266,6 +280,11 @@ def summarize(output):
         effects.update(row["effects"])
     return {
         "loops": len(rows),
+        "linked_calls": len(calls),
+        "observed": Counter(tag for c in calls for tag in c["observed"]),
+        "linked_loops": sum(bool(row["calls"]) for row in rows),
+        "return_hints": sum(c["value"] != "dynamic" for c in calls),
+        "call_effects": sum(c["effect"] != "unknown" for c in calls),
         "eligible": sum(bool(r["eligible"]) for r in rows),
         "supported_cfg": sum(
             r["header"] is not None and not r["unsupported"] for r in rows
@@ -295,6 +314,13 @@ def markdown(summary):
         "expressions have classified local effects. "
         f"{summary['resolved']} loops have both for every direct expression. "
         "These measures do not establish equivalence.",
+        "",
+        f"{summary['linked_calls']} direct calls linked across {summary['linked_loops']} loops. "
+        f"{summary['return_hints']} have result hints and "
+        f"{summary['call_effects']} have classified callee effects.",
+        "",
+        "Callee observations by call site "
+        + json.dumps(summary["observed"], sort_keys=True),
         "",
         "| Missing information | Occurrences | Loops | Only gap in loop |",
         "|---|---:|---:|---:|",
