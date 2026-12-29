@@ -55,8 +55,24 @@ multiple times. Its removal would clear the recorded expression gaps in
 that loop, without guaranteeing projection eligibility. Value hints exclude
 assignment and deletion targets. Effects describe individual expressions,
 excluding children, implicit iteration, statement effects and exceptions.
-Calls, descriptors and indexing retain unknown dispatch even with a result
-hint. An array access tag identifies a hinted base only. Read the separate
+Direct calls to unique, undecorated synchronous functions in the same
+module carry a callee occurrence ID. The loop row's `calls` map records the
+result hint and local effect by call ID. Summary propagation follows calls,
+definite copies and binary operands until the worklist empties. A recognized
+return annotation supplies an advisory kind. Otherwise reachable normal exits
+must agree, including implicit fallthrough. Effects are independent of return
+hints and require a supported straight-line body. Unresolved cycles retain
+unknowns. Each linked call also carries an `observed` list of syntactic
+operations in its callee and transitive callees. These include attribute and
+subscript reads and writes (including deletions), writes to shared names,
+explicit raises and unresolved calls. Branches may be unreachable. Absence
+of a tag cannot establish purity.
+
+The resolver considers bare names in top-level functions and methods. It
+excludes generators, argument unpacking and ambiguous bindings. It assumes
+static module bindings and cannot detect runtime monkey-patching. Imported
+and dynamic calls, descriptors and indexing retain unknown dispatch.
+An array access tag identifies a hinted base only. Read the separate
 validation report for measured pass outcomes. Neither report proves Python
 equivalence.
 

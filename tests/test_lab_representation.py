@@ -13,6 +13,7 @@ pytest.importorskip("xdsl")
 ir = pytest.importorskip("tools.lab.representation")
 
 SOURCE = """import numpy as np
+def finish(): return 1
 def f(data: np.ndarray):
     for i in data:
         while i:
@@ -43,9 +44,11 @@ def test_structural_replay(tmp_path, monkeypatch):
     assert inner["array_accesses"] == 1
     assert outer["unsupported"]
     assert report["summary"]["loops"] == 2
-    assert report["summary"]["effects"]["unknown"] >= 3
+    assert report["summary"]["linked_calls"] == report["summary"]["call_effects"] == 1
+    (call,) = outer["calls"].values()
+    assert call["value"] == "int" and call["effect"] == "pure"
     assert len(inner["gaps"]["effect/Call"]) == 2
-    assert len(outer["gaps"]["effect/Call"]) == 1
+    assert "effect/Call" not in outer["gaps"]
     assert "type/Name" in (tmp_path / "representation.md").read_text()
     text = (tmp_path / "ir" / f"{program.key}.mlir").read_text()
     assert "iter/next" in text and "truth" in text
