@@ -26,6 +26,7 @@ from . import (
     arraylike,
     backend,
     churn,
+    focus_timeout,
     guard,
     naming,
     policy,
@@ -893,6 +894,9 @@ def _watch(min_bytes: int):
 def pytest_configure(config):
     """The survey (records by function) or a focus, written at the session's end. A focus
     measures this process alone."""
+    stack = os.environ.pop(focus_timeout.STACK, None)
+    if stack and os.environ.get(FOCUS):
+        focus_timeout.arm(config, stack)
     followed = None if os.environ.get(FOCUS) else churn.BACKEND
     backend.configure(config, ENV, MIN_BYTES, _watch, "pysayme-peak", followed)
 

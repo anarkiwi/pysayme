@@ -25,7 +25,16 @@ A sample gives the traced growth and the nearest project call site.
 An allocation may have occurred elsewhere. A completed call includes the
 usual live allocation and C peak details. The untracked RSS estimate can
 include memory used by PySayMe and the Python runtime. A later call could have used more
-memory. If the timeout arrives before any sample, the survey row stands alone.
+memory.
+
+At the deadline, the CLI requests a traceback from the focus process.
+**Running at timeout** identifies the main thread's innermost Python line
+and, when available, the nearest project caller. For a native call it shows
+the Python call site. This single observation can help locate a stall even
+before the first memory sample. It does not measure time spent on that line.
+The rerun uses SIGUSR2 when available and allows up to one additional second
+for the dump. If startup is incomplete, the signal is reserved or blocked,
+or the stack is unavailable, the CLI still reports the survey and any checkpoint.
 
 ## Startup and normal work
 
