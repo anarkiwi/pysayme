@@ -2,6 +2,8 @@
 
 import ast
 
+import pytest
+
 from tools.lab import evidence, facts
 
 
@@ -69,20 +71,20 @@ def f(x: np.ndarray):
     assert results["None", type(None)] == ("none", "pure")
 
 
-def test_shadowing():
-    source = """
+@pytest.mark.parametrize(
+    "source,calls",
+    [
+        (
+            """
 import numpy as np
 len = other
 def f(np, int):
     return np.zeros(5), len(z), int(z), obj.x.y(), factory()()
-"""
-    results = _results(source)
-    for call in ("np.zeros(5)", "len(z)", "int(z)", "obj.x.y()", "factory()()"):
-        assert results[call, type(None)] == ("dynamic", "unknown")
-
-
-def test_import_scope():
-    source = """
+""",
+            ("np.zeros(5)", "len(z)", "int(z)", "obj.x.y()", "factory()()"),
+        ),
+        (
+            """
 import numpy as np
 def f():
     from .module import len
@@ -91,9 +93,14 @@ def g():
     import other as np
     def inner():
         return np.zeros(3)
-"""
+""",
+            ("len(z)", "np.ones(4)", "np.zeros(3)"),
+        ),
+    ],
+)
+def test_shadowing(source, calls):
     results = _results(source)
-    for call in ("len(z)", "np.ones(4)", "np.zeros(3)"):
+    for call in calls:
         assert results[call, type(None)] == ("dynamic", "unknown")
 
 
