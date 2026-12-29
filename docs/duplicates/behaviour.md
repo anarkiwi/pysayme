@@ -212,7 +212,9 @@ its own tracker, which unlinks them and exits when the child's end of its pipe
 closes. The tracker is started before `setsid` so that it is outside the child's
 process group and outlives the group's kill. Because the sentinel says nothing
 once the child has closed or written to it, the parent waits for a child to leave
-on a pidfd, which only the process's exit makes readable.
+using a Linux pidfd or a macOS kqueue exit notification. On macOS the worker
+memory budget uses sampled resident memory. A short spike between samples
+can go undetected.
 
 The result socket cannot be taken from the callable: it runs in the process that
 must answer, and whatever that process knows (a descriptor number, a token) the

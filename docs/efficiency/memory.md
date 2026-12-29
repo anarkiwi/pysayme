@@ -245,9 +245,9 @@ on (`numpy/_core/numeric.py:232`), the standard library from its directory on
 ### Which code is the project's
 
 A file is project code for every backend when `pysayme check` would check it: it lies
-under the `pyproject.toml`'s directory, under one of `[tool.pysayme]`'s `roots` (`["."]`
+under one of `[tool.pysayme]`'s absolute or config-relative `roots` (`["."]`
 by default), and no `exclude` glob matches its relative path (`trace.in_scope`). Test
-code (a `tests/` directory, `test_*.py`, `conftest.py`) is still told apart, as tests,
+code inside the config directory (a `tests/` directory, `test_*.py`, `conftest.py`) is still told apart, as tests,
 whether or not a root names it. Anything else, such as `scripts/` outside the roots or a
 module a test writes under `/tmp`, is a dependency: its frames are not watched, and its
 allocations are charged to the project line that called into it. `PYSAYME_ROOTS` and
@@ -430,6 +430,9 @@ project's and never show up as repeats. Both run on every project return, so the
 slower than either alone.
 
 ### How the probes backend changes arrays
+
+The probes backend requires a safe fork and is disabled on macOS. Use
+`--backend arrays` on macOS to collect returned arrays without modifying them.
 
 Each test is first run in forked children, then as usual. The children fork after
 collection and after the test's session and module fixtures are set up, so nothing a probe

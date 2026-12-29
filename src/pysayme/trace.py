@@ -267,24 +267,28 @@ def project_scope() -> tuple[tuple, tuple]:
     left = (
         exclude.split(os.pathsep) if exclude is not None else table.get("exclude", [])
     )
+    base = settings()["base"]
     cleaned = tuple(
-        "" if one in (".", "./") else one.removeprefix("./").rstrip("/")
-        for one in found
+        "" if root == "." else root
+        for root in (relative(os.path.join(base, one), base) for one in found)
     )
     return cleaned, tuple(one for one in left if one)
 
 
 def in_scope(rel: str) -> bool:
     """Whether a file at `rel` (relative to the settings' base, `relative`) is the
-    project's for the facts backends: inside the base, matched by no ``exclude`` glob,
-    and under a root, or test code (`testing`), which the backends tell apart."""
-    if rel == ".." or rel.startswith("../"):
-        return False
+    project's for the facts backends: under a root or test code inside the
+    base, and matched by no exclude glob."""
     roots, exclude = project_scope()
     if any(fnmatch.fnmatch(rel, pattern) for pattern in exclude):
         return False
-    return testing(rel) or any(
-        not root or rel == root or rel.startswith(root + "/") for root in roots
+    if not rel.startswith("../") and rel != ".." and testing(rel):
+        return True
+    base = settings()["base"]
+    path = pathlib.Path(os.path.normpath(os.path.join(base, rel)))
+    return any(
+        path.is_relative_to(os.path.normpath(os.path.join(base, root)))
+        for root in roots
     )
 
 
