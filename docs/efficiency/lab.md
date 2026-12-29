@@ -94,6 +94,36 @@ An array access tag identifies a hinted base only. Read the separate
 validation report for measured pass outcomes. Neither report proves Python
 equivalence.
 
+## Partial loop review
+
+The `represent` report includes a `partial` section for each loop. It looks
+for computations worth reviewing for repeated work, even in loops rejected
+by every projection. Each candidate is a linked call or binary expression
+with a name read on a reachable path back to the header. The search covers
+the body and a while loop's test. It excludes nested loops, comprehensions,
+the iterable evaluated before a for loop, and loop else suites. Incomplete
+control-flow graphs are reported separately.
+
+Starting from literals, resolved symbols and unique dominating definitions
+outside the loop, the analysis propagates stable input bindings through
+simple assignments and expression operands. All operands must qualify.
+Induction variables, ambiguous definitions and loop-carried cycles stop
+propagation. An unrelated call does not block analysis of a separate chain.
+
+Each record includes a source line, a root occurrence, dependency IDs and
+load-to-producer pairs for local copies. Join these IDs to the program's
+operation facts. Chains can overlap. The `conditional` flag means some
+input read does not dominate every reachable backedge. Review the listed
+barriers for dynamic types, dispatch, allocations and callee observations.
+For each loop without a projection, the report keeps each distinct barrier
+set for which no other chain has a strict subset. A loop with a clear
+chain needs no refinement and contributes no sets. Counts can overlap.
+Resolving a category can expose additional unknowns.
+
+Even a chain with no recorded barrier may depend on mutable state, raise,
+or execute zero times. The analysis does not prove hoistability, apply a
+rewrite or change the projection eligibility metric.
+
 ## Inputs and replay
 
 The [manifest](../../tools/lab/corpus.toml) reads Git trees without importing

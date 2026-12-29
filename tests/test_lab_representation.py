@@ -44,6 +44,7 @@ def test_structural_replay(tmp_path, monkeypatch):
     assert inner["array_accesses"] == 1
     assert outer["unsupported"]
     assert report["summary"]["loops"] == 2
+    assert report["summary"]["partial"]["counts"]["unsupported CFG"] == 2
     assert report["summary"]["linked_calls"] == report["summary"]["call_effects"] == 2
     (call,) = outer["calls"].values()
     assert call["value"] == "int" and call["effect"] == "pure"
@@ -94,6 +95,8 @@ def test_snapshot_isolation(tmp_path, monkeypatch):
     report = experiment.read(tmp_path, "representation")
     assert report["summary"]["targets"] == {"imported": 1}
     assert report["summary"]["loops"] == 3
+    counts = report["summary"]["partial"]["counts"]
+    assert counts["classified_outside"] == counts["chains"] == 1
     linked = [(key, loop) for key, loop in report["loops"].items() if loop["calls"]]
     ((uid, loop),) = linked
     assert uid.startswith(programs[1].key + ":")

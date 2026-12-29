@@ -11,7 +11,7 @@ from pysayme.extract import import_map
 from pysayme.origins import propagate
 from pysayme.vecexpr import ARRAY, CASTS
 
-from . import linker, summaries
+from . import linker, partial, summaries
 
 _UNKNOWN = ("dynamic", "unknown")
 _ACCESS = {ast.Load: "read", ast.Store: "write", ast.Del: "delete"}
@@ -103,7 +103,7 @@ def _binary(node, results):
     return kind, "pure" if exact else "unknown"
 
 
-def snapshot(files):
+def snapshot(files, studies=None):
     """Solve one project revision jointly, keyed by AST identity across modules."""
     scopes, copies, results, expressions = {}, {}, {}, {}
     for key, _, tree in files:
@@ -126,7 +126,8 @@ def snapshot(files):
         scopes, edges, {c: v[3] for c, v in modeled.items()}
     )
     outputs = {}
-    for key, nodes in expressions.items():
+    for key, _, tree in files:
+        nodes = expressions[key]
         links = {}
         for node in nodes:
             if node in edges:
@@ -136,6 +137,13 @@ def snapshot(files):
             elif node in modeled:
                 name, _, _, tags = modeled[node]
                 links[node.op_id] = (name, list(tags))
+        if studies is not None:
+            studies[key] = {
+                loop.op_id: partial.analyze(scopes[owner], loop, results, links)
+                for owner in ast.walk(tree)
+                if owner in scopes
+                for loop in scopes[owner].iterations()
+            }
         outputs[key] = ({node.op_id: results[node] for node in nodes}, links)
     return outputs
 

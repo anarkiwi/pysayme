@@ -29,7 +29,7 @@ def _dependencies(scope, loop):
     return dependencies, live
 
 
-def _closure(root, dependencies):
+def closure(root, dependencies):
     pending, seen = [root], set()
     while pending:
         stmt = pending.pop()
@@ -108,7 +108,7 @@ def update(scope, loop, record):
     dependencies, live = _dependencies(scope, loop)
     slices = {}
     for root, candidate in roots.items():
-        selected = _closure(root, dependencies)
+        selected = closure(root, dependencies)
         barriers = set(_barriers(loop, effects, selected, root, candidate[0], live))
         if len(roots) > 1:
             barriers.add("multiple reductions")
