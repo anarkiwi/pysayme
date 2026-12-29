@@ -852,3 +852,33 @@ def test_timeout_uses_only_an_atomic_checkpoint(project, monkeypatch, capsys, fo
     assert "focus timed out" in err and "proj.py:padded" in out
     assert ("partial focus (sampled near proj.py:5)" in out) == found
     assert ("without focus details" in err) != found
+
+
+@pytest.mark.parametrize(
+    "low,high,expected",
+    [(0, 255, "uint8"), (-128, 127, "int8"), (-1, 128, "int16"), (0, 65536, None)],
+)
+def test_narrow_integer_range(low, high, expected):
+    assert peak._smallest_dtype(low, high, np.dtype("int32")) == expected
+
+
+def test_packed_fields_require_two_matching_samples():
+    def sample(site, values):
+        return {
+            "site": site,
+            "dtype": "uint8",
+            "shape": (4,),
+            "bytes": 4,
+            "range": (min(values), max(values)),
+            "sample": values,
+        }
+
+    packed = sample("packed", [0, 1, 4, 5])
+    first = sample("first", [0, 1, 0, 1])
+    second = sample("second", [0, 0, 1, 1])
+    unrelated = sample("other", [1, 0, 1, 0])
+    assert not peak._packed_fields([packed, first, unrelated])
+    assert set(peak._packed_fields([packed, first, second, unrelated])) == {
+        ("packed", "first", 4),
+        ("packed", "second", 4),
+    }
