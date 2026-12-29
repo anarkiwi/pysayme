@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import cohort, experiment, pipeline, projections, store
+from . import cohort, experiment, guarded, pipeline, projections, store
 
 
 def _arguments():
@@ -20,6 +20,9 @@ def _arguments():
         "--disable", action="append", choices=sorted(projections.EXTENSIONS), default=[]
     )
     lower.add_argument("--output", type=Path)
+    guards = actions.add_parser("guards")
+    guards.add_argument("--baseline", type=Path)
+    guards.add_argument("--number", type=int, default=0)
     actions.add_parser("cohort").add_argument("--baseline", required=True, type=Path)
     actions.add_parser("verify").add_argument("--baseline", required=True, type=Path)
     actions.add_parser("diagnose").add_argument(
@@ -54,6 +57,17 @@ def _lower(args, directory):
     return summary
 
 
+def _compare(args):
+    baseline = (
+        json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
+    )
+    if args.command == "guards":
+        return guarded.run(args.work, baseline, args.number)
+    comparison = cohort.compare(baseline, experiment.read(args.work, "representation"))
+    experiment.save(args.work, "cohort", comparison)
+    return comparison["counts"]
+
+
 def main():
     args = _arguments()
     directory = args.work / "facts"
@@ -65,13 +79,8 @@ def main():
         from . import representation  # pylint: disable=import-outside-toplevel
 
         summary = representation.run(args.work, args.project, args.emit)
-    elif args.command == "cohort":
-        baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
-        comparison = cohort.compare(
-            baseline, experiment.read(args.work, "representation")
-        )
-        experiment.save(args.work, "cohort", comparison)
-        summary = comparison["counts"]
+    elif args.command in ("cohort", "guards"):
+        summary = _compare(args)
     elif args.command == "verify":
         summary = experiment.verify(args.work, args.baseline)
     elif args.command == "explore":
