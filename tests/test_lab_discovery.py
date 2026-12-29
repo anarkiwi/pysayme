@@ -97,7 +97,7 @@ source = '''{source}'''
 """
     manifest.write_text(spec)
     run("extract", str(manifest))
-    run("lower")
+    run("lower", "--disable", "enumerate induction")
     run("diagnose", "--project", "sample")
     costs = tmp_path / "costs.json"
     costs.write_text(json.dumps({"enumerate induction": 4}))

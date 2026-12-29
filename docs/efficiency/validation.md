@@ -173,7 +173,7 @@ force a relative order between those two queries.
 
 ### Index arithmetic and held-out application loops
 
-The expanded public corpus contains 180 programs and 78 expectations,
+The initial index experiment used 180 programs and 78 expectations,
 including three reviewed PySayMe slice endpoints. A local run added seven
 source judgments from the other two pinned applications. All ten application
 judgments matched, including three affine memory judgments. The remaining
@@ -197,7 +197,7 @@ the arithmetic results.
 
 The [diagnosis workflow](lab.md#choosing-representation-work) used the same
 three pinned application snapshots and unit capability costs. Of 2,713
-distinct loops, 39 already had a projection. The public holdout alone had
+distinct loops, 39 already had a projection. The public holdout at that point had
 no eligible gains under the modeled extensions.
 
 | Capabilities | Estimated additional loops | Estimated total |
@@ -212,6 +212,41 @@ cases stay outside the optimization. The largest excluded group comprised
 597 direct iterations without a modeled induction role. Its size gives no
 estimate of how many would lower with iterator support.
 
-The first experiment to pursue is an index probe for the enumeration
-counter. Check it against independently labeled slice and subscript examples
-and compare the newly accepted IDs with the seven predicted witnesses.
+### Verifying index coverage
+
+The [verification command](lab.md#verifying-a-forecast) compared each
+configuration against the frozen pre-extension application forecast. It
+matched by program digest and loop operation ID.
+
+| Enabled index feature | Predicted gains | Observed gains | Covered loops |
+|---|---:|---:|---:|
+| Enumeration counter | 7 | 7 | 46 |
+| Positive-literal remainder | 1 | 1 | 40 |
+| Both | 9 | 9 | 48 |
+
+The remainder-only estimate came from the recorded requirements. The
+other two came from the cost frontier. All predicted IDs matched, and
+no previously accepted projection was lost. The nine new index probes
+also matched source-reviewed arithmetic counts with MLIR 19.1.1.
+These snapshots guided the choice of features. The result measures
+agreement on those inputs, with no estimate of generalization.
+
+The public corpus now has 183 programs and 81 expectations, including
+three held-out examples for the two extensions and their interaction.
+
+### Direct iteration
+
+Of 1,085 direct loops, 488 also had unsupported control-flow graphs.
+The remaining 597 had the following source and body evidence.
+
+| Source | Loops | Carried state | Reduction pattern | Unresolved call |
+|---|---:|---:|---:|---:|
+| Sequence | 232 | 49 | 22 | 205 |
+| Array | 21 | 10 | 3 | 19 |
+| Set | 1 | 0 | 0 | 1 |
+| Unknown | 343 | 59 | 31 | 313 |
+| Total | 597 | 118 | 56 | 538 |
+
+Tags overlap. The 56 reduction patterns include 25 with array or sequence
+evidence. Reviewing the calls and accumulator types in those examples
+would establish which are useful candidates for a reduction projection.

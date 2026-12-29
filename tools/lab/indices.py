@@ -64,9 +64,19 @@ def _check_operands(scope, term, index, bound):
                 raise ValueError("unknown index operand")
 
 
-def terms(scope, loop):
-    """Retain entire arithmetic components, never selected children of a failed term."""
+def _induction(scope, loop, enumeration):
     form = scope.iterations()[loop]
+    if (
+        enumeration
+        and form.kind == "enumerate"
+        and isinstance(loop.target, ast.Tuple)
+        and len(loop.target.elts) == 2
+        and all(isinstance(node, ast.Name) for node in loop.target.elts)
+    ):
+        index, item = form.targets
+        if index == item or _names(loop.iter.func) & scope.module_bindings:
+            raise ValueError("ambiguous enumeration")
+        return index
     if form.kind != "range" or not isinstance(loop.target, ast.Name):
         raise ValueError("not scalar range")
     func = loop.iter.func
@@ -74,10 +84,16 @@ def terms(scope, loop):
         raise ValueError("shadowed range")
     if isinstance(form.step, ast.Constant) and form.step.value == 0:
         raise ValueError("zero step")
+    return loop.target.id
+
+
+def terms(scope, loop, *, enumeration=True):
+    """Retain entire arithmetic components, never selected children of a failed term."""
+    index = _induction(scope, loop, enumeration)
     expressions = []
     for term, bound in _parts(scope, loop):
-        if isinstance(term, ast.BinOp) and loop.target.id in _names(term):
-            _check_operands(scope, term, loop.target.id, bound)
+        if isinstance(term, ast.BinOp) and index in _names(term):
+            _check_operands(scope, term, index, bound)
             expressions.append(term)
     if not expressions:
         raise ValueError("no index arithmetic in prefix")

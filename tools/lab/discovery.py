@@ -1,6 +1,6 @@
 """Group rejected projections by prerequisite set and retain source witnesses."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from . import frontier, store
 
@@ -13,7 +13,7 @@ def _candidate(item):
     )
 
 
-def diagnose(data, projects):
+def inventory(data, projects):
     rows = [*data["cases"].values(), *data["rejected"]]
     if set(projects) - {r["location"].split("/")[0] for r in rows}:
         raise ValueError("unknown project in holdout")
@@ -26,6 +26,8 @@ def diagnose(data, projects):
             key, {"location": row["location"], "accepted": [], "rejected": {}}
         )
         task = row["task"]
+        if "direct" in row:
+            loop["direct"] = row["direct"]
         if "reason" in row:
             if "needs" not in row or "barriers" not in row:
                 raise ValueError("missing structural evidence, rerun lower")
@@ -34,6 +36,11 @@ def diagnose(data, projects):
             }
         else:
             loop["accepted"].append(task)
+    return loops
+
+
+def diagnose(data, projects):
+    loops = inventory(data, projects)
     records = [
         {
             "task": task,
@@ -88,6 +95,47 @@ def recommend(diagnosis, costs):
     return {"costs": costs, "frontier": points}
 
 
+def _direct_lines(loops):
+    groups = defaultdict(list)
+    for loop in loops.values():
+        if "direct" in loop:
+            evidence = loop["direct"]
+            unsupported = "unsupported graph" in evidence["effects"]
+            groups[unsupported, evidence["source"]].append(loop)
+    if not groups:
+        return
+    yield "### Direct iteration"
+    yield ""
+    yield "Each loop has one source class. Body effects can overlap."
+    yield ""
+    for unsupported, title in (
+        (False, "Supported graphs"),
+        (True, "Unsupported graphs"),
+    ):
+        count = sum(
+            len(rows) for (blocked, _), rows in groups.items() if blocked == unsupported
+        )
+        if count:
+            yield f"#### {title} ({count})"
+            yield ""
+            for (blocked, source), rows in sorted(groups.items()):
+                if blocked == unsupported:
+                    yield _direct_group(source, rows)
+            yield ""
+
+
+def _direct_group(source, rows):
+    counts = Counter(
+        tag
+        for row in rows
+        for tag in row["direct"]["effects"]
+        if tag != "unsupported graph"
+    )
+    details = ", ".join(f"{tag} ({n})" for tag, n in sorted(counts.items()))
+    witness = min(row["location"] for row in rows)
+    return f"- {source} ({len(rows)}) — {details or 'no tagged effects'} — `{witness}`"
+
+
 def lines(data, plan):
     yield "## Representation opportunities"
     yield ""
@@ -126,6 +174,7 @@ def lines(data, plan):
             if task not in largest or group["uncovered"] > largest[task]["uncovered"]:
                 largest[task] = group
     yield ""
+    yield from _direct_lines(data["loops"])
     if not largest:
         return
     yield "### Largest excluded group per projection"

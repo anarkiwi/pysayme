@@ -1,6 +1,7 @@
 """Lab corpus lifecycle and replay across projection choices."""
 
 import ast
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import sys
 
 import pytest
 
-from tools.lab import corpus, pipeline, projections, store
+from tools.lab import corpus, experiment, pipeline, projections, store
 from tools.lab.__main__ import main
 
 pytest.importorskip("duckdb")
@@ -114,3 +115,57 @@ def test_zero_budget_reports_unsatisfied_objectives(tmp_path, monkeypatch):
     text = (tmp_path / "report.md").read_text()
     assert "empty pipeline" in text and "pointwise/inplace" in text
     assert "extract.py:176" in text and "shingle window" in text
+
+
+def test_frozen_replay(tmp_path, monkeypatch):
+    run = partial(_command, monkeypatch)
+    manifest = tmp_path / "cursor.toml"
+    spec = """[[case]]
+family="sample"
+name="window"
+split="holdout"
+expected={}
+source='''
+def f(xs, values):
+    for pos, entry in enumerate(xs):
+        use(values[pos % 5], entry)
+    for value in [1,2,3]:
+        consume(value)
+'''
+"""
+    manifest.write_text(spec)
+    baseline = tmp_path / "before"
+    run(tmp_path, "extract", manifest)
+    run(
+        tmp_path,
+        "lower",
+        "--output",
+        baseline,
+        "--disable",
+        "enumerate induction",
+        "--disable",
+        "integer remainder",
+    )
+    run(baseline, "diagnose")
+    run(baseline, "recommend")
+    with pytest.raises(ValueError, match="additional capabilities"):
+        run(baseline, "verify", "--baseline", baseline)
+    run(tmp_path, "lower")
+    run(tmp_path, "verify", "--baseline", baseline)
+    report = experiment.read(tmp_path, "verification")
+    assert report["source"] == "frontier"
+    assert len(report["gained"]) == 1
+    assert report["precision"] == report["recall"] == 1
+    run(tmp_path, "diagnose")
+    run(tmp_path, "recommend")
+    run(tmp_path, "report")
+    text = (tmp_path / "report.md").read_text()
+    assert "Observed gains — 1" in text and "sequence (1)" in text
+    run(tmp_path, "lower", "--disable", "enumerate induction")
+    run(tmp_path, "diagnose")
+    run(tmp_path, "recommend")
+    with pytest.raises(ValueError, match="stale verification"):
+        run(tmp_path, "report")
+    (baseline / "recommendations.json").write_text(json.dumps({"input": "changed"}))
+    with pytest.raises(ValueError, match="stale baseline"):
+        run(tmp_path, "verify", "--baseline", baseline)
