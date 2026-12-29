@@ -43,6 +43,25 @@ def _bits(xs: tuple[int, ...], word: int):
     return acc
 
 
+def _staged_bits(xs: tuple[int, ...], word: int):
+    acc = 0
+    for x in xs:
+        shifted = word >> x
+        mask = 3
+        selected = shifted & mask
+        acc ^= selected
+    return acc
+
+
+def _staged_mask(xs: list[int]):
+    acc = 1
+    for x in xs:
+        selected = x
+        selected = selected & 6
+        acc |= selected
+    return acc
+
+
 def _wrapper(xs, word):
     yield "func.func @main() -> i64 {"
     yield f"%n = arith.constant {len(xs)} : index"
@@ -80,6 +99,8 @@ def _run(command, source):
         (_xor, (3, 7, 3, -2), None),
         (_masked_or, [1, 12], None),
         (_intersection, (29, 11), None),
+        (_staged_mask, [2, 13], None),
+        (_staged_bits, (0, 3, 65), -10),
         (_bits, (), 8),
         (_bits, (0, 2, 2, 3), 13),
         (_bits, (64,), -2),

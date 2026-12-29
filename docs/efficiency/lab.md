@@ -327,3 +327,26 @@ IDs by acceptance or the first fold exclusion. The report gives one source
 witness for each group. A fold preserves iteration order and provides no
 evidence of parallel safety. Recreate baselines with the same projection
 inventory before running `verify`.
+
+### Multi-statement folds
+
+The [slicer](../../tools/lab/slicing.py) starts at each top-level reduction
+update and follows reaching definitions within the loop. It groups operations
+by top-level statement and retains all in-loop producers at joins. This is a
+local binding analysis. Calls, memory effects and control flow receive
+separate checks across the entire body.
+
+In `diagnosis.json`, each multi-statement candidate has a `slices` list.
+Each entry identifies its `update` and the selected `statements` by operation
+ID. Each `edges` pair points from a consumer to a producer. Join these IDs
+with the program ID in the loop key to look up the original operations.
+The `barriers` field records overlapping structural blockers. The fold
+exclusion reason also covers subsequent expression and type checks.
+
+Lowering substitutes local assignments in evaluation order. Reassigning a
+temporary preserves the earlier value at earlier uses. The resulting operand
+must satisfy the single-update fold contract. Outside the slice, only dead
+local copies and literal assignments may be omitted. The projection assumes
+no reflective access to local variables. Calls on either side of the slice,
+additional carried bindings, visible temporary outputs and unsupported
+statements prevent lowering.

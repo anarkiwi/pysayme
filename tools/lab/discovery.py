@@ -26,6 +26,8 @@ def inventory(data, projects):
             key, {"location": row["location"], "accepted": [], "rejected": {}}
         )
         task = row["task"]
+        if "slices" in row:
+            loop["slices"] = row["slices"]
         if "direct" in row:
             loop["direct"] = row["direct"]
         if "reason" in row:
@@ -204,6 +206,31 @@ def lines(data, plan):
     yield ""
 
 
+def _slice_lines(data, review):
+    rows = [
+        data["loops"][key]
+        for ids in review.values()
+        for key in ids
+        if "slices" in data["loops"][key]
+    ]
+    if not rows:
+        return
+    accepted = sum("fold" in row["accepted"] for row in rows)
+    updates = sum(len(row["slices"]) for row in rows)
+    yield "#### Multi-statement dependencies"
+    yield ""
+    yield f"Accepted {accepted}/{len(rows)} loops across {updates} candidate updates."
+    yield "Barrier counts overlap and count each loop once per barrier."
+    yield ""
+    groups = defaultdict(list)
+    for row in rows:
+        for reason in {b for item in row["slices"] for b in item["barriers"]}:
+            groups[reason].append(row["location"])
+    for reason, locations in sorted(groups.items()):
+        yield f"- {reason} ({len(locations)}) — `{min(locations)}`"
+    yield ""
+
+
 def _fold_lines(data):
     review = data.get("fold_review")
     if review:
@@ -213,3 +240,4 @@ def _fold_lines(data):
             witness = min(data["loops"][key]["location"] for key in ids)
             yield f"- {outcome} ({len(ids)}) — `{witness}`"
         yield ""
+        yield from _slice_lines(data, review)
