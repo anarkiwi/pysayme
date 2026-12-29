@@ -198,3 +198,50 @@ disabled separately. Memory models record whether their access expressions
 use a symbolic extent, displacement or non-unit coefficient. These facts
 identify frontend requirements of the current projections. They cannot
 establish that a particular implementation is uniquely necessary.
+
+## Choosing representation work
+
+After `extract` and `lower`, the following steps work without MLIR. With a
+completed `validate` run the report also includes pass evidence.
+
+```sh
+python -m tools.lab diagnose
+python -m tools.lab recommend
+python -m tools.lab report
+```
+
+Use repeated `--project NAME` options on `diagnose` to restrict the holdout
+population. This is design feedback from source structure. It does not use
+expected outcomes or change training. Keep a fresh validation set for any
+future rules developed from these examples.
+
+- `lower` records the actual rejection and inspects the available syntax
+  for additional prerequisites and barriers. These include range bounds,
+  integer operations, induction roles, bindings and memory accesses.
+  Unknown iterator roles stop inspection of the body. Unsupported subtrees
+  remain opaque. A barrier blocks the entire projection. Cases requiring
+  new integer evidence are also excluded, since operands can be arrays.
+- `diagnosis.json` identifies loops by program digest and operation ID.
+  DuckDB groups projections by task and exact sets of requirements and
+  barriers. Each group includes its size, the number of loops with no
+  successful projection, and a reproducible source location for review.
+- `recommendations.json` lists the additional loop IDs for each efficient
+  cost and coverage pair. Costs default to one per capability. Pass
+  `recommend --costs FILE` to supply a JSON object mapping candidate names
+  to positive integer costs. For example, `{"enumerate induction": 2}`
+  assigns two units to modeling the counter of a two-name enumeration.
+  Choose names from eligible groups in the selected population.
+
+The SciPy mixed-integer optimizer groups identical alternatives. Each
+projection needs every capability in its group. Any eligible projection
+can cover a loop. Already covered loops contribute zero gain. At each
+budget the solver maximizes distinct additional loops, then minimizes cost
+for that gain. The next budget is one unit below that minimum. This gives
+one solution per nondominated pair and permits different choices at higher
+budgets. The report counts gains from the same baseline at every point.
+
+The optimum is conditional on the modeled requirements. Review witnesses
+and add independent labels before implementing an extension. Rerun lowering
+on the same facts to compare predicted IDs with actual newly accepted loops.
+Keep local application artifacts private, including the source locations in
+these reports.

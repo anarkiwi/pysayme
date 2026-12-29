@@ -44,6 +44,8 @@ jobs:
           source .venv/bin/activate
           python -m tools.lab extract tools/lab/corpus.toml
           python -m tools.lab lower
+          python -m tools.lab diagnose
+          python -m tools.lab recommend
           python -m tools.lab --opt docker explore
           python -m tools.lab minimize
           python -m tools.lab --opt docker validate
@@ -53,7 +55,7 @@ jobs:
           source .venv/bin/activate
           result=0
           python -m tools.lab report || result=$?
-          cp build/lab/{graphs,plans,validation}.json build/lab/report.md build/analysis/
+          cp build/lab/{graphs,plans,validation,diagnosis,recommendations}.json build/lab/report.md build/analysis/
           cat build/lab/report.md >> "$GITHUB_STEP_SUMMARY"
           exit "$result"
       - uses: actions/upload-artifact@v7

@@ -4,7 +4,7 @@ from collections import Counter
 from hashlib import sha256
 import json
 
-from . import pipeline, projections, search
+from . import discovery, pipeline, projections, search
 
 
 def read(work, name):
@@ -174,7 +174,60 @@ def _judgments(holdout, results):
             yield case, "excluded — " + case["reason"]
 
 
+def diagnose(work, projects):
+    holdout = read(work, "holdout")
+    data = discovery.diagnose(holdout, projects)
+    _save(work, "diagnosis", {"input": _id(holdout), **data})
+    return {
+        "loops": len(data["loops"]),
+        "covered": data["covered"],
+        "clusters": len(data["clusters"]),
+    }
+
+
+def _diagnosis(work, holdout):
+    data = read(work, "diagnosis")
+    if data["input"] != _id(holdout):
+        raise ValueError("stale diagnosis, rerun diagnose")
+    return data
+
+
+def recommend(work, costs):
+    data = _diagnosis(work, read(work, "holdout"))
+    plan = discovery.recommend(data, costs)
+    _save(work, "recommendations", {"input": _id(data), **plan})
+    return {
+        "frontier": [
+            {k: v for k, v in point.items() if k != "loops"}
+            for point in plan["frontier"]
+        ]
+    }
+
+
+def _opportunities(work, holdout):
+    if (work / "recommendations.json").exists():
+        data = _diagnosis(work, holdout)
+        plan = read(work, "recommendations")
+        if plan["input"] != _id(data):
+            raise ValueError("stale recommendations, rerun recommend")
+        yield from discovery.lines(data, plan)
+
+
+def _write_report(work, lines, failures):
+    path = work / "report.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"report": str(path), "failures": failures}
+
+
 def report(work):
+    opportunities = list(_opportunities(work, read(work, "holdout")))
+    if opportunities and not (work / "validation.json").exists():
+        return _write_report(work, ["# Compiler experiment", "", *opportunities], [])
+    lines, failures = _validation_lines(work)
+    return _write_report(work, lines + opportunities, failures)
+
+
+def _validation_lines(work):
     train, holdout, graphs, plans, validation = (
         read(work, name)
         for name in ("train", "holdout", "graphs", "plans", "validation")
@@ -239,6 +292,4 @@ def report(work):
         lines.extend(
             ["## Failed expectations", "", *("- " + s for s in validation["failures"])]
         )
-    path = work / "report.md"
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {"report": str(path), "failures": validation["failures"]}
+    return lines, validation["failures"]

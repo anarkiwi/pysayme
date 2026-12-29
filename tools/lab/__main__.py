@@ -16,6 +16,10 @@ def main():
     actions = parser.add_subparsers(dest="command", required=True)
     actions.add_parser("extract").add_argument("manifest", type=Path)
     actions.add_parser("lower")
+    actions.add_parser("diagnose").add_argument(
+        "--project", action="append", default=[]
+    )
+    actions.add_parser("recommend").add_argument("--costs", type=Path)
     trial = actions.add_parser("trial")
     trial.add_argument("task", choices=projections.KINDS)
     trial.add_argument("passes", nargs="*")
@@ -37,9 +41,11 @@ def main():
             summary[split] = {k: len(data[k]) for k in ("cases", "checks", "rejected")}
     elif args.command == "explore":
         summary = experiment.explore(args.work, args.depth, args.opt)
-    elif args.command == "minimize":
+    elif args.command == "diagnose":
+        summary = experiment.diagnose(args.work, args.project)
+    elif args.command in ("minimize", "recommend"):
         costs = json.loads(args.costs.read_text(encoding="utf-8")) if args.costs else {}
-        summary = experiment.minimize(args.work, costs)
+        summary = getattr(experiment, args.command)(args.work, costs)
     elif args.command == "validate":
         summary = experiment.validate(args.work, args.opt)
     elif args.command == "report":
