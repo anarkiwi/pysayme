@@ -55,7 +55,10 @@ jq -r '.loops[] | select(.review | length > 0) |
 - `vectorizer` records the loop matcher outcome before confidence filtering
   and deduplication. Expression-only findings are outside this count.
 - `cfg` separates missing headers, unreachable loops and unsupported syntax
-  inside or outside the loop. Outside syntax can still affect incoming state.
+  inside or outside the loop. `regional` marks reachable headers with
+  complete loop syntax in an incomplete scope. The usable loop flow total
+  combines these with supported loops. Regional reads, writes and carried
+  values leave scope-wide origins and projection eligibility conservative.
 - `memory`, `sites`, `scalar_hints` and `origins` retain evidence from the
   shared scope. Join site IDs to `operations.parquet`. An unresolved call
   here means the production container analysis did not classify the call.
@@ -63,7 +66,9 @@ jq -r '.loops[] | select(.review | length > 0) |
 - `review` compares parallel or concurrent advice with dependence and
   control-flow evidence. The advisor assumes pure callees. An unknown
   dependency indicates uncertainty. A carried value or shared write
-  deserves inspection, including whether a collection can be privatized.
+  deserves inspection. The advisor's `parallel_check` blocks known carried
+  values and shared writes except for append outputs without detected reuse.
+  Collection advice requires private results and an ordered merge.
   Flags can overlap and never suppress or change production advice.
 
 ## Structural coverage

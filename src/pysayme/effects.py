@@ -5,6 +5,8 @@ from collections import defaultdict, deque
 from typing import NamedTuple
 
 from . import containers
+from .dataflow import _postorder
+from .passes import analysis
 from .vecexpr import _own
 
 _CONTROL = (
@@ -28,6 +30,8 @@ class Effects(NamedTuple):
     A root of '?' denotes an indirect expression. Different roots may alias.
     Calls retain their spelling separately from resolved effects. Mutations
     include possible in-place operators, method receivers and call arguments.
+    Regional facts describe a loop within an incomplete scope, conditional on
+    reaching the header. The scope blockers still apply to alias analysis.
     """
 
     reads: frozenset[str]
@@ -43,6 +47,7 @@ class Effects(NamedTuple):
     may_raise: bool
     containers: containers.ContainerEffects
     unsupported: frozenset[str]
+    regional: bool = False
 
     @property
     def dependency(self):
@@ -158,6 +163,14 @@ def _syntax(scope, loop):
     yield resolved
 
 
+@analysis
+def _partial_graph(scope):
+    """Index opaque sites and structural reachability without global dataflow."""
+    graph = scope.graph()
+    opaque = frozenset(block.node for block in graph.blocks if block.kind == "opaque")
+    return opaque, frozenset(_postorder(graph.entry, graph.succ))
+
+
 def summarize(scope, loop: ast.For | ast.While) -> Effects:
     """Report partial syntax even when graph facts are unavailable."""
     graph = scope.graph()
@@ -166,17 +179,26 @@ def summarize(scope, loop: ast.For | ast.While) -> Effects:
     reads, writes = set(), set()
     carried = frozenset()
     unsupported = graph.unsupported
+    region = graph.loops.get(loop)
+    regional = False
     if graph.complete:
-        region = graph.loops[loop]
         reachable = scope.flow().reachable
         if region.header not in reachable:
             unsupported = frozenset({"unreachable"})
-        else:
-            for index in region.blocks:
-                if index in reachable:
-                    reads.update(graph.blocks[index].reads)
-                    writes.update(graph.blocks[index].writes)
-            carried = _carried(graph, region, reachable)
+    elif region is not None:
+        opaque, reachable = _partial_graph(scope)
+        regional = region.header in reachable and opaque.isdisjoint(ast.walk(loop))
+    if regional or not unsupported:
+        for index in region.blocks:
+            if index in reachable:
+                reads.update(graph.blocks[index].reads)
+                writes.update(graph.blocks[index].writes)
+        carried = _carried(graph, region, reachable)
     return Effects(
-        frozenset(reads), frozenset(writes), carried, *_syntax(scope, loop), unsupported
+        frozenset(reads),
+        frozenset(writes),
+        carried,
+        *_syntax(scope, loop),
+        unsupported,
+        regional,
     )

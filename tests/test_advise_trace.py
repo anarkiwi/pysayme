@@ -78,3 +78,46 @@ def test_profile_filter():
     (record,) = _trace("def f(xs):\n    for x in xs: print(x)", profile)
     assert not record["findings"]
     assert record["reason"] == "unprofiled"
+
+
+@pytest.mark.parametrize(
+    "setup, iterable, statement, reason",
+    [
+        ("total = 0", "xs", "total += work(y)", "loop-carried dependence"),
+        ("fn = lambda y: y", "xs", "total += fn(y)", "loop-carried dependence"),
+        ("out = {}", "xs", "out[x] = work(y)", "shared write"),
+        ("out = []", "iter(out)", "out.append(work(y))", "reused collection output"),
+    ],
+)
+def test_parallel_blocker(setup, iterable, statement, reason):
+    source = f"""
+def f(xs, total):
+    {setup}
+    for x in {iterable}:
+        for y in x:
+            {statement}
+"""
+    outer, _ = _trace(source)
+    assert outer["parallel_check"] == outer["reason"] == reason
+    assert not outer["findings"]
+
+
+@pytest.mark.parametrize(
+    "call,kind", [("work(y)", "PARALLEL"), ("requests.get(y)", "CONCURRENT")]
+)
+def test_ordered_collection(call, kind):
+    source = f"""
+import requests
+def f(xs):
+    out = []
+    for x in xs:
+        for y in x:
+            out.append({call})
+    return out
+"""
+    finding = next(
+        a for a in advise.scan(source, "audit.py", Config()) if a.kind == kind
+    )
+    assert "private results" in finding.action
+    assert "merge in input order" in finding.action
+    assert "no shared writes" not in finding.why
