@@ -4,7 +4,7 @@ from collections import Counter
 
 from pysayme import Config, advise, vectorize
 from tools.affine_model import extract
-from . import indices, scalar, store
+from . import indices, requirements, scalar, store
 
 KINDS = ("scalar", "affine", "index")
 
@@ -119,5 +119,13 @@ def project(directory, split):
                         "requires": list(_requires(scope, loop, name, task)),
                     }
                 else:
-                    rejected.append({**case, "reason": reason})
+                    needs, barriers = requirements.analyze(scope, loop, task, reason)
+                    rejected.append(
+                        {
+                            **case,
+                            "reason": reason,
+                            "needs": sorted(needs),
+                            "barriers": sorted(barriers),
+                        }
+                    )
     return {"split": split, "cases": cases, "rejected": rejected, "checks": checks}

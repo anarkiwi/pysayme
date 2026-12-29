@@ -192,3 +192,26 @@ Both orders matched, so this evidence supports simplifying and sharing
 index expressions without imposing an order. The memory projection still
 covers only three loops. No production parallelization rule follows from
 the arithmetic results.
+
+### Representation opportunities
+
+The [diagnosis workflow](lab.md#choosing-representation-work) used the same
+three pinned application snapshots and unit capability costs. Of 2,713
+distinct loops, 39 already had a projection. The public holdout alone had
+no eligible gains under the modeled extensions.
+
+| Capabilities | Estimated additional loops | Estimated total |
+|---|---:|---:|
+| Counter of a two-name enumeration | 7 | 46 |
+| Enumeration counter and integer remainder | 9 | 48 |
+
+Seven index probes needed the counter alone, one needed remainder alone
+and one needed both. Five other projections required integer evidence.
+Source review identified an array-valued operand in this group, so these
+cases stay outside the optimization. The largest excluded group comprised
+597 direct iterations without a modeled induction role. Its size gives no
+estimate of how many would lower with iterator support.
+
+The first experiment to pursue is an index probe for the enumeration
+counter. Check it against independently labeled slice and subscript examples
+and compare the newly accepted IDs with the seven predicted witnesses.
