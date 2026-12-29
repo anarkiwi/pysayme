@@ -4,6 +4,13 @@
 with detailed tracing for its ranked function. Use `--no-focus` to skip reruns.
 `--focus-timeout SECONDS` bounds each rerun independently.
 
+For functions that import expensive dependencies on demand, use
+`pysayme peak --preload matplotlib.pyplot -- tests`. Repeat `--preload MODULE`
+for each dependency. The survey runs unchanged. Each focus process imports
+the requested modules before tracing, so their setup allocations stay out
+of the focused measurement. Import time counts toward the rerun timeout.
+Preloading can change initialization order and module state.
+
 ## Reading partial results
 
 Deep tracing starts when the target function first runs in the CLI rerun.
@@ -14,9 +21,10 @@ finishes, focus saves the best completed call. Each checkpoint replaces
 the previous file atomically in the CLI's temporary directory.
 
 If a rerun times out, the report labels checkpoint details **partial focus**.
-A sample gives the traced growth and the line where it was observed.
+A sample gives the traced growth and the nearest project call site.
 An allocation may have occurred elsewhere. A completed call includes the
-usual live allocation and C peak details. A later call could have used more
+usual live allocation and C peak details. The untracked RSS estimate can
+include memory used by PySayMe and the Python runtime. A later call could have used more
 memory. If the timeout arrives before any sample, the survey row stands alone.
 
 ## Startup and normal work

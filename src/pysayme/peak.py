@@ -1,13 +1,7 @@
 """Survey and focus of project calls with tracemalloc (docs/efficiency/focus.md).
 
-Survey tracks nested peaks on the main thread. Each entry resets the peak and
-charges the caller for its allocations so far. Each return folds the callee's
-peak back into the caller's. The facts include array argument and result bytes,
-startup context, and the highest nested call. Policy ranks those facts.
-
-Focus watches a single function, retaining a geometrically sampled snapshot and
-the transient peaks of C calls. The CLI requests an atomic checkpoint during
-this rerun so a terminated process can still contribute observations.
+The survey ranks nested project calls by peak memory. Focus traces one
+function and checkpoints live allocations and transient C peaks.
 """
 
 from __future__ import annotations
@@ -16,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import importlib
 import json
 import linecache
 import os
@@ -48,6 +43,7 @@ _frame = sys._getframe  # pylint: disable=protected-access
 
 ENV = "PYSAYME_PEAK"
 FOCUS = ENV + "_FOCUS"
+PRELOAD = ENV + "_PRELOAD"
 #: The input size, in bytes, of the call the survey ranked: a focus prefers one that size.
 GIVEN = ENV + "_GIVEN"
 CHECKPOINT = ENV + "_CHECKPOINT"
@@ -63,6 +59,7 @@ LINES = 6
 #: C returns between RSS reads during a focus.
 RSS_INTERVAL = 256
 RSS_ABSENT = "absent"
+_IMPORT = "<frozen importlib."
 _MAIN = naming.MAIN
 #: Bound now: at interpreter exit a module's globals are cleared before its callbacks.
 _ident = threading.get_ident
@@ -546,10 +543,7 @@ class Focus(guard.Traced):
             and not self.pools
             and max(current, self.peak) >= self.checkpoint_at
         ):
-            frame = _frame(2)
-            while frame.f_code.co_filename == __file__ and frame.f_back:
-                frame = frame.f_back
-            sample = self.names.line(frame.f_code.co_filename, frame.f_lineno)
+            sample = self.names.project_line(_frame(2), self.code)
             excess = max(current, self.peak) - self.entry
             self._save(
                 {"func": self.func, "excess": excess,
@@ -710,7 +704,11 @@ class Focus(guard.Traced):
             parent[4] = max(parent[4], transient, nested)
         # A C call (a dispatcher, a class) whose peak a call inside it mostly reached is
         # charged to that inner call, the line that allocated.
-        if transient >= self.min_bytes and nested < NESTED * transient:
+        if (
+            transient >= self.min_bytes
+            and nested < NESTED * transient
+            and not filename.startswith(_IMPORT)
+        ):
             name = arraylike.static(function, "__qualname__") or type(function).__name__
             key = (self.names.line(filename, lineno), name)
             self.c_peaks[key] = max(self.c_peaks.get(key, 0), transient)
@@ -882,6 +880,8 @@ def _watch(min_bytes: int):
     """The survey, or with `FOCUS` set a focus (`GIVEN`: the input size)."""
     focus, given = os.environ.get(FOCUS), os.environ.get(GIVEN)
     if focus:
+        for module in json.loads(os.environ.get(PRELOAD, "[]")):
+            importlib.import_module(module)
         return Focus(
             focus,
             given=int(given) if given else None,
@@ -898,9 +898,6 @@ def pytest_configure(config):
 
 
 backend.follow(churn.BACKEND, lambda spec: Survey(spec["floor"]), Survey)
-
-
-# -- judging ---------------------------------------------------------------------------------
 
 
 #: The records of a focus's output (`churn.read_records`).
@@ -933,7 +930,7 @@ def _focus_lines(focus: dict) -> list[str]:
     if focus.get("touched"):
         out.append(f"    focus test touched tracemalloc: {', '.join(focus['touched'])}")
     for place, deep, size in focus["live"]:
-        via = f" -> {deep}" if deep else ""
+        via = f" -> {deep}" if deep and not deep.startswith(_IMPORT) else ""
         out.append(f"    live at the peak: {place}{via}: {mb(size)}")
     for line, name, size in focus["c_peaks"]:
         out.append(f"    peak inside {name}, called at {line}: +{mb(size)}")
@@ -943,9 +940,10 @@ def _focus_lines(focus: dict) -> list[str]:
     gap = focus.get("untracked", RSS_ABSENT)
     if gap != RSS_ABSENT and gap:
         place = focus.get("untracked_at")
-        via = f" near {place}" if place else ""
+        via = f" near {place}" if place and not place.startswith(_IMPORT) else ""
         out.append(
             f"    RSS beyond tracemalloc (untracked estimate): about {mb(gap)}{via}"
+            " (can include PySayMe and runtime overhead)"
         )
     elif gap == 0 and not focus.get("rss_sampled"):
         out.append("    RSS beyond tracemalloc (untracked estimate): no positive gap")

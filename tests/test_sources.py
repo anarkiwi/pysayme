@@ -101,13 +101,13 @@ def test_dist_index_cache(cache, monkeypatch):
 
 @pytest.mark.usefixtures("site")
 def test_dist_index_uncached(cache, tmp_path, monkeypatch):
-    assert sources.dist_index("fakelib", cache=False)[0]
+    assert sources.dist_index("fakelib", cache=False, introspect=False)[0]
     assert not cache.exists()
     blocker = tmp_path / "blocker"
     blocker.write_text("")
     monkeypatch.setenv("PYSAYME_CACHE", str(blocker / "sub"))
     with pytest.warns(UserWarning, match="cannot cache"):
-        assert sources.dist_index("fakelib")[0]
+        assert sources.dist_index("fakelib", introspect=False)[0]
     assert sources.dist_index("no-such-dist-pysayme") is None
 
 

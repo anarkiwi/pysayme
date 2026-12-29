@@ -42,7 +42,10 @@ import tempfile
 import threading
 import time
 import types
-from collections import defaultdict
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from itertools import batched
 from operator import itemgetter
 from pathlib import Path
 
@@ -58,6 +61,7 @@ _REPLAY = "PYSAYME_PROBE_REPLAY"
 ENV = "PYSAYME_PROBES"
 BACKEND = "probes"
 VOID_ONLY = ENV + "_VOID_ONLY"
+JOBS = ENV + "_JOBS"
 #: Smallest array, in bytes, probed.
 MIN_BYTES = policy.PROBES_MIN_BYTES
 #: Arrays probed in one test (the largest first), and tests each array is probed in.
@@ -355,11 +359,11 @@ class Watch(trace.Tool):
             for at, one in _hosted(value):
                 if at == index and _own(frame, code, one) and perturb(one, probe):
                     applied += 1
-            with self.lock:
-                self.applied += applied
-            return
-        result = digest(value)
+            result = (None, None, False)
+        else:
+            result = digest(value)
         with self.lock:
+            self.applied += applied
             worker = self.workers.setdefault(
                 threading.current_thread(), len(self.workers)
             )
@@ -507,6 +511,13 @@ class _Inconclusive(Exception):
     """A replay could not produce a verdict."""
 
 
+class _Died(_Inconclusive):
+    """A lost replay invalidates all probes of its test."""
+
+    def __init__(self):
+        super().__init__("died")
+
+
 class Replay:  # pylint: disable=too-few-public-methods
     """A fresh pytest session observing just the requested test."""
 
@@ -607,9 +618,9 @@ def _fork(item, target, min_bytes, directory):
     return b"".join(chunks) if status == 0 else None
 
 
-def run(item, target=None, min_bytes=MIN_BYTES):
+def run(item, target=None, min_bytes=MIN_BYTES, *, fresh=False):
     """Observe one isolated run of a test, returning None if it died."""
-    execute = _fork if _can_fork() else _fresh
+    execute = _fresh if fresh or not _can_fork() else _fork
     with tempfile.TemporaryDirectory() as directory:
         payload = execute(item, target, min_bytes, Path(directory))
     if not payload:
@@ -651,15 +662,40 @@ def unstable(one, two):
     return changed
 
 
-def compare(base, got, func, left_out) -> tuple[bool, bool]:
-    """Whether full and decision digests agree in each thread's return order."""
-    if got is None or base["outcome"] != got["outcome"]:
+def _regrouped(base, got, left_out=()):
+    """Did the same worker calls get split among threads differently?"""
+
+    def groups(result):
+        workers = defaultdict(list)
+        for row in result["prints"]:
+            if len(row) > 4 and row[4] and row[0] not in left_out:
+                workers[row[4]].append(row[0])
+        return sorted(sorted(group) for group in workers.values())
+
+    left, right = groups(base), groups(got)
+    return left != right and Counter(
+        name for group in left for name in group
+    ) == Counter(name for group in right for name in group)
+
+
+def compare(base, got, func, left_out) -> tuple[bool, bool] | None:
+    """Full and decision agreement, or None when worker scheduling obscures it."""
+    if got is None:
+        return False, False
+    if base.get("files", {}) is None or got.get("files", {}) is None:
+        raise _Inconclusive("file_write")
+    if base["outcome"] != got["outcome"] or base.get("files", {}) != got.get(
+        "files", {}
+    ):
         return False, False
     left = left_out | {func}
-    return tuple(
+    if _regrouped(base, got):
+        return None
+    result = tuple(
         _sequences(base, left, field) == _sequences(got, left, field)
         for field in (1, 2)
     )
+    return None if not all(result) and _regrouped(base, got, left) else result
 
 
 def _not_passed(outcome) -> str:
@@ -677,34 +713,55 @@ class Prober:
         per_func=PER_FUNC,
         *,
         void_only=False,
+        jobs=1,
     ):
         self.void_only = void_only
         self.min_bytes = min_bytes
         self.per_test, self.per_func = per_test, per_func
         self.counts: dict = defaultdict(int)
         self.rows: list = []
-        self.run = run
+        self.jobs = jobs
+        self.run = partial(run, fresh=True) if jobs > 1 else run
 
     def _run(self, item, target=None):
         result = self.run(item, target, self.min_bytes)
         if result is None:
-            raise _Inconclusive("died")
+            raise _Died()
         return result
 
-    def _unread(self, item, target, where, base, left_out):
-        """Whether every fill of `where` in the target's returns left the run as observed
-        (the fills after the first only while it holds); None if none could be applied.
-        """
-        func, at = target
-        fills = FILLS[:1] if base["candidates"][target]["dtype"][1:] == "b1" else FILLS
-        for fill in fills:
-            got = self._run(item, (func, at, f"{where}@{fill}"))
-            if base.get("files") != got.get("files"):
-                raise _Inconclusive("file_write")
+    def _variant(self, item, base, left_out, target):
+        for _ in range(2):
+            got = self._run(item, target)
             if not got["applied"]:
                 return None
-            if not compare(base, got, func, left_out)[0]:
-                return False
+            same = compare(base, got, target[0], left_out)
+            if same is not None:
+                full, decisions = same
+                return decisions if target[2] == "round" else full
+        raise _Inconclusive("unstable")
+
+    @staticmethod
+    def _batch(function, targets, jobs):
+        """Return results in input order. A lost replay invalidates the entire test."""
+        if jobs == 1 or len(targets) < 2:
+            return list(map(function, targets))
+        with ThreadPoolExecutor(max_workers=min(jobs, len(targets))) as pool:
+            pending = [pool.submit(function, change) for change in targets]
+        for future in pending:
+            if isinstance(future.exception(), _Died):
+                future.result()
+        return [future.result() for future in pending]
+
+    def _unread(self, item, target, where, base, left_out):
+        """Parallelize whole-array fills, then independent halves with serial fills."""
+        fills = FILLS[:1] if base["candidates"][target]["dtype"][1:] == "b1" else FILLS
+        variant = partial(self._variant, item, base, left_out)
+        jobs = min(self.jobs, len(fills)) if where == "void" else 1
+        for batch in batched(fills, jobs):
+            targets = [(*target, f"{where}@{fill}") for fill in batch]
+            for same in self._batch(variant, targets, jobs):
+                if not same:
+                    return same
         return True
 
     def probe(self, item) -> None:
@@ -715,6 +772,22 @@ class Prober:
             self.rows.append(
                 {"kind": "probe_skip", "test": item.nodeid, "why": str(exc)}
             )
+
+    def _baseline(self, item, base):
+        for _ in range(2):
+            again = self._run(item)
+            if (
+                base.get("files", {}) is None
+                or base.get("files", {}) != again.get("files", {})
+                or base["outcome"] != again["outcome"]
+            ):
+                break
+            if not _regrouped(base, again):
+                changed = unstable(base, again)
+                if changed is not None:
+                    return changed
+                break
+        raise _Inconclusive("unstable")
 
     def _probe(self, item):
         base = self._run(item)
@@ -732,15 +805,7 @@ class Prober:
         )[: self.per_test]
         if not chosen:
             return
-        again = self._run(item)
-        left_out = unstable(base, again)
-        if left_out is None:
-            self.rows.append(
-                {"kind": "probe_skip", "test": item.nodeid, "why": "unstable"}
-            )
-            return
-        if base.get("files", {}) is None or base.get("files") != again.get("files"):
-            raise _Inconclusive("unstable")
+        left_out = self._baseline(item, base)
         rows = []
         completed = []
         for key, got in chosen:
@@ -748,9 +813,9 @@ class Prober:
             try:
                 rows.append(self._array(item, base, left_out, func, at, got))
                 completed.append(key)
+            except _Died:
+                raise
             except _Inconclusive as exc:
-                if str(exc) != "file_write":
-                    raise
                 rows.append(
                     {
                         "kind": "probe_skip",
@@ -784,18 +849,24 @@ class Prober:
         record["void"] = void
         if void or self.void_only:
             return record
-        for axis in range(min(got["ndim"], AXES)):
-            for half in ("lo", "hi"):
-                name = f"{axis}:{half}"
-                one = self._unread(item, (func, at), f"half:{name}", base, left_out)
-                if one is not None:
-                    record["halves"][name] = one
+
+        def region(name):
+            if name == "round":
+                return self._variant(item, base, left_out, (func, at, name))
+            return self._unread(item, (func, at), f"half:{name}", base, left_out)
+
+        names = [
+            f"{axis}:{half}"
+            for axis in range(min(got["ndim"], AXES))
+            for half in ("lo", "hi")
+        ]
         if got["dtype"][1:] in ("f8", "c16"):
-            rounded = self._run(item, (func, at, "round"))
-            if base.get("files") != rounded.get("files"):
-                raise _Inconclusive("file_write")
-            if rounded["applied"]:
-                record["round"] = compare(base, rounded, func, left_out)[1]
+            names.append("round")
+        for name, same in zip(names, self._batch(region, names, self.jobs)):
+            if name == "round":
+                record["round"] = same
+            elif same is not None:
+                record["halves"][name] = same
         return record
 
     def records(self) -> list[dict]:
@@ -811,7 +882,11 @@ class Plugin:
 
     def __init__(self, path, min_bytes=MIN_BYTES):
         self.path = path
-        self.prober = Prober(min_bytes, void_only=os.environ.get(VOID_ONLY) == "1")
+        self.prober = Prober(
+            min_bytes,
+            void_only=os.environ.get(VOID_ONLY) == "1",
+            jobs=int(os.environ.get(JOBS, "1")),
+        )
         self.count = 0
 
     @pytest.hookimpl(tryfirst=True)

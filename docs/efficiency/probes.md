@@ -14,6 +14,15 @@ For an unused-array check, add `--void-only` before `--`. This keeps the
 whole-array checks and skips half-array and precision replays. The facts
 header lists only `void` as measured.
 
+To overlap isolated replays, add `--probe-jobs 4` before `--`. The default
+is one. With multiple jobs, each pytest worker uses fresh interpreters and
+runs up to that many whole-array fills concurrently, including in
+`--void-only` mode. There are four distinct fills at most. Half-array
+and precision checks can run concurrently with one another. Each half
+stops at its first observed change. Extra jobs can increase memory use and run
+fills that serial probing would have skipped. Use this option only when
+simultaneous runs can safely share the project and any external resources.
+
 ## Selecting the child
 
 On macOS, PySayMe starts a fresh interpreter for each replay. Linux can fork
@@ -34,21 +43,25 @@ collection state and runs PyTorch on one thread if PyTorch was imported.
 Two observations establish the baseline when there are candidate arrays.
 PySayMe keeps the order of returns within each thread. It compares the main
 thread separately and matches worker sequences regardless of worker ID or
-completion order. A change in how a pool distributes work can still change
-these sequences. Functions whose values vary between observations are left
-out of comparisons.
+completion order. When the same calls are split differently between workers,
+PySayMe retries that observation or changed run once. Persistent regrouping
+makes the test or affected array inconclusive. Functions whose values vary
+between observations are left out of digest comparisons.
 
 Each child gets a private directory for pytest temporary fixtures and Python's
 default temporary files. The parent removes it even if the child dies. PySayMe
 compares the relative paths and contents of audited temporary outputs that
-remain at teardown. Deleted files and intermediate writes are unobserved.
+remain at teardown. If the two observations agree and changing an array
+changes these files, the probe records a difference (`void: false` for a
+whole-array change). Deleted files and intermediate writes are unobserved.
 
 A `probe_skip` record gives the reason a test or array has no verdict.
 An array-specific skip names its `func` and `index`.
 
 - `failed` or `skipped` means the first observation did not pass.
-- `unstable` means the observations disagreed on the outcome, return sequences or temporary outputs.
-- `file_write` means a replay changed temporary outputs or attempted a blocked
+- `unstable` means persistent worker regrouping or baseline disagreement on
+  the outcome, return sequences or temporary outputs.
+- `file_write` means a replay had unreadable outputs or attempted a blocked
   write. PySayMe blocks audited opens for writing outside the private directory
   and direct writes to unrecognized file handles or descriptors above 2.
   A blocked baseline skips the test. A write specific to a changed array skips

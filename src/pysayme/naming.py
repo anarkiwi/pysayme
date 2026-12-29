@@ -113,6 +113,17 @@ class Names:
             return ""
         return self.function(code)
 
+    def project_line(self, frame, boundary):
+        """Nearest project caller inside the focused invocation."""
+        while frame is not None:
+            code = frame.f_code
+            if code is boundary or (
+                code.co_name != "<module>" and self.project(code.co_filename)
+            ):
+                return self.line(code.co_filename, frame.f_lineno)
+            frame = frame.f_back
+        return None
+
     def line(self, filename: str, lineno: int) -> str:
         """``path:lineno``: the project's path, else the `dependency`'s."""
         rel = self.project(filename)

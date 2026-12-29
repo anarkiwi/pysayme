@@ -4,12 +4,15 @@ import functools
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
 from pysayme import retention
 from pysayme.cli import main
+from pysayme.retention import _blocks
 
 
 def test_retention_distinct_keys():
@@ -90,3 +93,72 @@ def test_retention_plateau(tmp_path, monkeypatch, capsys):
     assert "bounded_arrays.py:4" not in growing
     held = plateau.split("bounded_arrays.py:4: ")[1].split(" bytes still held")[0]
     assert int(held.replace(",", "")) >= 8 * 65536
+
+
+def test_worker_dependency_attribution(tmp_path, monkeypatch):
+    (tmp_path / "worker_bytes.py").write_text(
+        "from base64 import b64decode\n"
+        "def decode(): return b64decode(b'AAAA' * 32768)\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    decode = import_module("worker_bytes").decode
+    held = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def keep(_):
+            held.append(pool.submit(decode).result())
+
+        rows = retention.growth(keep, 3, 65536, progress=False)
+    assert any(
+        site.filename == decode.__code__.co_filename
+        and site.lineno == 2
+        and end - start >= 2 * 98304
+        for site, start, end in rows
+    )
+
+
+def test_retention_net_only(tmp_path, monkeypatch, capsys):
+    for name in ("first_dep", "second_dep"):
+        (tmp_path / f"{name}.py").write_text(
+            "import tracemalloc\ntraced = tracemalloc.is_tracing()\n"
+        )
+    (tmp_path / "net_growth.py").write_text(
+        "held = []\ndef keep(i):\n"
+        "    import first_dep, second_dep\n"
+        "    assert not first_dep.traced and not second_dep.traced\n"
+        "    held.append(bytearray(65536))\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with patch.object(
+        tracemalloc, "take_snapshot", wraps=tracemalloc.take_snapshot
+    ) as sample:
+        assert (
+            main(
+                [
+                    "retention",
+                    "net_growth:keep",
+                    "--net-only",
+                    "--preload",
+                    "first_dep",
+                    "--preload",
+                    "second_dep",
+                    "--runs",
+                    "6",
+                ]
+            )
+            == 0
+        )
+    output = capsys.readouterr().out
+    assert sample.call_count == 2
+    assert len(import_module("net_growth").held) == 6
+    assert "first and last" in output and "net_growth.py:5" in output
+    assert "every call" not in output
+
+
+def test_portable_traceback_order():
+    stack = (("leaf.py", 7), ("caller.py", 22))
+    snapshot = tracemalloc.Snapshot([(0, 123, stack, 2)], 16)
+    public = SimpleNamespace(
+        traces=list(snapshot.traces), statistics=snapshot.statistics
+    )
+    assert list(_blocks(public)) == [(stack, 123)]
