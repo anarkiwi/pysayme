@@ -39,7 +39,7 @@ def closure(root, dependencies):
     return seen
 
 
-def _barriers(loop, effects, selected, root, acc, live):
+def _barriers(loop, effects, selected, root, acc, live, *, pure_calls):
     if any(isinstance(stmt, (ast.For, ast.While, ast.AsyncFor)) for stmt in loop.body):
         yield "nested loop"
     if (
@@ -57,7 +57,9 @@ def _barriers(loop, effects, selected, root, acc, live):
     for stmt in loop.body:
         if stmt is not root and acc in _names(stmt):
             yield "other accumulator access"
-        if any(isinstance(node, ast.Call) for node in ast.walk(stmt)):
+        if not pure_calls and any(
+            isinstance(node, ast.Call) for node in ast.walk(stmt)
+        ):
             yield "call in slice" if stmt in selected else "call outside slice"
 
 
@@ -97,7 +99,7 @@ def _inline(scope, loop, root, selected, candidate):
     return acc, op, rhs
 
 
-def update(scope, loop, record):
+def update(scope, loop, record, *, pure_calls=False):
     """Return the isolated update and collect source witnesses even on rejection."""
     effects = scope.effects(loop)
     roots = {s: r for s in loop.body if (r := reduction(s, effects.carried))}
@@ -109,7 +111,11 @@ def update(scope, loop, record):
     slices = {}
     for root, candidate in roots.items():
         selected = closure(root, dependencies)
-        barriers = set(_barriers(loop, effects, selected, root, candidate[0], live))
+        barriers = set(
+            _barriers(
+                loop, effects, selected, root, candidate[0], live, pure_calls=pure_calls
+            )
+        )
         if len(roots) > 1:
             barriers.add("multiple reductions")
         slices[root] = selected, sorted(barriers)

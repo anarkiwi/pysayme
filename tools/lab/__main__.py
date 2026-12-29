@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import audit, cohort, experiment, guarded, pipeline, projections, store
+from . import audit, ceiling, cohort, experiment, guarded, pipeline, projections, store
 
 
 def _arguments():
@@ -25,10 +25,11 @@ def _arguments():
     guards.add_argument("--number", type=int, default=0)
     actions.add_parser("cohort").add_argument("--baseline", required=True, type=Path)
     actions.add_parser("verify").add_argument("--baseline", required=True, type=Path)
-    for action in ("audit", "diagnose"):
-        actions.add_parser(action).add_argument(
-            "--project", action="append", default=[]
-        )
+    for action in ("audit", "diagnose", "ceiling"):
+        command = actions.add_parser(action)
+        command.add_argument("--project", action="append", default=[])
+        if action == "ceiling":
+            command.add_argument("--verify-ir", action="store_true")
     represent = actions.add_parser("represent")
     represent.add_argument("--project", action="append", default=[])
     represent.add_argument("--emit", action="store_true")
@@ -69,6 +70,15 @@ def _compare(args):
     return comparison["counts"]
 
 
+def _coverage(args):
+    if args.command == "ceiling":
+        return ceiling.run(
+            args.work, args.project, args.opt if args.verify_ir else None
+        )
+    run = audit.run if args.command == "audit" else experiment.diagnose
+    return run(args.work, args.project)
+
+
 def main():
     args = _arguments()
     directory = args.work / "facts"
@@ -86,9 +96,8 @@ def main():
         summary = experiment.verify(args.work, args.baseline)
     elif args.command == "explore":
         summary = experiment.explore(args.work, args.depth, args.opt)
-    elif args.command in ("audit", "diagnose"):
-        run = audit.run if args.command == "audit" else experiment.diagnose
-        summary = run(args.work, args.project)
+    elif args.command in ("audit", "diagnose", "ceiling"):
+        summary = _coverage(args)
     elif args.command in ("minimize", "recommend"):
         costs = json.loads(args.costs.read_text(encoding="utf-8")) if args.costs else {}
         summary = getattr(experiment, args.command)(args.work, costs)
