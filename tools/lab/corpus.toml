@@ -1,0 +1,135 @@
+[[snapshot]]
+project = "pysayme-fixtures"
+repo = "../.."
+revision = "b469e11a98a50f5972c1a79e93d41d560b1ff202"
+paths = ["tests/test_vectorize.py", "tests/test_advise.py"]
+fixtures = true
+split = "holdout"
+
+[[snapshot]]
+project = "application-samples"
+repo = "../.."
+revision = "b469e11a98a50f5972c1a79e93d41d560b1ff202"
+paths = ["tests/corpus"]
+split = "holdout"
+
+[[case]]
+family = "identities"
+name = "zero"
+split = "train"
+source = """
+def f(a, n):
+    for i in range(n):
+        a[i] = i + 0
+"""
+expected = { scalar = {inside = 0, total = 0} }
+
+[[case]]
+family = "invariants"
+name = "product"
+split = "train"
+source = """
+def f(a, n, x: int, y: int):
+    for i in range(n):
+        a[i] = x*y + i
+"""
+expected = { scalar = {inside = 1, total = 2} }
+
+[[case]]
+family = "reuse"
+name = "varying"
+split = "train"
+source = """
+def f(a, n, x: int):
+    for i in range(n):
+        a[i] = (i+x)*(i+x)
+"""
+expected = { scalar = {inside = 2, total = 2} }
+
+[[case]]
+family = "exposure"
+name = "cancellation"
+split = "train"
+source = """
+def f(a, n, x: int, y: int):
+    for i in range(n):
+        a[i] = ((i-i)+x)*y
+"""
+expected = { scalar = {inside = 0, total = 1} }
+
+[[case]]
+family = "exposure"
+name = "shared"
+split = "train"
+source = """
+def f(a, n, x: int, y: int):
+    for i in range(n):
+        a[i] = (x*1+y)*(x+y)
+"""
+expected = { scalar = {inside = 0, total = 2} }
+
+[[case]]
+family = "stencil"
+name = "recurrence"
+split = "train"
+source = """
+def f(a, n):
+    for i in range(1,n):
+        a[i] = a[i-1]
+"""
+expected = { affine = false }
+
+[[case]]
+family = "pointwise"
+name = "inplace"
+split = "train"
+source = """
+def f(a, n):
+    for i in range(n):
+        a[i] = a[i]+1
+"""
+expected = { affine = true }
+
+[[case]]
+family = "varying"
+name = "index"
+split = "holdout"
+source = """
+def f(a, n, x: int):
+    for i in range(n):
+        a[i] = x-i
+"""
+expected = { scalar = {inside = 1, total = 1} }
+
+[[case]]
+family = "composed"
+name = "combined"
+split = "holdout"
+source = """
+def f(a, n, x: int, y: int):
+    for i in range(n):
+        a[i] = (x-y)*(x-y) + (i*1)
+"""
+expected = { scalar = {inside = 1, total = 3} }
+
+[[case]]
+family = "parity"
+name = "alternating"
+split = "holdout"
+source = """
+def f(a, n):
+    for i in range(n):
+        a[2*i] = a[2*i+1]
+"""
+expected = { affine = true }
+
+[[case]]
+family = "constant"
+name = "overlap"
+split = "holdout"
+source = """
+def f(a, n):
+    for i in range(n):
+        a[0] = i
+"""
+expected = { affine = false }

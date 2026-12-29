@@ -17,6 +17,7 @@ belong in CI and which to run by hand.
 - [Type inference comparison](type-inference.md) measures how much more loop analysis type information enables.
 - [Loop structure and control flow](control-flow.md) describes graph and dataflow queries.
 - [Analysis coverage and MLIR checks](analysis-coverage.md) tracks blockers and compares affine memory dependencies.
+- [Compiler experiments](lab.md) describes replayable facts, projections and pass trials.
 
 ## Is the same work computed twice at runtime?
 
