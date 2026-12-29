@@ -37,11 +37,11 @@ def _assignments(loop, written):
             raise ValueError("unsupported scalar target")
 
 
-def lower(scope, loop, name, *, hints=True, copies=True):
+def lower(scope, loop, name, *, hints=True, copies=True, terms=None):
     """Return (function text, '') or (None, exclusion reason)."""
     try:
         form = scope.iterations()[loop]
-        start, step, trips = _domain(scope, form)
+        start, step, trips = _domain(scope, form) if terms is None else (0, 1, None)
         if trips is not None and trips < 2:
             raise ValueError("short range")
         written = _stores(loop.body)
@@ -70,8 +70,14 @@ def lower(scope, loop, name, *, hints=True, copies=True):
                     return values[node.id]
                 if node.id in written:
                     raise ValueError("carried scalar")
-                if hints and scope.scalar_hints().get(node) == "int":
-                    if isinstance(form.stop, ast.Name) and node.id == form.stop.id:
+                if terms is not None or (
+                    hints and scope.scalar_hints().get(node) == "int"
+                ):
+                    if (
+                        terms is None
+                        and isinstance(form.stop, ast.Name)
+                        and node.id == form.stop.id
+                    ):
                         return "%upper"
                     return inputs.setdefault(node.id, f"%arg{len(inputs)}")
                 if not copies:
@@ -94,7 +100,12 @@ def lower(scope, loop, name, *, hints=True, copies=True):
             args.append("%upper: index")
         else:
             hi = constant(form.stop.value)
-        for number, (target, value) in enumerate(_assignments(loop, written)):
+        outputs = (
+            _assignments(loop, written)
+            if terms is None
+            else ((None, term) for term in terms)
+        )
+        for number, (target, value) in enumerate(outputs):
             result = expr(value)
             if target is not None:
                 values[target] = result

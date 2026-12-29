@@ -1,6 +1,7 @@
 """Read committed sources and declarative examples without executing project code."""
 
 import ast
+from collections import Counter
 from hashlib import sha256
 import io
 import json
@@ -71,6 +72,54 @@ def _suite(path, source):
             ), expected
 
 
+def _integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _objective(task, value):
+    if task == "affine":
+        return isinstance(value, bool)
+    return (
+        task in ("scalar", "index")
+        and isinstance(value, dict)
+        and value.keys() == {"inside", "total"}
+        and all(_integer(v) for v in value.values())
+        and 0 <= value["inside"] <= value["total"]
+    )
+
+
+def _labels(spec, commit):
+    """Index independently judged loops by exact repository path and source line."""
+    labels = {}
+    if not spec.get("label"):
+        return labels
+    if spec["split"] != "holdout" or spec["revision"] != commit or spec.get("fixtures"):
+        raise ValueError(
+            "loop labels require a full commit ID and a holdout source snapshot"
+        )
+    for item in spec["label"]:
+        if item.keys() != {"path", "line", "task", "expected", "reason"}:
+            raise ValueError(
+                "loop label requires path, line, task, expected and reason"
+            )
+        path, line, task = item["path"], item["line"], item["task"]
+        reason = item["reason"]
+        valid_location = isinstance(path, str) and _integer(line) and line >= 1
+        if not (
+            valid_location
+            and isinstance(reason, str)
+            and reason.strip()
+            and _objective(task, item["expected"])
+        ):
+            raise ValueError(f"invalid loop label at {path}:{line} for {task}")
+        key = f"loop:{line}:{task}"
+        targets = labels.setdefault(path, {})
+        if key in targets:
+            raise ValueError(f"duplicate loop label at {path}:{line} for {task}")
+        targets[key] = {"expected": item["expected"], "reason": reason}
+    return labels
+
+
 def _snapshot(root, spec):
     repo = root / spec["repo"]
     commit = (
@@ -84,17 +133,26 @@ def _snapshot(root, spec):
         .decode()
         .strip()
     )
+    labels = _labels(spec, commit)
     data = git(repo, "archive", commit, "--", *spec["paths"])
     count = 0
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-        for file in archive:
-            if not file.isfile() or not file.name.endswith((".py", ".py.txt")):
-                continue
+        selected = [
+            file
+            for file in archive
+            if file.isfile() and file.name.endswith((".py", ".py.txt"))
+        ]
+        if labels:
+            paths = Counter(file.name for file in selected)
+            for path in labels:
+                if paths[path] != 1:
+                    raise ValueError(f"missing or ambiguous labeled source {path}")
+        for file in selected:
             source = archive.extractfile(file).read().decode()
             entries = (
                 _suite(file.name, source)
                 if spec.get("fixtures")
-                else [(file.name, source, {})]
+                else [(file.name, source, labels.get(file.name, {}))]
             )
             for path, text, expected in entries:
                 count += 1
@@ -110,6 +168,8 @@ def programs(manifest: Path):
     for snapshot in spec.get("snapshot", []):
         yield from _snapshot(manifest.parent, snapshot)
     for case in spec.get("case", []):
+        if any(task.startswith("loop:") for task in case["expected"]):
+            raise ValueError("loop labels require a pinned holdout snapshot")
         yield Program(
             case["family"],
             "inline",

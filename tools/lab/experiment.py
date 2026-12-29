@@ -122,10 +122,10 @@ def _task_lines(task, graph, plan, results, train):
     for split, score in results.items():
         hits = len(score["matched"])
         total = hits + len(score["missed"]) + len(score["excluded"])
-        yield (
-            f"- {split} matched {hits}/{total} objectives "
-            f"with {len(score['unsafe'])} forbidden parallelizations."
-        )
+        line = f"- {split} matched {hits}/{total} objectives"
+        if task == "affine":
+            line += f" with {len(score['unsafe'])} forbidden parallelizations"
+        yield line + "."
     yield ""
     yield (
         f"Selected capability cost {selected['cost']}. "
@@ -162,6 +162,18 @@ def _task_lines(task, graph, plan, results, train):
     yield ""
 
 
+def _judgments(holdout, results):
+    for key, case in holdout["cases"].items():
+        if "label_reason" in case:
+            observed = (
+                results.get(case["task"], {}).get("holdout", {}).get("observed", {})
+            )
+            yield case, observed.get(key, "unscored")
+    for case in holdout["rejected"]:
+        if "label_reason" in case:
+            yield case, "excluded — " + case["reason"]
+
+
 def report(work):
     train, holdout, graphs, plans, validation = (
         read(work, name)
@@ -189,6 +201,15 @@ def report(work):
                 task, graphs["graphs"][task], plan, validation["results"][task], train
             )
         )
+    judgments = list(_judgments(holdout, validation["results"]))
+    if judgments:
+        lines.extend(["## Application judgments", ""])
+        for case, outcome in judgments:
+            lines.append(
+                f"- `{case['location']}` ({case['task']}) expected `{case['expected']}`, "
+                f"observed `{outcome}`. {case['label_reason']}"
+            )
+        lines.append("")
     checks = {**train["checks"], **holdout["checks"]}
     lines.extend(
         [

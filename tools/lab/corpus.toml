@@ -146,3 +146,53 @@ def f(a, n):
         a[i] = i*unit
 """
 expected = { scalar = {inside = 0, total = 0} }
+
+[[case]]
+family = "index-reuse"
+name = "paired"
+split = "train"
+source = """
+def f(a, n):
+    for i in range(n):
+        consume(a[2*i], a[2*i+1])
+"""
+expected = { index = {inside = 2, total = 2} }
+
+[[case]]
+family = "index-reuse"
+name = "identity"
+split = "train"
+source = """
+def f(a, n):
+    for i in range(n):
+        consume(a[i+0])
+"""
+expected = { index = {inside = 0, total = 0} }
+
+[[snapshot]]
+project = "pysayme"
+repo = "../.."
+revision = "006b69f604f9e51103f7d1b01a9d326bb333f0fa"
+paths = ["src/pysayme"]
+split = "holdout"
+
+[[snapshot.label]]
+path = "src/pysayme/extract.py"
+line = 176
+task = "index"
+expected = {inside = 1, total = 1}
+reason = "The shingle window ends at the induction variable plus a fixed length. The lower bound is the induction variable itself."
+
+[[snapshot.label]]
+path = "src/pysayme/trace.py"
+line = 364
+task = "index"
+expected = {inside = 1, total = 1}
+reason = "The constant check advances a block at a time. Each block end requires one addition to the current position."
+
+[[snapshot.label]]
+path = "src/pysayme/match.py"
+line = 105
+task = "index"
+expected = {inside = 1, total = 1}
+reason = "The chunk slice starts at the current offset and computes its exclusive upper bound with one addition."

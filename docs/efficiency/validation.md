@@ -147,14 +147,14 @@ concrete traces and checks symbolic examples.
 
 ### Compiler experiment
 
-The [public manifest](../../tools/lab/corpus.toml) includes 130 programs.
-The lab checks 61 scanner fixtures, eight training projections and four
+The initial [public manifest](../../tools/lab/corpus.toml) included 130 programs.
+The lab checked 61 scanner fixtures, eight training projections and four
 held-out projections. The application run appended the same 459 pinned
 source files used in the [affine cross-check](#affine-memory-cross-check).
 It recorded 1,376,836 operation rows across 589 programs. The 2,821 loops
 include module-level loops and fixtures. Only three of the application
 loops qualified for the memory projection and none for the scalar projection.
-The application snapshots add no ground-truth optimization labels.
+The application snapshots added no ground-truth optimization labels.
 
 With MLIR 19.1.1, depth three and unit costs, all 73 expectations matched.
 The scalar search reached 13 distinct IR states with 27 measured transitions.
@@ -169,6 +169,26 @@ a required match.
 
 For PySayMe, this supports testing simplification before expression reuse
 and invariance queries in the integer subset. The corpus gives no reason to
-force a relative order between those two queries. Broader lowering and
-independently judged application cases would provide stronger evidence
-than adding more MLIR passes to this search space.
+force a relative order between those two queries.
+
+### Index arithmetic and held-out application loops
+
+The expanded public corpus contains 180 programs and 78 expectations,
+including three reviewed PySayMe slice endpoints. A local run added seven
+source judgments from the other two pinned applications. All ten application
+judgments matched, including three affine memory judgments. The remaining
+unlabeled projections measure reach only.
+
+| Application | Loops assessed | Index | Affine | Either |
+| --- | ---: | ---: | ---: | ---: |
+| sigmfalyzer | 1,470 | 21 | 0 | 21 |
+| tactira-torchsig | 710 | 13 | 3 | 15 |
+| PySayMe | 533 | 3 | 0 | 3 |
+| Total | 2,713 | 37 | 3 | 39 |
+
+The index search selected canonicalization and CSE at depth three with
+unit costs. Each pass accounted for one of the two training objectives.
+Both orders matched, so this evidence supports simplifying and sharing
+index expressions without imposing an order. The memory projection still
+covers only three loops. No production parallelization rule follows from
+the arithmetic results.
