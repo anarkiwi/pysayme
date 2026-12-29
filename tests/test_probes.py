@@ -666,6 +666,13 @@ def test_temporary_guard_checks_paths_and_relative_file_identity(tmp_path):
     assert watch.files() != before
 
 
+def _scheduled(result, *workers):
+    prints = [
+        (*row, worker) for row, worker in zip(result["prints"], workers, strict=True)
+    ]
+    return {**result, "prints": prints}
+
+
 @pytest.mark.parametrize("phase", ["baseline", "void@nan", "half:0:hi@zero", "round"])
 def test_retry_regrouped_returns_including_omitted_target(phase):
     prober = probes.Prober()
@@ -678,11 +685,7 @@ def test_retry_regrouped_returns_including_omitted_target(phase):
         move = not retried and len(calls) > 1 and phase == change
         if move:
             retried.append(target)
-        rows = result["prints"]
-        return {
-            **result,
-            "prints": [(*rows[0], 2 if move else 1), (*rows[1], 1), (*rows[2], 0)],
-        }
+        return _scheduled(result, 2 if move else 1, 1, 0)
 
     prober.run = regroup
     prober.probe(Item())
@@ -697,12 +700,7 @@ def test_persistent_regrouping_does_not_imply_use():
     run, calls = _runs({})
 
     def regroup(item, target, floor):
-        result = run(item, target, floor)
-        rows = result["prints"]
-        return {
-            **result,
-            "prints": [(*rows[0], 0), (*rows[1], 1), (*rows[2], 1 if target else 2)],
-        }
+        return _scheduled(run(item, target, floor), 0, 1, 1 if target else 2)
 
     prober.run = regroup
     prober.probe(Item())
@@ -803,13 +801,9 @@ def test_grouping_retry_cannot_hide_unstable_baseline(extra):
 
     def regroup(item, target, floor):
         result = run(item, target, floor)
-        rows = result["prints"]
-        second = len(calls) == 2
-        return {
-            **result,
-            "prints": [(*rows[0], 0), (*rows[1], 1), (*rows[2], 1 if second else 2)],
-            **(extra if second else {}),
-        }
+        if len(calls) == 2:
+            return _scheduled({**result, **extra}, 0, 1, 1)
+        return _scheduled(result, 0, 1, 2)
 
     prober.run = regroup
     prober.probe(Item())
