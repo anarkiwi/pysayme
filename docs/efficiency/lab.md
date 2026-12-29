@@ -12,6 +12,7 @@ python -m tools.lab extract tools/lab/corpus.toml
 python -m tools.lab lower
 python -m tools.lab audit
 python -m tools.lab --opt docker design --verify-ir
+python -m tools.lab --opt docker usefulness
 python -m tools.lab represent
 python -m tools.lab guards
 python -m tools.lab --opt docker trial scalar canonicalize cse loop-invariant-code-motion
@@ -74,6 +75,52 @@ of these functions and models no exceptional transfers. Even a loop with
 no generic invocation can dispatch user code through operators or iteration.
 Verification checks IR structure only. Execution, semantic equivalence,
 optimization and parallel safety require separate evidence.
+
+## Measuring optimization usefulness
+
+Run `python -m tools.lab usefulness` after `lower`, `audit` and `design`.
+Use the same projects for the audit and design. The command regenerates
+the design witnesses and checks the loop identities, original projection
+decisions and structural metadata before comparing them. The optional
+lab dependencies and MLIR 19 are required. No analyzed Python program runs.
+
+`usefulness.md` separates three kinds of evidence.
+
+- **Native MLIR.** Canonicalization, common subexpression elimination and
+  loop-invariant code motion each start from the verified input. The combined
+  trial uses that order. A removed external call loses its source ID. A
+  shallower call can also result from eliminating an enclosing loop. The
+  structural column compares counts of other operation kinds and constants
+  by loop depth. Counts are static and can overlap.
+- **Local frame experiment.** An xDSL pass reuses the last local load or
+  stored SSA value in a repeated block. It retains stores and dynamic
+  invocations and resets bindings at region boundaries. It excludes
+  module variables, shared or captured names and detected frame access.
+  This assumes opaque operations cannot rebind private slots through
+  introspection, tracing or other dynamic mechanisms. MLIR verifies
+  rewritten modules before the combined trial runs again. Its comparison
+  starts after forwarding. Removed frame traffic alone establishes no
+  runtime speedup.
+- **Review candidates.** Source dataflow checks unused local assignments
+  and fresh list construction in both modeled and unmodeled loops. The
+  structural experiment also identifies repeated attribute and item reads
+  with matching SSA operands or literal keys. It drops lookup evidence
+  across stores, dynamic invocations, region transitions and other
+  intervening operations that may invalidate it. The source-only control
+  groups equal lookup syntax in the same loop without checking effects.
+  A match with the control means the pair was visible in syntax.
+
+The JSON links each review to a source operation, line and loop. Use
+`operations.parquet` to inspect the surrounding expressions. Forwarded loads
+are deduplicated by program and source site. Nested loop bodies own their
+review sites. Header advice refers to the unranked production advisor and
+excludes expression-only findings.
+
+| Review | What to check before editing |
+|---|---|
+| Unused binding | Preserve evaluation of the right-hand side. Check lifetime, finalizers and exception paths before dropping an assignment. |
+| List construction | Consider an ordered comprehension. Check scope, partial results on exceptions and calls that can observe the output. |
+| Repeated lookup | Consider a local temporary only if repeated reads are stable and side-effect free. Descriptors and item access can run user code. |
 
 ## Counterfactual projection coverage
 

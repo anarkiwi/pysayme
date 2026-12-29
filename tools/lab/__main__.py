@@ -35,6 +35,7 @@ def _arguments():
     guards.add_argument("--number", type=int, default=0)
     actions.add_parser("cohort").add_argument("--baseline", required=True, type=Path)
     actions.add_parser("verify").add_argument("--baseline", required=True, type=Path)
+    actions.add_parser("usefulness")
     for action in ("audit", "diagnose", "ceiling", "design"):
         command = actions.add_parser(action)
         command.add_argument("--project", action="append", default=[])
@@ -83,6 +84,10 @@ def _compare(args):
 
 
 def _coverage(args):
+    if args.command == "usefulness":
+        from . import usefulness  # pylint: disable=import-outside-toplevel
+
+        return usefulness.run(args.work, args.opt)
     if args.command == "design":
         return design.run(
             args.work, args.project, args.opt if args.verify_ir else None, args.emit
@@ -112,7 +117,7 @@ def main():
         summary = experiment.verify(args.work, args.baseline)
     elif args.command == "explore":
         summary = experiment.explore(args.work, args.depth, args.opt)
-    elif args.command in ("audit", "diagnose", "ceiling", "design"):
+    elif args.command in ("audit", "diagnose", "ceiling", "design", "usefulness"):
         summary = _coverage(args)
     elif args.command in ("minimize", "recommend"):
         costs = json.loads(args.costs.read_text(encoding="utf-8")) if args.costs else {}
