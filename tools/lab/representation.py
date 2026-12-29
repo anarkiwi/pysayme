@@ -6,6 +6,7 @@ from itertools import groupby
 import json
 
 # pylint: disable=import-error
+from tqdm import tqdm
 from xdsl.dialects.builtin import ModuleOp, StringAttr
 from xdsl.ir import Block, Region
 from xdsl.irdl import (
@@ -96,12 +97,11 @@ def _attributes(node, record, hints, loops):
     return attrs
 
 
-def _syntax(tree, loops):
+def _syntax(tree, loops, analysis):
     ids = {}
     records = list(facts.operation_rows(tree, ids, {}))
     nodes = list(ids)
-    links = {}
-    hints = evidence.analyze(tree, links)
+    hints, links = analysis
     children = defaultdict(lambda: defaultdict(list))
     for record in reversed(records):
         op, parent, field = record[:3]
@@ -109,7 +109,7 @@ def _syntax(tree, loops):
         attrs = _attributes(nodes[op], record, hints, loops)
         if op in links:
             callee, observed = links[op]
-            attrs["callee"] = StringAttr(str(callee))
+            attrs["callee"] = StringAttr(json.dumps(callee))
             attrs["observed"] = StringAttr(json.dumps(observed))
         fields = list(reversed(groups))
         attrs["fields"] = StringAttr(json.dumps(fields))
@@ -181,7 +181,7 @@ def _measure(syntax, records, results):
             value = attrs["value"].data
             if "callee" in attrs:
                 stats["calls"][str(op)] = {
-                    "callee": int(attrs["callee"].data),
+                    "callee": json.loads(attrs["callee"].data),
                     "observed": json.loads(attrs["observed"].data),
                     "value": value,
                     "effect": effect,
@@ -199,8 +199,8 @@ def _measure(syntax, records, results):
                     stats["gaps"].setdefault(f"{gap}/{kind}", []).append(op)
 
 
-def represent(tree, graphs, loops):
-    syntax, records = _syntax(tree, loops)
+def represent(tree, graphs, loops, analysis):
+    syntax, records = _syntax(tree, loops, analysis)
     module = ModuleOp([syntax, *(_flow(*x) for x in graphs)])
     module.verify()
     unsupported = {scope[0]: json.loads(scope[3]) for scope, _ in graphs}
@@ -223,6 +223,21 @@ def represent(tree, graphs, loops):
     return module, results
 
 
+def _snapshots(directory, split, projects):
+    stream = store.replay(directory, split, snapshots=True)
+    for (project, _), group in groupby(stream, lambda row: row[1][:2]):
+        if projects and project not in projects:
+            for key, _, tree in group:
+                yield key, project, tree, None
+            continue
+        files = [(key, program.path, tree) for key, program, tree in group]
+        analysis = evidence.snapshot(files)
+        for key, _, tree in tqdm(
+            files, unit="module", desc=project, leave=False, disable=len(files) == 1
+        ):
+            yield key, project, tree, analysis[key]
+
+
 def run(work, projects, emit=False):
     directory = work / "facts"
     graphs, loops = _graphs(directory)
@@ -233,12 +248,12 @@ def run(work, projects, emit=False):
     for split in ("train", "holdout"):
         inventory = discovery.inventory(experiment.read(work, split), [])
         expected = set()
-        for key, program, tree in store.replay(directory, split):
+        for key, project, tree, analysis in _snapshots(directory, split, projects):
             expected.update(f"{key}:{op}" for op in loops[key])
-            if projects and program.project not in projects:
+            if analysis is None:
                 continue
-            seen.add(program.project)
-            module, results = represent(tree, graphs[key], loops[key])
+            seen.add(project)
+            module, results = represent(tree, graphs[key], loops[key], analysis)
             if emit:
                 (work / "ir" / f"{key}.mlir").write_text(str(module), encoding="utf-8")
             for op, stats in results.items():
@@ -261,6 +276,12 @@ def run(work, projects, emit=False):
     return summary
 
 
+def _target(callee):
+    if isinstance(callee, int):
+        return "local"
+    return "imported" if ":" in callee else "library"
+
+
 def summarize(output):
     rows = list(output.values())
     calls = [call for row in rows for call in row["calls"].values()]
@@ -281,6 +302,7 @@ def summarize(output):
     return {
         "loops": len(rows),
         "linked_calls": len(calls),
+        "targets": Counter(_target(c["callee"]) for c in calls),
         "observed": Counter(tag for c in calls for tag in c["observed"]),
         "linked_loops": sum(bool(row["calls"]) for row in rows),
         "return_hints": sum(c["value"] != "dynamic" for c in calls),
@@ -318,6 +340,9 @@ def markdown(summary):
         f"{summary['linked_calls']} direct calls linked across {summary['linked_loops']} loops. "
         f"{summary['return_hints']} have result hints and "
         f"{summary['call_effects']} have classified callee effects.",
+        "",
+        f"{values['function']+values['callable']} value hints identify callees. "
+        "Call targets " + json.dumps(summary["targets"], sort_keys=True),
         "",
         "Callee observations by call site "
         + json.dumps(summary["observed"], sort_keys=True),

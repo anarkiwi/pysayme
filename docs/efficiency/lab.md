@@ -55,8 +55,16 @@ multiple times. Its removal would clear the recorded expression gaps in
 that loop, without guaranteeing projection eligibility. Value hints exclude
 assignment and deletion targets. Effects describe individual expressions,
 excluding children, implicit iteration, statement effects and exceptions.
-Direct calls to unique, undecorated synchronous functions in the same
-module carry a callee occurrence ID. The loop row's `calls` map records the
+The lab solves each project, revision and split independently. Replay holds
+one snapshot's syntax and summaries in memory. Repository-root and `src/`
+Python modules support absolute and relative imports, including aliases.
+The resolver follows explicit module-level imports to unique, undecorated
+synchronous functions, without executing project code. Cyclic calls share
+a worklist. Duplicate module paths disable incoming links to that module.
+
+The `callee` field holds a local occurrence number, an imported
+`program_id:op_id`, or a canonical library name such as `math.sqrt`.
+The loop row's `calls` map records the
 result hint and local effect by call ID. Summary propagation follows calls,
 definite copies and binary operands until the worklist empties. A recognized
 return annotation supplies an advisory kind. Otherwise reachable normal exits
@@ -68,10 +76,20 @@ subscript reads and writes (including deletions), writes to shared names,
 explicit raises and unresolved calls. Branches may be unreachable. Absence
 of a tag cannot establish purity.
 
-The resolver considers bare names in top-level functions and methods. It
-excludes generators, argument unpacking and ambiguous bindings. It assumes
-static module bindings and cannot detect runtime monkey-patching. Imported
-and dynamic calls, descriptors and indexing retain unknown dispatch.
+The resolver considers bare names and qualified imports at module level
+and inside top-level functions and methods. It skips generators, unpacked
+arguments for project functions, star imports and ambiguous bindings.
+Local imports, re-export
+chains and dynamic method dispatch can remain unresolved. The analysis
+assumes static module bindings and cannot detect runtime monkey-patching.
+
+The library model covers selected builtins, math functions and NumPy
+operations. Literal arguments can establish local effects. A `protocol.*`
+observation indicates a possible runtime hook, such as `__len__` for
+`len(x)`. A known target can still have unknown effects. The report counts
+callee hints separately so changes in name resolution can be distinguished
+from new call result hints.
+
 An array access tag identifies a hinted base only. Read the separate
 validation report for measured pass outcomes. Neither report proves Python
 equivalence.

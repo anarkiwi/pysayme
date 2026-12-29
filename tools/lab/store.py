@@ -95,7 +95,7 @@ def extract(manifest, target):
     return counts
 
 
-def replay(directory, split):
+def replay(directory, split, *, snapshots=False):
     """Stream operations in program order from one scan of the large relation."""
     meta = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
     if any(meta[k] != value for k, value in VERSION.items()):
@@ -106,12 +106,13 @@ def replay(directory, split):
         expected = {}
         for key, task, value in db.execute("SELECT * FROM expectations").fetchall():
             expected.setdefault(key, {})[task] = json.loads(value)
+        order = "project,revision," if snapshots else ""
         inputs = db.execute(
-            "SELECT * FROM programs WHERE split=? ORDER BY program_id", [split]
+            f"SELECT * FROM programs WHERE split=? ORDER BY {order}program_id", [split]
         ).fetchall()
         cursor = db.execute(
-            """SELECT o.* FROM operations o JOIN programs USING(program_id)
-                            WHERE split=? ORDER BY o.program_id,o.op_id""",
+            f"""SELECT o.* FROM operations o JOIN programs USING(program_id)
+                            WHERE split=? ORDER BY {order}o.program_id,o.op_id""",
             [split],
         )
         row = cursor.fetchone()
