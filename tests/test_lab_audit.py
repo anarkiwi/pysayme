@@ -118,3 +118,24 @@ def test_corpus(tmp_path, monkeypatch):
     experiment.save(tmp_path, "holdout", {"cases": {}, "rejected": []})
     with pytest.raises(ValueError, match="projection inventory"):
         audit.run(tmp_path, [])
+
+
+def test_call_sites_counted_once_across_nesting():
+    source = """
+def f(xs):
+    for x in xs:
+        for y in x:
+            z = int(y) + len([])
+"""
+    rows = _rows(source)
+    loops = {f"key:{k}": dict(v, project="demo") for k, v in rows.items()}
+    summary = audit.summarize(loops)
+    assert summary["totals"]["library targets"] == 2
+    assert summary["totals"]["unresolved"] == 2
+    assert summary["decisions"]["Library effects by call site"] == {
+        "read": 1,
+        "unknown": 1,
+    }
+    assert summary["decisions"]["Unresolved library protocols by call site"] == {
+        "protocol.int": 1
+    }

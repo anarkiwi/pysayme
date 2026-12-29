@@ -92,6 +92,7 @@ def _facts(scope, node):
         )
     }
     hints, origins = scope.scalar_hints(), scope.origins()
+    calls = scope.call_effects()
     sites = {
         field: sorted(n.op_id for n in getattr(containers, field))
         for field in containers._fields
@@ -102,6 +103,11 @@ def _facts(scope, node):
         "dependency": effects.dependency,
         "memory": memory,
         "sites": sites,
+        "library_calls": {
+            str(n.op_id): calls[n]._asdict()
+            for n in containers.library | containers.unresolved
+            if n in calls
+        },
         "may_raise": effects.may_raise,
         "scalar_hints": {str(n.op_id): hints[n] for n in syntax if n in hints},
         "origins": {str(n.op_id): origins[n].op_id for n in syntax if n in origins},
@@ -172,13 +178,15 @@ def _counts(rows):
             continue
         counts["inventory"] += 1
         counts["scalar hints"] += bool(row["scalar_hints"])
-        counts["literal origins"] += bool(row["origins"])
+        counts["container origins"] += bool(row["origins"])
         counts["recognized"] += row["iteration"] != "opaque"
         counts["supported"] += row["cfg"]["status"] == "supported"
         counts["regional"] += row["cfg"]["regional"]
         counts["usable loop flow"] += (
             row["cfg"]["regional"] or row["cfg"]["status"] == "supported"
         )
+        counts["library targets"] += bool(row["library_calls"])
+        counts["library effects"] += bool(row["sites"]["library"])
         counts["unresolved"] += bool(row["sites"]["unresolved"])
         counts["advisor"] += bool(row["advisor"]["findings"])
         counts["flagged"] += bool(row["review"])
@@ -194,11 +202,20 @@ def _counts(rows):
 def summarize(loops):
     projects = defaultdict(list)
     decisions = defaultdict(Counter)
-    for row in loops.values():
+    seen = set()
+    for uid, row in loops.items():
         projects[row["project"]].append(row)
         if "exclusion" in row:
             decisions["Excluded scopes"][row["exclusion"]] += 1
             continue
+        program = uid.rpartition(":")[0]
+        for site, summary in row["library_calls"].items():
+            if (program, site) not in seen:
+                seen.add((program, site))
+                decisions["Library effects by call site"][summary["effect"]] += 1
+                decisions["Unresolved library protocols by call site"].update(
+                    summary["protocols"]
+                )
         for key in ("advisor", "vectorizer"):
             decisions[key.title()][row[key]["reason"]] += 1
         if check := row["advisor"].get("parallel_check"):

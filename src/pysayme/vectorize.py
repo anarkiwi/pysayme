@@ -21,7 +21,7 @@ import ast
 from fnmatch import fnmatch
 from functools import partial
 
-from . import provenance, vecnest
+from . import callfacts, provenance, vecnest
 from .controlflow import FlowScope
 from .extract import import_map
 from .passes import analysis
@@ -931,11 +931,18 @@ def scopes(tree, cfg, aliases=None):
     helpers = _helpers(tree)
     module = _Scope(aliases, helpers, cfg, (), tree.body)
     module_names = frozenset(module.binds)
+    module.call_environment = callfacts.environment(tree, module)
+    direct = set(tree.body)
+    for cls in tree.body:
+        if isinstance(cls, ast.ClassDef):
+            direct.update(cls.body)
     yield "<module>", None, module
     for qual, fn in _defs(tree.body):
         if not _decorated(fn, aliases):
             scope = _Scope.of(fn, aliases, helpers, cfg)
             scope.module_bindings = module_names
+            if fn in direct:
+                scope.call_environment = module.call_environment
             yield qual, fn, scope
 
 

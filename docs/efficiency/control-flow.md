@@ -11,7 +11,9 @@ recommendations. The vectorization gate does not depend on these queries.
 | `scope.graph()` | [Control-flow graph](../../src/pysayme/controlflow.py), statement entry blocks and loop regions |
 | `scope.flow()` | [Dataflow facts](../../src/pysayme/dataflow.py) for a complete graph |
 | `scope.scalar_hints()` | [Scalar annotations](../../src/pysayme/annotations.py) by reachable name load |
-| `scope.origins()` | [Literal allocation sites](../../src/pysayme/origins.py) by reachable name load |
+| `scope.library_calls()` | [Resolved library targets](../../src/pysayme/callfacts.py), return kinds and protocol requirements |
+| `scope.call_effects()` | Call summaries refined with container origins |
+| `scope.origins()` | [Container allocation sites](../../src/pysayme/origins.py) by reachable name load |
 | `scope.effects(loop)` | [Effects](../../src/pysayme/effects.py) and explicit dependencies of repeated steps |
 
 The iteration description retains the original AST, ordered target names,
@@ -84,7 +86,7 @@ These hints never establish an exact runtime type or exclude overloaded operator
 
 Effects cover the target or condition and body. Initial iterable evaluation and
 the loop's own `else` run outside the repeated steps. Memory roots describe
-syntax and may alias. Calls, including I/O and random number generation, remain
+syntax and may alias. Calls without effect summaries, including I/O and random number generation, remain
 unresolved. `may_raise` includes implicit iteration and name access.
 
 - `carried` means a local write can reach a backedge and a subsequent iteration
@@ -92,15 +94,16 @@ unresolved. `may_raise` includes implicit iteration and name access.
 - `shared-write` means the loop can append to a list or assign an item in a
   list or dictionary allocated outside its repeated steps. A carried name
   takes precedence. This classification does not establish a read dependency.
-- `unknown` includes incomplete graphs, unreachable headers, calls, explicit
+- `unknown` includes incomplete graphs, unreachable headers, unresolved calls, explicit
   control transfers, unresolved mutations and other memory accesses.
 - `independent` means no explicit dependency was found in the model. Implicit
   exceptions and operator dispatch can still prevent motion or reordering.
 
 ### Container aliases and calls
 
-The same copy analysis tracks scalar annotations and list, dictionary and set
-literals. A load must resolve to one allocation site along every incoming
+The same copy analysis tracks scalar annotations and container allocations.
+These include list, dictionary and set literals, comprehensions and the normal returns of
+`list`, `sorted`, `dict` and `set`. A load must resolve to one allocation site along every incoming
 path. A site within a loop can create a different object on each iteration.
 An unknown origin implies no separation guarantee.
 
@@ -112,7 +115,24 @@ methods with ambiguous receivers, argument unpacking or unsupported signatures.
 The inventory counts calls per loop, so nested calls can contribute to more
 than one loop summary.
 
-The advisor uses literal origins to identify linear membership scans through
+The [standard library model](../../src/pysayme/library.py) covers selected
+builtins and math functions. It assumes ordinary imports and no runtime
+replacement of library symbols. Resolution covers module code, top-level
+functions and methods of top-level classes. Nested functions, wildcard
+imports and ambiguous bindings suppress resolution. A known return kind
+can coexist with unresolved effects. For example, `sorted(xs)` returns a
+fresh list on success but may call arbitrary comparison methods. A later
+`len` on that list reads its length without user dispatch.
+
+Numeric dispatch uses builtin scalar literals, the results of selected
+builtins such as `int` and `len`, and simple `range` targets. The analysis
+follows copies through agreeing reaching definitions and applies the
+[numeric operator rules](../../src/pysayme/numeric.py) to argument expressions.
+For example, in `range(len(items))` the outer call receives an integer even
+when the inner length operation has unknown effects. Annotations alone
+cannot discharge a protocol.
+
+The advisor uses container origins to identify linear membership scans through
 aliases. It withholds parallel and concurrent advice when an outer list used
 for append also appears elsewhere in the repeated steps or is the loop's
 direct iterable. This guard is conservative about extra references. Indirect
