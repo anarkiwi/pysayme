@@ -74,9 +74,13 @@ def _source(scope, expr):
     )
 
 
-def _reduction(stmt, carried):
+def reduction(stmt, carried):
+    """Return a carried accumulator, operator and independent operand if present."""
+
     def update(name, op, value):
-        return name in carried and type(op) in REDUCE_OPS and name not in _names(value)
+        if name in carried and type(op) in REDUCE_OPS and name not in _names(value):
+            return name, type(op), value
+        return None
 
     match stmt:
         case ast.AugAssign(target=ast.Name(id=name), op=op, value=value):
@@ -85,8 +89,8 @@ def _reduction(stmt, carried):
             targets=[ast.Name(id=name)],
             value=ast.BinOp(left=ast.Name(id=left), op=op, right=value),
         ):
-            return name == left and update(name, op, value)
-    return False
+            return update(name, op, value) if name == left else None
+    return None
 
 
 def describe(scope, loop):
@@ -94,7 +98,7 @@ def describe(scope, loop):
     effects = scope.effects(loop)
     tags = {
         "carried": effects.carried,
-        "reduction pattern": any(_reduction(s, effects.carried) for s in loop.body),
+        "reduction pattern": any(reduction(s, effects.carried) for s in loop.body),
         "control": effects.control,
         "memory write": effects.item_writes
         or effects.attribute_writes

@@ -38,8 +38,13 @@ def test_replay_and_lower(tmp_path, monkeypatch, capsys):
         "scalar",
         "affine",
         "index",
+        "fold",
     }
     assert all(row["reason"] for row in data["rejected"])
+    _command(monkeypatch, tmp_path, "diagnose", "--project", "parity")
+    diagnosis = experiment.read(tmp_path, "diagnosis")
+    (key,) = diagnosis["fold_review"]["accepted"]
+    assert diagnosis["loops"][key]["location"] == "parity/selected-bits:3"
     monkeypatch.setattr(store, "VERSION", {"schema": -1})
     with pytest.raises(ValueError, match="schema"):
         list(store.replay(directory, "holdout"))

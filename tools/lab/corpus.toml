@@ -229,3 +229,42 @@ def f(rows, a):
         consume(row, a[(i-1) % 7])
 """
 expected = { index = {inside = 4, total = 4} }
+
+[[case]]
+family = "bitwise"
+name = "identity"
+split = "train"
+source = """
+def f(xs: list[int]):
+    result = 0
+    for x in xs:
+        result |= x ^ 0
+    return result
+"""
+expected = { fold = {inside = 1, total = 1} }
+
+[[case]]
+family = "bitwise"
+name = "masked"
+split = "train"
+source = """
+def f(xs: tuple[int, ...]):
+    result = 31
+    for x in xs:
+        result = result & (x | 3)
+    return result
+"""
+expected = { fold = {inside = 2, total = 2} }
+
+[[case]]
+family = "parity"
+name = "selected-bits"
+split = "holdout"
+source = """
+def f(positions: tuple[int, ...], word: int):
+    parity = 0
+    for position in positions:
+        parity ^= (word >> position) & 1
+    return parity
+"""
+expected = { fold = {inside = 5, total = 5} }

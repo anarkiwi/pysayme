@@ -80,7 +80,7 @@ def _objective(task, value):
     if task == "affine":
         return isinstance(value, bool)
     return (
-        task in ("scalar", "index")
+        task in ("scalar", "index", "fold")
         and isinstance(value, dict)
         and value.keys() == {"inside", "total"}
         and all(_integer(v) for v in value.values())

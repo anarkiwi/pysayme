@@ -12,6 +12,7 @@ python -m tools.lab extract tools/lab/corpus.toml
 python -m tools.lab lower
 python -m tools.lab --opt docker trial scalar canonicalize cse loop-invariant-code-motion
 python -m tools.lab --opt docker trial index canonicalize cse
+python -m tools.lab --opt docker trial fold canonicalize
 python -m tools.lab --opt docker trial affine affine-parallelize
 ```
 
@@ -62,7 +63,7 @@ reason = "Only the exclusive endpoint needs an addition."
 ```
 
 The line identifies the loop header. Each file, line and task must resolve
-uniquely. Affine labels use a boolean. Scalar and index labels use operation
+uniquely. Affine labels use a boolean. Scalar, index and fold labels use operation
 counts. The report pairs each rationale with its expectation and observation.
 Excluded labels fail validation. Unlabeled cases contribute only to coverage.
 
@@ -110,6 +111,19 @@ modules. MLIR failures abort a trial. Costs include serialization and startup.
   allows `x % d` to lower as `x - (x // d) * d` using signed floor division.
   This preserves Python's remainder sign for negative dividends under the
   existing no-overflow assumption.
+- [Fold experiments](../../tools/lab/fold.py) count arithmetic operations
+  in an ordered `scf.for` with one loop-carried signed 64-bit integer.
+  The source must be a directly traversed, unrebound `list[int]` or
+  `tuple[int, ...]` parameter. One bitwise AND, OR or XOR updates the
+  accumulator from an adjacent nonnegative integer seed. The element
+  can be masked or used to shift a typed input word before masking.
+  Nonnegative shift counts above 63 give the sign bit by arithmetic
+  right shift. A runtime assertion guards negative counts. The model
+  assumes plain signed 64-bit values, valid shifts and stable inputs.
+  It omits Python exception behavior, arbitrary precision and the outer
+  loop. The returned value makes the final accumulator observable.
+  [Execution tests](../../tests/test_lab_fold_runtime.py) run trusted
+  fixtures through `mlir-cpu-runner-19` and compare with Python.
 - Affine experiments measure whether a loop becomes `affine.parallel` in the
   [memory-only model](analysis-coverage.md). These pipelines exclude dead
   code elimination because the projection omits data values. A serial result
@@ -306,3 +320,10 @@ annotations and propagated origins, separating unsupported control-flow
 graphs. It counts each loop once and allows overlapping effect tags.
 Reduction patterns require a top-level accumulator update with a carried
 binding. An unresolved call indicates missing effect information.
+
+The `fold_review` field of `diagnosis.json` partitions the direct array
+and sequence reduction patterns with supported graphs. It groups operation
+IDs by acceptance or the first fold exclusion. The report gives one source
+witness for each group. A fold preserves iteration order and provides no
+evidence of parallel safety. Recreate baselines with the same projection
+inventory before running `verify`.
