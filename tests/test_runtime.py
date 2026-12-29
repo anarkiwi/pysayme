@@ -192,17 +192,17 @@ def fixture_rt(tmp_path, monkeypatch):
             "rtmods/hang.py": "import threading\nthreading.Event().wait()\n",
             "rtmods/bad.py": "raise ImportError('no')\n",
             "rtmods/noisy.py": "print('noise')\nimport sys\nprint('x', file=sys.stderr)\n",
-            "rtmods/hog.py": "import time\nheld = b'\\x01' * (1 << 30)\ntime.sleep(60)\n",
+            "rtmods/hog.py": "import threading, rtmods.ballast\nthreading.Event().wait()\n",
             "rtmods/ballast.py": "held = b'\\x01' * (96 << 20)\n",
             "rtmods/ballast2.py": "held = b'\\x01' * (96 << 20)\n",
-            "rtmods/slow.py": "import time\ntime.sleep(0.5)\n",
+            "rtmods/plain.py": "import rtmods\n",
             "rtmods/stall.py": (
                 "import sys, time\n\ndef stall(x):\n"
                 "    sys.modules['rtmods.dep'] = None\n    time.sleep(60)\n"
             ),
             "rtmods/dep.py": "",
             "rtmods/victim.py": "import rtmods.dep\n\ndef twice(x):\n    return 2 * x\n",
-            "rtmods/spike.py": "import time\nx = b'\\x01' * (256 << 20)\ndel x\ntime.sleep(0.5)\n",
+            "rtmods/spike.py": "x = bytearray(256 << 20)\ndel x\n",
         },
     )
     monkeypatch.syspath_prepend(str(path))
@@ -239,12 +239,22 @@ def test_workers_isolate_and_reuse():
 
 
 @pytest.mark.usefixtures("rt")
-def test_workers_end_a_child_past_its_memory():
-    with runtime.Workers(runtime.module_exports, 1, memory=512 << 20) as pool:
-        start = time.monotonic()
-        got = pool.map(["rtmods.hog", "rtmods"], 30, progress=False)
-        assert got[0] is None and got[1] is not None
-        assert time.monotonic() - start < 30
+def test_workers_end_a_child_past_its_memory(monkeypatch):
+    # pylint: disable=protected-access
+    budget = child_budget(64 << 20)
+    observed = []
+    measure = runtime._worker_memory
+
+    def record(pid):
+        used = measure(pid)
+        observed.append(used)
+        return used
+
+    monkeypatch.setattr(runtime, "_worker_memory", record)
+    with runtime.Workers(runtime.module_exports, 1, memory=budget) as pool:
+        got = pool.map(["rtmods.hog", "rtmods"], PATIENCE, progress=False)
+    assert got[0] is None and got[1] is not None
+    assert max(observed) > budget
 
 
 def child_budget(extra):
@@ -256,7 +266,7 @@ def child_budget(extra):
 
 @pytest.mark.usefixtures("rt")
 def test_workers_verdict_does_not_depend_on_a_childs_history():
-    tasks = ["rtmods.ballast", "rtmods.ballast2", "rtmods.slow"]
+    tasks = ["rtmods.ballast", "rtmods.ballast2", "rtmods.plain"]
     budget = child_budget(144 << 20)
     alone = {}
     for t in tasks:
@@ -315,7 +325,7 @@ def test_workers_raise_a_lanes_error_and_end_the_children(monkeypatch):
                 raise KeyError("the pool's own")
             return attempt(worker, task, seconds)
 
-        tasks = ["rtmods", "rtmods.noisy", "rtmods.slow", "rtmods.bad"]
+        tasks = ["rtmods", "rtmods.noisy", "rtmods.plain", "rtmods.bad"]
         with monkeypatch.context() as patch:
             patch.setattr(pool, "_attempt", broken)
             with pytest.raises(KeyError, match="the pool's own"):
@@ -681,8 +691,37 @@ def test_group_signal_permission_requires_a_dead_leader(monkeypatch, denied):
     monkeypatch.setattr(os, "kill", MagicMock())
     monkeypatch.setattr(os, "killpg", MagicMock())
     monkeypatch.setattr(os, denied, MagicMock(side_effect=PermissionError))
+    wait = MagicMock()
+    monkeypatch.setattr(runtime, "_wait_exit", wait)
     monkeypatch.setattr(runtime, "_left", lambda pid: False)
     with pytest.raises(PermissionError):
         runtime._kill(42)
     monkeypatch.setattr(runtime, "_left", lambda pid: True)
     runtime._kill(42)
+
+
+@pytest.mark.parametrize("after", [True, None])
+def test_exit_during_group_signal(monkeypatch, after):
+    # pylint: disable=protected-access
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "kill", MagicMock())
+    monkeypatch.setattr(os, "killpg", MagicMock(side_effect=PermissionError))
+    wait = MagicMock()
+    monkeypatch.setattr(runtime, "_wait_exit", wait)
+    monkeypatch.setattr(runtime, "_left", MagicMock(side_effect=[False, after]))
+    runtime._kill(42)
+    wait.assert_called_once_with(42, runtime.LEAVE_S)
+
+
+def test_import_budget_counts_only_active_workers(monkeypatch):
+    monkeypatch.setattr(runtime, "memory_total", lambda: 4096)
+    allocations = []
+
+    def record(pool, modules, *_args):
+        allocations.append(pool.memory)
+        return [[] for _ in modules]
+
+    monkeypatch.setattr(runtime.Workers, "map", record)
+    assert runtime.collect(iter(["one"]), jobs=8) == {"one": []}
+    assert runtime.collect([], jobs=8) == {}
+    assert allocations == [2048]

@@ -262,10 +262,11 @@ def test_churn_collect_sets_each_backend_s_variables(tmp_path, monkeypatch):
     for name, (module, _) in cli.BACKENDS.items():
         a = argparse.Namespace(
             backend=name, no_children=name == "copies", min_bytes=None, native=True,
-            void_only=name == "probes",
+            void_only=name == "probes", probe_jobs=4,
             keep_captures=None, stall_ms=5.0, sample_ms=None,
         )  # fmt: skip
         env, plugin = cli._backend(a, path)  # pylint: disable=protected-access
+        assert (env.get("PYSAYME_PROBES_JOBS") == "4") == (name == "probes")
         assert (env.get("PYSAYME_PROBES_VOID_ONLY") == "1") == (name == "probes")
         assert (env.get("PYSAYME_GIL_STALL_MS") == "5.0") == (name == "gil")
         assert "PYSAYME_GIL_SAMPLE_MS" not in env
@@ -321,3 +322,25 @@ def test_probe_worker_crash_survives_other_worker_facts(tmp_path, capsys):
     controller.pytest_sessionfinish(None)
     assert main(["churn", "verdicts", str(path)]) == 2
     assert "test_lost" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("backend, jobs", [("probes", "0"), ("arrays", "2")])
+def test_invalid_probe_jobs_keep_existing_facts(tmp_path, backend, jobs):
+    out = tmp_path / "facts"
+    out.write_text("saved")
+    assert (
+        main(
+            [
+                "churn",
+                "collect",
+                "--backend",
+                backend,
+                "--probe-jobs",
+                jobs,
+                "--facts",
+                str(out),
+            ]
+        )
+        == 2
+    )
+    assert out.read_text() == "saved"

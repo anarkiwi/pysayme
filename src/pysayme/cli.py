@@ -240,10 +240,11 @@ def _peak(a):
                     **env,
                     peak.ENV: out,
                     peak.FOCUS: row["func"],
+                    peak.PRELOAD: json.dumps(a.preload),
                     peak.CHECKPOINT: out + ".partial",
                     peak.GIVEN: str(row["given"]),
                 }
-                _, timed_out = _focus(
+                done, timed_out = _focus(
                     [
                         sys.executable,
                         "-m",
@@ -258,6 +259,12 @@ def _peak(a):
                     a.focus_timeout,
                     f"pysayme: focus {row['func']}",
                 )
+                if not timed_out and done.returncode and a.preload:
+                    print(
+                        f"pysayme: focus failed for {row['func']}: {done.stdout[-1500:]}",
+                        file=sys.stderr,
+                    )
+                    return 2
                 got = churn.read_records(run_env[peak.CHECKPOINT] if timed_out else out)
                 focus = got[0] if got else None
                 if timed_out:
@@ -383,6 +390,8 @@ def _backend(a, path):
     if floor is not None and a.min_bytes is not None:
         floor = a.min_bytes
     env = _env(module, os.path.abspath(path), floor)
+    if module is probes and a.probe_jobs is not None:
+        env[probes.JOBS] = str(a.probe_jobs)
     if module is probes and a.void_only:
         env[probes.VOID_ONLY] = "1"
     if a.no_children:
@@ -460,8 +469,14 @@ def _churn_collect(a):
     """``pysayme churn collect``: run the tests with a backend writing facts; with
     ``--repeat N``, N times, keeping the first run's facts and the spread of every measure
     over all N (`churn.noise`)."""
-    if a.void_only and a.backend != "probes":
-        print("pysayme: --void-only requires --backend probes", file=sys.stderr)
+    if (a.probe_jobs is not None and a.probe_jobs < 1) or (
+        (a.void_only or a.probe_jobs is not None) and a.backend != "probes"
+    ):
+        print(
+            "pysayme: --void-only and --probe-jobs require --backend probes. "
+            "The job count must be positive.",
+            file=sys.stderr,
+        )
         return 2
     python = _interpreter(a)
     if python is None:

@@ -361,6 +361,9 @@ def test_a_focus_reports_rss_beyond_tracemalloc_for_native_allocations(tmp_path)
     )
     assert focus["untracked"] > 24 << 20, focus
     assert focus["untracked_at"].startswith("proj.py:"), focus
+    assert any(
+        "PySayMe and runtime overhead" in line for line in peak._focus_lines(focus)
+    )
 
 
 def test_a_focus_does_not_report_traced_python_allocation_as_native(tmp_path):
@@ -855,7 +858,7 @@ def test_focus_checkpoints_in_flight_then_keeps_completed_call(
         here.padded(np.ones(128))
     finally:
         focus.stop()
-    assert observed and observed[0]["sample"]
+    assert observed and observed[0]["sample"].startswith("proj.py:")
     assert observed[0]["excess"] >= peak.BLOCK
     [best] = peak.read(path)
     assert best["live"] and "sample" not in best
@@ -917,3 +920,70 @@ def test_packed_fields_require_two_matching_samples():
         ("packed", "first", 4),
         ("packed", "second", 4),
     }
+
+
+def test_focus_preloads_before_tracing(project, monkeypatch, capsys):
+    monkeypatch.chdir(project)
+    (project / "lazy_plot.py").write_text(
+        "import tracemalloc\nfrom pathlib import Path\n"
+        "Path('preloaded').write_text(str(tracemalloc.is_tracing()))\n"
+    )
+    args = [
+        "peak",
+        "--top",
+        "1",
+        "--preload",
+        "lazy_plot",
+        "--",
+        "-p",
+        "no:pysayme",
+        "-o",
+        "addopts=",
+        "tests",
+    ]
+    assert cli.main(args) == 0
+    assert (project / "preloaded").read_text() == "False"
+    assert "live at the peak" in capsys.readouterr().out
+    args[4] = "pysayme_nonexistent_preload"
+    assert cli.main(args) == 2
+    assert "pysayme_nonexistent_preload" in capsys.readouterr().err
+
+
+def test_partial_checkpoint_skips_import_frames(here, tmp_path, monkeypatch):
+    path = str(tmp_path / "partial")
+    focus = peak.Focus("proj.py:padded", checkpoint=path)
+    observed = []
+    monkeypatch.setattr(focus, "_save", observed.append)
+
+    def loader(_x, _width):
+        return np.frombuffer(bytearray(1 << 20), dtype=np.uint8)
+
+    loader.__code__ = loader.__code__.replace(
+        co_filename="<frozen importlib._bootstrap>"
+    )
+    monkeypatch.setattr(here.np, "pad", loader)
+    assert focus.start()
+    try:
+        assert here.padded(np.ones(128)) == 0
+    finally:
+        focus.stop()
+    samples = [row for row in observed if "sample" in row]
+    assert samples and all(row["sample"] == "proj.py:5" for row in samples)
+    assert not any("importlib" in str(row["c_peaks"]) for row in samples)
+
+
+def test_completed_partial_focus_omits_import_locations():
+    bootstrap = "<frozen importlib._bootstrap>:123"
+    lines = peak._focus_lines(
+        {
+            "partial": True,
+            "excess": 1024,
+            "live": [("proj.py:4", bootstrap, 1024)],
+            "c_peaks": [],
+            "untracked": 2048,
+            "untracked_at": bootstrap,
+        }
+    )
+    assert "proj.py:4" in lines[1]
+    assert "PySayMe" in lines[2]
+    assert "importlib" not in "".join(lines)

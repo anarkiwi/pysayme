@@ -32,11 +32,20 @@ include allocations from the first call. Both sections require net growth
 of at least `--min-bytes`. At least three calls are required. The default
 is five. Test beyond a bounded cache's capacity to see it plateau.
 
-PySayMe groups live tracemalloc blocks by allocation line when the recorded
-stack includes the target file or starts in Python's threading or thread
-pool module. The default stack depth is 16. Increase `--frames` to reach
-deeper callers, or use `--frames 1` for faster process-wide sampling.
-Single-frame mode includes allocation lines without checking the caller.
+For expensive runs, `--net-only` executes all calls and takes just two
+snapshots, after the first and last calls. It reports net growth alone
+because it cannot distinguish sustained growth from a plateau. To exclude
+the cost of lazy imports, use `--preload MODULE` once per module. These
+imports run before tracing, so their allocations are outside the report.
+
+PySayMe includes live tracemalloc blocks whose recorded stack contains
+the target file or starts in Python's threading or thread pool module.
+It charges each block to the project frame nearest the allocation. When
+a worker stack has no project frame, PySayMe reports the allocation line
+itself, which can be in the standard library. The default depth is 16.
+Increase `--frames` to reach deeper callers, or use `--frames 1` for
+faster process-wide sampling without caller attribution.
+
 Join workers before returning and avoid unrelated background work, which
 can also appear in the report. Native allocators outside tracemalloc and
 stacks too deep to include either source can escape detection. For separate

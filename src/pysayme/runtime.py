@@ -359,7 +359,7 @@ def _drop_tracker():
 
 #: Held by every start and end of a pool child, so that what `multiprocessing`
 #: reaps when it starts a process is only children whose groups `_LIVE` let it kill.
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 #: The pid of each pool child started and not yet ended.
 _LIVE = set()
 
@@ -420,8 +420,12 @@ def _kill(pid):
         except ProcessLookupError:
             pass
         except PermissionError:
-            # Darwin can report EPERM for an unreaped zombie.
-            if sys.platform != "darwin" or not _left(pid):
+            if sys.platform != "darwin":
+                raise
+            # Darwin may deny a signal while the leader is exiting.
+            if _left(pid) is False:
+                _wait_exit(pid, LEAVE_S)
+            if _left(pid) is False:
                 raise
 
 
@@ -763,7 +767,12 @@ def collect(modules, timeout=IMPORT_TIMEOUT, desc="import", progress=True, jobs=
     """{module: [(name, record, spec)]} of each of `modules` imported in a spawned
     child; one that times out, kills its child or takes it over its memory is
     left out, where one whose import raises exports nothing."""
-    with Workers(module_exports, jobs, valid=exported) as pool:
+    modules = list(modules)
+    if not modules:
+        return {}
+    with Workers(
+        module_exports, min(jobs or cpu_total(), len(modules)), valid=exported
+    ) as pool:
         got = pool.map(modules, timeout, desc, progress, "module")
     return {m: g for m, g in zip(modules, got) if g is not None}
 

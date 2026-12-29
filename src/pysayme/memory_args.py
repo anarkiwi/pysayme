@@ -123,6 +123,12 @@ def _churn(sub, backends):
         "behind it, by line",
     )
     g.add_argument(
+        "--probe-jobs",
+        type=int,
+        metavar="N",
+        help="probes: maximum concurrent replays per pytest worker (default 1)",
+    )
+    g.add_argument(
         "--void-only",
         action="store_true",
         help="probes: check unused arrays only, skipping half-array and rounding replays",
@@ -189,6 +195,13 @@ def _runners(sub):
     k.add_argument(
         "--facts", help="keep the facts file here (pysayme churn report reads it)"
     )
+    k.add_argument(
+        "--preload",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help="import a module before tracing each focus rerun (repeatable)",
+    )
     k.add_argument("--no-focus", action="store_true", help="rank only, run no focus")
     k.add_argument(
         "--focus-timeout",
@@ -218,6 +231,18 @@ def arguments(sub, backends):
     )
     retained.add_argument(
         "--runs", type=int, default=5, help="calls on keys 0 through N-1"
+    )
+    retained.add_argument(
+        "--preload",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help="import before tracing to exclude lazy imports (repeatable)",
+    )
+    retained.add_argument(
+        "--net-only",
+        action="store_true",
+        help="measure only first and final live bytes, skipping intermediate snapshots",
     )
     retained.add_argument(
         "--frames",

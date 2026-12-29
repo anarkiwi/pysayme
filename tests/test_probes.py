@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
 
@@ -616,13 +617,16 @@ def test_temporary_inputs_and_array_specific_output(tmp_path):
         "--backend",
         "probes",
         "--void-only",
+        "--probe-jobs",
+        "2",
         passed=True,
     )
     assert facts.headers[0]["metrics"] == ["void"]
-    assert [(r["func"], r["void"]) for r in facts.probes] == [("proj.py:unused", True)]
-    assert [(r["func"], r["why"]) for r in facts.skipped] == [
-        ("proj.py:saved", "file_write")
-    ]
+    assert {r["func"]: r["void"] for r in facts.probes} == {
+        "proj.py:unused": True,
+        "proj.py:saved": False,
+    }
+    assert not facts.skipped
 
 
 def test_boolean_perturbations_are_identical():
@@ -660,3 +664,169 @@ def test_temporary_guard_checks_paths_and_relative_file_identity(tmp_path):
     first.write_bytes(b"b")
     second.write_bytes(b"a")
     assert watch.files() != before
+
+
+@pytest.mark.parametrize("phase", ["baseline", "void@nan", "half:0:hi@zero", "round"])
+def test_retry_regrouped_returns_including_omitted_target(phase):
+    prober = probes.Prober()
+    run, calls = _runs({"void@nan": "decision"})
+    retried = []
+
+    def regroup(item, target, floor):
+        result = run(item, target, floor)
+        change = target[2] if target else "baseline"
+        move = not retried and len(calls) > 1 and phase == change
+        if move:
+            retried.append(target)
+        rows = result["prints"]
+        return {
+            **result,
+            "prints": [(*rows[0], 2 if move else 1), (*rows[1], 1), (*rows[2], 0)],
+        }
+
+    prober.run = regroup
+    prober.probe(Item())
+    assert len(retried) == 1
+    assert calls.count(retried[0]) == (3 if phase == "baseline" else 2)
+    assert prober.rows[0]["void"] is False
+    assert prober.rows[0]["halves"]["0:hi"] and prober.rows[0]["round"]
+
+
+def test_persistent_regrouping_does_not_imply_use():
+    prober = probes.Prober()
+    run, calls = _runs({})
+
+    def regroup(item, target, floor):
+        result = run(item, target, floor)
+        rows = result["prints"]
+        return {
+            **result,
+            "prints": [(*rows[0], 0), (*rows[1], 1), (*rows[2], 1 if target else 2)],
+        }
+
+    prober.run = regroup
+    prober.probe(Item())
+    assert len(calls) == 4 and not any(prober.counts.values())
+    assert prober.rows == [
+        {
+            "kind": "probe_skip",
+            "test": Item.nodeid,
+            "why": "unstable",
+            "func": "p.py:f",
+            "index": -1,
+        }
+    ]
+
+
+def test_parallel_fills_are_bounded_and_use_fresh_replay(monkeypatch):
+    monkeypatch.setenv(probes.JOBS, "2")
+    monkeypatch.setenv(probes.VOID_ONLY, "1")
+    monkeypatch.setattr(probes, "_can_fork", lambda: True)
+    monkeypatch.setattr(probes, "_fork", lambda *_: pytest.fail("unsafe fork"))
+    run, _ = _runs({})
+    barrier = threading.Barrier(2, timeout=10)
+    directories = set()
+
+    def fresh(item, target, floor, directory):
+        result = run(item, target, floor)
+        if target:
+            directories.add(directory)
+            barrier.wait()
+            assert len(directories) in (2, 4)
+            barrier.wait()
+        return json.dumps(
+            {**result, "skip": None, "candidates": list(result["candidates"].items())}
+        ).encode()
+
+    monkeypatch.setattr(probes, "_fresh", fresh)
+    prober = probes.Plugin("out").prober
+    prober.probe(Item())
+    assert prober.rows[0]["void"] is True
+    assert len(directories) == len(probes.FILLS)
+    assert all(not path.exists() for path in directories)
+
+
+def test_file_digests_include_decisions_and_unreadable_outputs_skip():
+    prober = probes.Prober()
+    run, _ = _runs({})
+
+    def files(item, target, floor):
+        result = run(item, target, floor)
+        return {**result, "files": {"output": "new" if target else "original"}}
+
+    prober.run = files
+    prober.probe(Item())
+    assert prober.rows[0]["void"] is False
+    assert prober.rows[0]["round"] is False
+    assert not any(prober.rows[0]["halves"].values())
+
+    def unreadable(item, target, floor):
+        result = files(item, target, floor)
+        return {**result, "files": None} if target else result
+
+    prober.run = unreadable
+    prober.probe(Item())
+    assert prober.rows[1]["why"] == "file_write"
+
+
+def test_filtered_worker_regrouping_when_target_is_absent():
+    a = ("a", "x", "X", True, 1)
+    b = ("b", "y", "Y", True, 2)
+    target = ("target", "z", "Z", True, 1)
+    base = {"prints": [target, a, b], "outcome": 1}
+    changed = {"prints": [a, (*b[:4], 1)], "outcome": 1}
+    assert probes.compare(base, changed, "target", set()) is None
+
+
+def test_parallel_lost_replay_invalidates_inconclusive_batch():
+    prober = probes.Prober(jobs=2)
+    run, _ = _runs({})
+
+    def interrupted(item, target, floor):
+        if target:
+            if target[2] == "void@nan":
+                raise probes._Inconclusive("file_write")
+            return None
+        return run(item, target, floor)
+
+    prober.run = interrupted
+    prober.probe(Item())
+    assert prober.rows == [{"kind": "probe_skip", "test": Item.nodeid, "why": "died"}]
+
+
+@pytest.mark.parametrize(
+    "extra", [{"files": {"changed": "data"}}, {"outcome": 2}, {"files": None}]
+)
+def test_grouping_retry_cannot_hide_unstable_baseline(extra):
+    prober = probes.Prober()
+    run, calls = _runs({})
+
+    def regroup(item, target, floor):
+        result = run(item, target, floor)
+        rows = result["prints"]
+        second = len(calls) == 2
+        return {
+            **result,
+            "prints": [(*rows[0], 0), (*rows[1], 1), (*rows[2], 1 if second else 2)],
+            **(extra if second else {}),
+        }
+
+    prober.run = regroup
+    prober.probe(Item())
+    assert len(calls) == 2 and prober.rows[0]["why"] == "unstable"
+
+
+def test_parallel_half_checks_stop_after_a_change():
+    prober = probes.Prober(jobs=2)
+    run, calls = _runs({})
+
+    def changed(item, target, floor):
+        result = run(item, target, floor)
+        return {**result, "files": {"out": "changed"}} if target else result
+
+    prober.run = changed
+    prober.probe(Item())
+    halves = [target[2] for target in calls if target and target[2].startswith("half:")]
+    assert len(halves) == 4 and all(name.endswith("@nan") for name in halves)
+    assert not any(prober.rows[0]["halves"].values())
+    assert prober.rows[0]["round"] is False
