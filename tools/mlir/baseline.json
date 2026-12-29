@@ -1,0 +1,50 @@
+{
+  "package": "src/pysayme",
+  "commit": "006b69f604f9e51103f7d1b01a9d326bb333f0fa",
+  "metrics": {
+    "affine models": [
+      0,
+      533
+    ],
+    "affine subscripts": [
+      14,
+      27
+    ],
+    "agreement": [
+      0,
+      0
+    ],
+    "classified dependencies": [
+      95,
+      533
+    ],
+    "comparable": [
+      0,
+      0
+    ],
+    "explicit range bounds": [
+      11,
+      533
+    ],
+    "literal origins": [
+      154,
+      11358
+    ],
+    "reachable CFG": [
+      259,
+      533
+    ],
+    "recognized iteration": [
+      421,
+      533
+    ],
+    "resolved calls": [
+      46,
+      1945
+    ],
+    "scalar hints": [
+      22,
+      11358
+    ]
+  }
+}

@@ -1,0 +1,45 @@
+name: Loop analysis coverage
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "35 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv sync --group dev
+      - run: docker build -t pysayme-mlir:19 tools/mlir
+      - name: Compare the pinned PySayMe snapshot
+        run: |
+          mkdir -p build/analysis
+          baseline=tools/mlir/baseline.json
+          uv run python tools/analysis_coverage.py . src/pysayme \
+            --revision "$(jq -r .commit "$baseline")" --baseline "$baseline" \
+            --oracle docker --emit build/analysis/loops.mlir \
+            --markdown build/analysis/summary.md > build/analysis/coverage.json
+          cat build/analysis/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare affine models against MLIR and concrete access traces
+        env:
+          PYSAYME_MLIR_ORACLE: docker
+        run: |
+          uv run pytest -n auto --dist=worksteal --no-cov \
+            --junitxml=build/analysis/differential.xml \
+            tests/test_affine_model.py tests/test_affine_oracle.py tests/test_analysis_coverage.py
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: analysis-coverage
+          path: build/analysis
