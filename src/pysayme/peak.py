@@ -32,7 +32,6 @@ from . import (
     trace,
 )
 from .arraylike import isa
-from .churn import mb
 from .trace import SOLE as _SOLE
 from .trace import SOLE_BASE as _SOLE_BASE
 
@@ -865,6 +864,15 @@ def _python(function) -> bool:
     )
 
 
+def memory_size(n: int) -> str:
+    """Format a peak measurement in binary units."""
+    if abs(n) >= 1 << 20:
+        return f"{n / (1 << 20):.1f} MiB"
+    if abs(n) >= 1 << 10:
+        return f"{n / (1 << 10):.1f} KiB"
+    return f"{n} B"
+
+
 def _focus_notes(focus):
     """Which part of the call the measurements cover."""
     out = []
@@ -877,7 +885,9 @@ def _focus_notes(focus):
         )
         if place:
             detail = f"sampled near {place}"
-        out.append(f"    partial focus ({detail}): {mb(focus['excess'])} above entry")
+        out.append(
+            f"    partial focus ({detail}): {memory_size(focus['excess'])} above entry"
+        )
     if not focus.get("repeat", True) and not focus.get("partial"):
         out.append(
             "    focus: the test made no second call at this size; one-time costs may be in it"
@@ -891,23 +901,42 @@ def _focus_notes(focus):
     return out
 
 
+def _live_lines(focus):
+    """Compare the displayed snapshot rows with net growth in this focus run."""
+    if "sample" in focus:
+        return ["    no live allocation snapshot in this checkpoint"]
+    out = []
+    listed = 0
+    for place, deep, size in focus["live"]:
+        listed += size
+        via = f" -> {deep}" if deep and not deep.startswith(_IMPORT) else ""
+        out.append(f"    live at the peak: {place}{via}: {memory_size(size)}")
+    if "excess" in focus:
+        total = focus["excess"]
+        detail = f"    focus peak above entry: {memory_size(total)}"
+        detail += f" (itemised: {memory_size(listed)})"
+        if listed < total:
+            detail += f", not itemised: {memory_size(total - listed)}"
+        elif listed > total:
+            detail += " (live allocations exceed net growth)"
+        out.append(detail)
+    return out
+
+
 def _focus_lines(focus: dict) -> list[str]:
     """The additional details collected during one focus run."""
-    out = _focus_notes(focus)
-    for place, deep, size in focus["live"]:
-        via = f" -> {deep}" if deep and not deep.startswith(_IMPORT) else ""
-        out.append(f"    live at the peak: {place}{via}: {mb(size)}")
+    out = _focus_notes(focus) + _live_lines(focus)
     for line, name, size in focus["c_peaks"]:
-        out.append(f"    peak inside {name}, called at {line}: +{mb(size)}")
+        out.append(f"    peak inside {name}, called at {line}: +{memory_size(size)}")
     if focus.get("rss_peak") is not None:
         label = "sampled peak" if focus.get("rss_sampled") else "peak"
-        out.append(f"    {label} resident memory: {mb(focus['rss_peak'])}")
+        out.append(f"    {label} resident memory: {memory_size(focus['rss_peak'])}")
     gap = focus.get("untracked", RSS_ABSENT)
     if gap != RSS_ABSENT and gap:
         place = focus.get("untracked_at")
         via = f" near {place}" if place and not place.startswith(_IMPORT) else ""
         out.append(
-            f"    RSS beyond tracemalloc (untracked estimate): about {mb(gap)}{via}"
+            f"    RSS beyond tracemalloc (untracked estimate): about {memory_size(gap)}{via}"
             " (can include PySayMe and runtime overhead)"
         )
     elif gap == 0 and not focus.get("rss_sampled"):
@@ -917,19 +946,19 @@ def _focus_lines(focus: dict) -> list[str]:
         lo, hi = array["range"]
         out.append(
             f"    narrowable live array{site}: {array['dtype']} -> "
-            f"{array['fits']} ({lo}..{hi}), {mb(array['bytes'])}"
+            f"{array['fits']} ({lo}..{hi}), {memory_size(array['bytes'])}"
         )
     for candidate in focus.get("packed_candidates", ()):
         if not (candidate.get("packed") and candidate.get("field")):
             continue
         out.append(
             f"    candidate packed/split arrays: {candidate['packed']} and "
-            f"{candidate['field']} ({mb(candidate['bytes'])})"
+            f"{candidate['field']} ({memory_size(candidate['bytes'])})"
         )
     for candidate in focus.get("repeat_candidates", ()):
         out.append(
             f"    candidate repeat owner at {candidate['site']}: "
-            f"{mb(candidate['bytes'])}; consider searchsorted on starts/counts"
+            f"{memory_size(candidate['bytes'])}; consider searchsorted on starts/counts"
         )
     return out
 
@@ -938,8 +967,9 @@ def report(row: dict, focus: dict | None) -> list[str]:
     """The lines of one ranked call, with its focus if it ran."""
     within = f", reached inside {row['within']}" if row.get("within") else ""
     out = [
-        f"{row['func']}: held {mb(row['excess'])} above its start, {mb(row['over'])} "
-        f"beyond its inputs ({mb(row['given'])}) and result ({mb(row['made'])}), "
+        f"{row['func']}: held {memory_size(row['excess'])} above its start, "
+        f"{memory_size(row['over'])} "
+        f"beyond its inputs ({memory_size(row['given'])}) and result ({memory_size(row['made'])}), "
         f"{row['ratio']:.1f}x the larger{within} ({trace.plural(row['calls'], 'call')} "
         "over the floor; this one in "
         f"{row['test']})"
@@ -947,7 +977,7 @@ def report(row: dict, focus: dict | None) -> list[str]:
     if row.get("once"):
         out.append(
             f"    left out: {trace.plural(row['once'], 'one-time cost')} "
-            f"(a first call at its input size, up to {mb(row['once_bytes'])} more than "
+            f"(a first call at its input size, up to {memory_size(row['once_bytes'])} more than "
             "a later one as large)"
         )
     if row.get("callers"):

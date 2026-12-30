@@ -421,7 +421,7 @@ def peak_notes(facts, rules):
         )
         for row in once[:LISTED]:
             print(
-                f"  {row['func']}: up to {churn.mb(row['once_bytes'])} "
+                f"  {row['func']}: up to {peak.memory_size(row['once_bytes'])} "
                 f"({row['once_test']})"
             )
     tests = policy.touched(facts)
