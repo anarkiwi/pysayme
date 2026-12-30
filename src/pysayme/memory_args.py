@@ -202,7 +202,15 @@ def _runners(sub):
         metavar="MODULE",
         help="import a module before tracing each focus rerun (repeatable)",
     )
-    k.add_argument("--no-focus", action="store_true", help="rank only, run no focus")
+    focus = k.add_mutually_exclusive_group()
+    focus.add_argument(
+        "--no-focus", action="store_true", help="rank only, run no focus"
+    )
+    focus.add_argument(
+        "--focus-all",
+        action="store_true",
+        help="rerun all listed calls (default: focus on the highest resident peak only)",
+    )
     k.add_argument(
         "--focus-timeout",
         type=float,

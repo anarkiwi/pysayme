@@ -30,8 +30,8 @@ belong in CI and which to run by hand.
 ## How much memory is held or churned, and are arrays wider or more replicated than needed?
 
 - **`pysayme peak`**: dynamic; advice. Ranks calls by memory held above their inputs,
-  then reruns the top ones to name the lines live at the peak. About 2x, plus a rerun
-  per ranked call. `--floor` adds whether each ranked function would lower through XLA.
+  then reruns one test at the highest resident peak. Use `--focus-all` for all listed
+  test calls. `--floor` adds whether each ranked function would lower through XLA.
 - **`pysayme churn collect` / `churn report`**: dynamic; advice. One backend per run
   writes facts (memray churn, returned arrays, probes, process counters, copies); the
   policy ranks them. Cost depends on the backend, from low (memray) to a fork per probe.

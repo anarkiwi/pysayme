@@ -38,7 +38,7 @@ summary:
 | memory verdicts (`churn verdicts`) | [efficiency](efficiency/memory.md#verdicts-findings-a-gate-fails-on) | judges saved arrays, copies and probes facts against the allowlist | yes | arrays about 2x; probes rerun tests | scheduled job |
 | `rank` | duplicates | static | never | the index, then a sparse product | by hand |
 | `advise`, `advise --profile` | efficiency | static, or a cProfile file | never | as cheap as parsing | by hand |
-| `peak`, `peak --floor` | efficiency | runs the tests under `tracemalloc`, then reruns the top ones | never | about 2x, plus a rerun per ranked call | by hand |
+| `peak`, `peak --floor` | efficiency | runs the tests under `tracemalloc`, then focuses on the highest resident peak | never | survey plus one rerun by default | by hand |
 | `churn collect`, `churn report` | efficiency | runs the tests under one backend; judges facts | never | depends on the backend | by hand |
 | GIL stalls and waits (`churn collect --backend gil`) | [efficiency](efficiency/memory.md#how-the-gil-backend-counts) | runs the tests beside a heartbeat thread that samples every thread | never; `churn gate` on regression | a thread wake per millisecond; `/proc` reads per thread every 10 ms | by hand, or a scheduled job through `churn gate` |
 | GIL waits from outside (`churn collect --backend gil --sampler py-spy`) | [efficiency](efficiency/memory.md#the-py-spy-sampler) | py-spy starts pytest and reads its stacks; `/proc` gives each thread's state | never; `churn gate` on regression against a py-spy baseline | py-spy reading memory and `/proc` reads per thread every 10 ms; ptrace; no xdist | by hand |

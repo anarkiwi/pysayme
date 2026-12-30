@@ -1,8 +1,36 @@
 # Peak focus and startup costs
 
-`pysayme peak --top 3 -- tests` surveys the suite and reruns each selected test
-with detailed tracing for its ranked function. Use `--no-focus` to skip reruns.
-`--focus-timeout SECONDS` bounds each rerun independently.
+`pysayme peak --top 3 -- tests` ranks three calls and reruns one test with
+detailed tracing. The default target is the eligible call with the highest
+observed process resident memory (RSS). If RSS is unavailable, focus selects
+the listed test call with the largest traced excess over its inputs and output.
+Use `--focus-all` to rerun every listed test call or `--no-focus` for the survey
+alone. `--focus-timeout SECONDS` bounds each rerun independently.
+
+## Finding the process peak
+
+The **process peak** marker follows the call even when sorting by ratio or
+when the call falls outside `--top`. In that case the report adds a row.
+Save the survey with `--facts survey.jsonl` and read the same measurements
+with `pysayme churn report survey.jsonl`.
+
+On Linux the survey resets the kernel high-water mark through
+`/proc/self/clear_refs` between project call intervals and reads `VmHWM`.
+It records increases in the innermost project call. Without reset access,
+only new process records are visible. RSS includes other threads and memory
+already held at entry. It can differ from the traced allocation ranking.
+
+The gap to the next highest eligible function in the same process bounds
+how much fixing the peak function alone could save **if the other peak
+stays unchanged**. For example, peaks of 1567 and 1222 MiB leave at most
+345 MiB to save. The report omits this estimate without a second function.
+
+If the main thread waits on a lock or join, focus samples worker stacks
+near a traced peak. Counts group workers by their innermost project function.
+They show concurrent activity and cannot establish which thread allocated
+each byte.
+
+## Preloading dependencies
 
 For functions that import expensive dependencies on demand, use
 `pysayme peak --preload matplotlib.pyplot -- tests`. Repeat `--preload MODULE`
