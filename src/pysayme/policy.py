@@ -254,8 +254,7 @@ def fold(facts: churn.Facts, policy: Policy = Policy()) -> dict:
             call.get("startup") or call["func"].endswith(":<module>")
         ):
             continue
-        one = {k: call[k] for k in churn.CALL_FIELDS if k != "func"}
-        one["ratio"] = churn.ratio(call)
+        one = {**call, "ratio": churn.ratio(call)}
         if key == "ratio" and call["over"] < policy.min_bytes:
             continue
         held = row["call"]

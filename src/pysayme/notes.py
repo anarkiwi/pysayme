@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from . import arrays, churn, peak, policy, trace
+from . import arrays, churn, peak, pipeline, policy, trace
 
 #: Entries shown of each list a report ends with.
 LISTED = 6
@@ -17,7 +17,7 @@ def report(facts, rules) -> None:
     """Print the sections of every backend whose facts are loaded."""
     backends = facts.backends()
     if "tracemalloc" in backends:
-        rows = policy.ranked(facts, rules)
+        rows, _ = pipeline.plan(facts, rules)
         for row in rows:
             print("\n".join(peak.report(row, None)))
         peak_notes(facts, rules)

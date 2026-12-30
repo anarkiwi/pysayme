@@ -81,30 +81,24 @@ EXACTNESS = exactness(
         "result": "exact",
     }
 )
-#: Fields of a ``call`` record.
+#: Required fields of a ``call`` record. Optional fields include startup and rss_peak.
 CALL_FIELDS = (
     "func", "test", "excess", "over", "given", "made", "kept", "within",
     "first_at_size", "later", "imported", "seq",
 )  # fmt: skip
-#: Call records kept per function and process: every first call at an input size (up to
-#: ``firsts``, as many input sizes as ``sizes`` remembers), every call that imported a
-#: module (up to ``imported``), and of the rest the one with the most ``over`` and, per
-#: power of two of ``over``, the one with the most ``over`` for its size.
+#: Calls kept per function and process. Firsts and imports beyond the caps
+#: compete as ordinary calls. The largest observed RSS is kept independently.
 CAPS = {
     "sizes": 1024,
     "firsts": 64,
     "imported": 64,
+    "rss_peak": 1,
     "ordinary": "max over; max ratio per 2^k over",
 }
 #: Counts a memray ``site`` record sums, a ``volume`` record's, and a ``test`` record's.
 SITE_SUMS = (
-    "volume",
-    "mapped",
-    "allocations",
-    "freed",
-    "outlived",
-    "outlived_allocations",
-)
+    "volume", "mapped", "allocations", "freed", "outlived", "outlived_allocations",
+)  # fmt: skip
 VOLUME = ("self", "self_allocations", "inclusive", "inclusive_allocations")
 #: Counts an ``array`` record sums, and those it keeps the largest of.
 ARRAY_SUMS = ("calls", "nonfinite", "inherited", "constant", "views")
@@ -163,9 +157,11 @@ def run_header(
     }  # fmt: skip
 
 
-def header(floor: int) -> dict:
+def header(floor: int, rss: bool = False) -> dict:
     """The tracemalloc backend's `run_header`."""
-    return run_header(BACKEND, floor, CAPS, EXACTNESS, METRICS)
+    exact = {**EXACTNESS, "rss_peak": "sampled"} if rss else EXACTNESS
+    metrics = (*METRICS, "rss_peak") if rss else METRICS
+    return run_header(BACKEND, floor, CAPS, exact, metrics)
 
 
 #: Tests a record keeps by size (`top_tests`); the rest are summed under ``"..."``.
@@ -343,6 +339,7 @@ class Recorder:
         self.funcs: dict = {}
         self.totals: dict = {}
         self.seq = 0
+        self.rss = False
         self.updated = set()
 
     def _func(self, func: str) -> dict:
@@ -350,7 +347,7 @@ class Recorder:
         if got is None:
             got = self.funcs[func] = {
                 "calls": 0, "dropped": 0, "sizes": {}, "seen": set(), "firsts": [],
-                "imported": [], "most": None, "steep": {},
+                "imported": [], "most": None, "steep": {}, "resident": None,
             }  # fmt: skip
         return got
 
@@ -371,6 +368,11 @@ class Recorder:
         }  # fmt: skip
         for metric, value in values.items():
             sizes.setdefault(metric, Histogram()).add(value, call["test"])
+        held = got["resident"]
+        if (rss := call.get("rss_peak")) is not None:
+            if held is None or rss > held["rss_peak"]:
+                got["resident"] = call
+                self.rss = True
         first = call["given"] not in got["seen"] and len(got["seen"]) < CAPS["sizes"]
         if first:
             got["seen"].add(call["given"])
@@ -413,6 +415,7 @@ class Recorder:
 
     def checkpoint(self, touched):
         recent = Recorder(self.floor)
+        recent.rss = self.rss
         for func in self.updated:
             recent.totals[func] = self.totals[func]
             if func in self.funcs:
@@ -423,7 +426,7 @@ class Recorder:
     def records(self, touched=()) -> list[dict]:
         """The facts records: a ``run`` header, the functions' and calls', then
         `touched`, the records of the tests that drove ``tracemalloc``."""
-        out = [header(self.floor)]
+        out = [header(self.floor, self.rss)]
         for func, got in self.funcs.items():
             out.append(
                 {"kind": "function", "func": func, "calls": got["calls"],
@@ -432,12 +435,14 @@ class Recorder:
                            for at, hists in sorted(got["sizes"].items())}}
             )  # fmt: skip
             kept = {id(c): c for c in got["firsts"] + got["imported"]}
-            for one in [got["most"], *got["steep"].values()]:
+            for one in [got["resident"], got["most"], *got["steep"].values()]:
                 if one is not None:
                     kept[id(one)] = one
             for call in sorted(kept.values(), key=lambda c: c["seq"]):
                 later = call["later"]
                 row = {"kind": "call", **{k: call[k] for k in CALL_FIELDS}}
+                if call.get("rss_peak") is not None:
+                    row["rss_peak"] = call["rss_peak"]
                 if call.get("startup"):
                     row["startup"] = call["startup"]
                 row["later"] = None if later is None or later == math.inf else later

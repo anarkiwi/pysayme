@@ -31,6 +31,7 @@ from . import (
     notes,
     org,
     peak,
+    pipeline,
     policy,
     probes,
     process,
@@ -230,16 +231,15 @@ def _peak(a):
         if a.facts and os.path.exists(a.facts):
             os.remove(a.facts)  # the facts of this run only
         env = _env(peak, survey, rules.min_bytes)
-        _pytest(peak.__name__, a.pytest_args, env)
+        _pytest(peak.__name__, a.pytest_args, {**env, pipeline.ENV: "1"})
         facts = churn.load(survey)
-        rows = policy.ranked(facts, rules)
+        rows, target = pipeline.plan(facts, rules)
         flags = _flags(a.pytest_args)
         listed = {row["func"] for row in rows}
         lowers = _lowers(a, listed)
         for at, row in enumerate(rows):
             focus = None
-            inside = row.get("within") in listed  # that call's focus says it
-            if not a.no_focus and not inside and row.get("test", "-") != "-":
+            if not a.no_focus and (row is target or a.focus_all) and row["test"] != "-":
                 out = os.path.join(tmp, f"focus{at}.jsonl")
                 run_env = {
                     **env,

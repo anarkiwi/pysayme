@@ -23,15 +23,23 @@ from . import (
     arraylike,
     backend,
     churn,
+    focus_threads,
     focus_timeout,
     guard,
     naming,
     peak_arrays,
+    pipeline,
     policy,
     runtime,
     trace,
 )
 from .arraylike import isa
+from .peak_report import (
+    IMPORT as _IMPORT,
+    RSS_ABSENT,
+    focus_lines as _focus_lines,
+    memory_size,
+)
 from .trace import SOLE as _SOLE
 from .trace import SOLE_BASE as _SOLE_BASE
 
@@ -56,8 +64,6 @@ NESTED = 0.9
 LINES = 6
 #: C returns between RSS reads during a focus.
 RSS_INTERVAL = 256
-RSS_ABSENT = "absent"
-_IMPORT = "<frozen importlib."
 _MAIN = naming.MAIN
 #: Bound now: at interpreter exit a module's globals are cleared before its callbacks.
 _ident = threading.get_ident
@@ -172,8 +178,9 @@ class Survey(guard.Traced):
         super().__init__()
         self.names = naming.Names()
         self.min_bytes = min_bytes
-        # [func, frame id, entry, inner, in, within, valid, modules at entry, startup]
+        # [func, frame id, entry, inner, in, within, valid, modules at entry, startup, RSS]
         self.stack: list = []
+        self.resident = None
         self.facts = churn.Recorder(min_bytes)
         self.scope = "-"
         self.tool = None
@@ -220,9 +227,15 @@ class Survey(guard.Traced):
         given = 0 if func == _JIT else _given(code, frame)
         current, peak = _traced()
         self._charge(peak, None)  # the parent's own
+        if self.resident:
+            if self.stack:
+                parent = self.stack[-1]
+                parent[-1] = self.resident.end(parent[-1])
+            self.resident.begin()
         self.guard.reset(peak)
         self.stack.append(
-            [func, id(frame), current, current, given, None, tracing, len(sys.modules), startup]
+            [func, id(frame), current, current, given, None, tracing,
+             len(sys.modules), startup, None]
         )  # fmt: skip
         return None
 
@@ -239,8 +252,12 @@ class Survey(guard.Traced):
             self.stack.pop()  # a frame left without an event: forget it
         if not self.stack:
             return None
-        _, _, entry, inner, given, within, valid, modules, startup = self.stack.pop()
+        _, _, entry, inner, given, within, valid, modules, startup, rss = (
+            self.stack.pop()
+        )
         current, peak = _traced()
+        if self.resident:
+            rss = self.resident.end(rss)
         if peak > inner:
             inner, within = peak, None
         self._charge(inner, func)
@@ -251,19 +268,23 @@ class Survey(guard.Traced):
             elif within and within.endswith(":<module>"):
                 startup = "import"
             held = (inner - entry, current - entry, frame, imported, startup)
-            self._record(func, held, given, value, within)
-            # The record's own allocations, made while the call's locals are still alive,
-            # would raise the caller's high-water mark above the call's peak: they are
-            # charged to the call's, so a caller whose peak was this call's still says so.
-            grown = _traced()[0] - current
-            if self.stack and grown > 0:
-                parent = self.stack[-1]
-                if parent[5] == func:
-                    parent[3] = max(parent[3], inner + grown)
+            self._record(func, held, given, value, within, rss)
+            self._adjust_parent(func, inner, current)
             self.guard.reset()
         return None
 
-    def _record(self, func, held, given, value, within) -> None:
+    def _adjust_parent(self, func, inner, current):
+        """Keep the callee attribution if recording it raised the parent's peak."""
+        if not self.stack:
+            return
+        if self.resident:
+            self.resident.begin()
+        parent = self.stack[-1]
+        if parent[5] == func:
+            grown = _traced()[0] - current
+            parent[3] = max(parent[3], inner + grown)
+
+    def _record(self, func, held, given, value, within, rss) -> None:
         """`held`: the excess, what was still held above the start at the return, the
         returning frame, and whether a module was imported during the call."""
         excess, after, frame, imported, startup = held
@@ -275,7 +296,7 @@ class Survey(guard.Traced):
             {"func": func, "test": self.scope, "excess": excess,
              "over": excess - max(given, made), "given": given, "made": made,
              "kept": after - made - _dying(frame, value), "within": within,
-             "imported": imported, "startup": startup}
+             "imported": imported, "startup": startup, "rss_peak": rss}
         )  # fmt: skip
 
     def checkpoint(self):
@@ -294,6 +315,8 @@ class Survey(guard.Traced):
         )  # fmt: skip
         if self.tool is None:
             return False
+        if os.environ.get(pipeline.ENV):
+            self.resident = pipeline.Resident()
         self.trace()
         return True
 
@@ -311,6 +334,9 @@ class Survey(guard.Traced):
 
     def renew(self, test: str) -> None:
         """In a worker: what the parent held is dropped (`backend.follow`)."""
+        if self.resident:
+            self.resident.close()
+            self.resident = pipeline.Resident()
         self.facts = churn.Recorder(self.min_bytes)
         self.scope = test
 
@@ -318,6 +344,8 @@ class Survey(guard.Traced):
         self.untrace()
         trace.release_tool(self.tool)
         self.tool = None
+        if self.resident:
+            self.resident.close()
 
 
 # -- the focus -------------------------------------------------------------------------------
@@ -360,8 +388,10 @@ class Focus(guard.Traced):
         self.entry = self.high = self.next = self.peak = 0
         self.checkpoint_at = BLOCK
         self.snapshot = None
-        self.calls: list = []  # [entry, inner peak, filename, line, nested peak]
+        self.calls: list = []  # [entry, inner peak, filename, line, nested peak, wait]
         self.c_peaks: dict = {}
+        self.worker_peaks: dict = {}
+        self.wait = None
         self.rss_baseline = None
         self.rss_sampled = False
         self.rss_start = None
@@ -479,9 +509,14 @@ class Focus(guard.Traced):
         os.replace(path + ".tmp", path)
 
     def _peaks(self):
-        return sorted(([*k, v] for k, v in self.c_peaks.items()), key=lambda t: -t[2])[
-            :LINES
-        ]
+        return {
+            "c_peaks": sorted(
+                ([*k, v] for k, v in self.c_peaks.items()), key=lambda t: -t[2]
+            )[:LINES],
+            "worker_peaks": sorted(
+                ([k, *v] for k, v in self.worker_peaks.items()), key=lambda t: -t[1]
+            )[:LINES],
+        }
 
     def _watch(self):
         current = _traced()[0]
@@ -494,7 +529,7 @@ class Focus(guard.Traced):
             excess = max(current, self.peak) - self.entry
             self._save(
                 {"func": self.func, "excess": excess,
-                 "sample": sample, "live": [], "c_peaks": self._peaks()}
+                 "sample": sample, "live": [], **self._peaks()}
             )  # fmt: skip
             self.checkpoint_at = self.entry + 2 * excess
         if current >= self.next:
@@ -622,6 +657,8 @@ class Focus(guard.Traced):
 
     def called(self, _code, _offset, function, _arg):
         if _ident() != _MAIN:
+            if wait := self.wait:
+                wait.observe()
             return None
         self._watch()
         if _python(function):
@@ -630,17 +667,25 @@ class Focus(guard.Traced):
         self._raise(peak)
         self.guard.reset(peak)
         frame = _frame(1)
+        self.wait = (
+            focus_threads.Wait(self.names, current + self.min_bytes)
+            if focus_threads.waiting(function)
+            else None
+        )
         self.calls.append(
-            [current, current, frame.f_code.co_filename, frame.f_lineno, 0]
+            [current, current, frame.f_code.co_filename, frame.f_lineno, 0, self.wait]
         )
         return None
 
     def c_returned(self, _code, _offset, function, _arg):
-        if _ident() != _MAIN or not self.calls:
+        if _ident() != _MAIN:
+            if wait := self.wait:
+                wait.observe()
             return None
-        if _python(function):
+        if not self.calls or _python(function):
             return None
-        entry, inner_peak, filename, lineno, nested = self.calls.pop()
+        entry, inner_peak, filename, lineno, nested, wait = self.calls.pop()
+        self.wait = self.calls[-1][-1] if self.calls else None
         self.rss_candidate = (filename, lineno)
         peak = max(inner_peak, _traced()[1])
         self.peak = max(self.peak, peak)
@@ -656,9 +701,19 @@ class Focus(guard.Traced):
             and nested < NESTED * transient
             and not filename.startswith(_IMPORT)
         ):
-            name = arraylike.static(function, "__qualname__") or type(function).__name__
-            key = (self.names.line(filename, lineno), name)
-            self.c_peaks[key] = max(self.c_peaks.get(key, 0), transient)
+            if wait is not None:
+                site = self.names.project_line(_frame(1), self.code) or self.names.line(
+                    filename, lineno
+                )
+                if transient > self.worker_peaks.get(site, (0,))[0]:
+                    self.worker_peaks[site] = (transient, wait.workers)
+            else:
+                name = (
+                    arraylike.static(function, "__qualname__")
+                    or type(function).__name__
+                )
+                key = (self.names.line(filename, lineno), name)
+                self.c_peaks[key] = max(self.c_peaks.get(key, 0), transient)
         self.rss_calls += 1
         if self.rss_calls % RSS_INTERVAL == 0:
             self._sample_rss(self.rss_candidate)
@@ -668,6 +723,8 @@ class Focus(guard.Traced):
     def any_returned(self, _code, _offset, _value):
         if _ident() == _MAIN:
             self._watch()
+        elif wait := self.wait:
+            wait.observe()
 
     def _inside(self, frame) -> bool:
         code = self.code
@@ -771,7 +828,7 @@ class Focus(guard.Traced):
             "live": sorted(([*k, v] for k, v in live.items()), key=lambda t: -t[2])[
                 :LINES
             ],
-            "c_peaks": self._peaks(),
+            **self._peaks(),
         }
         shown = {place for place, _, _ in self.pools[self.key]["live"]}
         self.pools[self.key]["keys"] = {p: k for p, k in keys.items() if p in shown}
@@ -867,105 +924,6 @@ def _python(function) -> bool:
     )
 
 
-def memory_size(n: int) -> str:
-    """Format a peak measurement in binary units."""
-    if abs(n) >= 1 << 20:
-        return f"{n / (1 << 20):.1f} MiB"
-    if abs(n) >= 1 << 10:
-        return f"{n / (1 << 10):.1f} KiB"
-    return f"{n} B"
-
-
-def _focus_notes(focus):
-    """Which part of the call the measurements cover."""
-    out = []
-    if focus.get("partial"):
-        place = focus.get("sample")
-        detail = (
-            "largest completed segment"
-            if focus.get("segmented")
-            else "best completed call"
-        )
-        if place:
-            detail = f"sampled near {place}"
-        out.append(
-            f"    partial focus ({detail}): {memory_size(focus['excess'])} above entry"
-        )
-    if not focus.get("repeat", True) and not focus.get("partial"):
-        out.append(
-            "    focus: the test made no second call at this size; one-time costs may be in it"
-        )
-    if focus.get("segmented"):
-        out.append(
-            "    focus paused for Numba compilation; showing the largest measured segment"
-        )
-    if focus.get("touched"):
-        out.append(f"    focus test touched tracemalloc: {', '.join(focus['touched'])}")
-    return out
-
-
-def _live_lines(focus):
-    """Compare the displayed snapshot rows with net growth in this focus run."""
-    if "sample" in focus:
-        return ["    no live allocation snapshot in this checkpoint"]
-    out = []
-    listed = 0
-    for place, deep, size in focus["live"]:
-        listed += size
-        via = f" -> {deep}" if deep and not deep.startswith(_IMPORT) else ""
-        out.append(f"    live at the peak: {place}{via}: {memory_size(size)}")
-    if "excess" in focus:
-        total = focus["excess"]
-        detail = f"    focus peak above entry: {memory_size(total)}"
-        detail += f" (itemised: {memory_size(listed)})"
-        if listed < total:
-            detail += f", not itemised: {memory_size(total - listed)}"
-        elif listed > total:
-            detail += " (live allocations exceed net growth)"
-        out.append(detail)
-    return out
-
-
-def _focus_lines(focus: dict) -> list[str]:
-    """The additional details collected during one focus run."""
-    out = _focus_notes(focus) + _live_lines(focus)
-    for line, name, size in focus["c_peaks"]:
-        out.append(f"    peak inside {name}, called at {line}: +{memory_size(size)}")
-    if focus.get("rss_peak") is not None:
-        label = "sampled peak" if focus.get("rss_sampled") else "peak"
-        out.append(f"    {label} resident memory: {memory_size(focus['rss_peak'])}")
-    gap = focus.get("untracked", RSS_ABSENT)
-    if gap != RSS_ABSENT and gap:
-        place = focus.get("untracked_at")
-        via = f" near {place}" if place and not place.startswith(_IMPORT) else ""
-        out.append(
-            f"    RSS beyond tracemalloc (untracked estimate): about {memory_size(gap)}{via}"
-            " (can include PySayMe and runtime overhead)"
-        )
-    elif gap == 0 and not focus.get("rss_sampled"):
-        out.append("    RSS beyond tracemalloc (untracked estimate): no positive gap")
-    for array in focus.get("narrow", ()):
-        site = f" at {array['site']}" if array.get("site") else ""
-        lo, hi = array["range"]
-        out.append(
-            f"    narrowable live array{site}: {array['dtype']} -> "
-            f"{array['fits']} ({lo}..{hi}), {memory_size(array['bytes'])}"
-        )
-    for candidate in focus.get("packed_candidates", ()):
-        if not (candidate.get("packed") and candidate.get("field")):
-            continue
-        out.append(
-            f"    candidate packed/split arrays: {candidate['packed']} and "
-            f"{candidate['field']} ({memory_size(candidate['bytes'])})"
-        )
-    for candidate in focus.get("repeat_candidates", ()):
-        out.append(
-            f"    candidate repeat owner at {candidate['site']}: "
-            f"{memory_size(candidate['bytes'])}; consider searchsorted on starts/counts"
-        )
-    return out
-
-
 def report(row: dict, focus: dict | None) -> list[str]:
     """The lines of one ranked call, with its focus if it ran."""
     within = f", reached inside {row['within']}" if row.get("within") else ""
@@ -977,6 +935,17 @@ def report(row: dict, focus: dict | None) -> list[str]:
         "over the floor; this one in "
         f"{row['test']})"
     ]
+    if row.get("process_peak"):
+        high = row["rss_peak"]
+        out.append(
+            f"    process peak: {memory_size(high)} resident during this survey call"
+        )
+        if row.get("next_peak"):
+            name, following = row["next_peak"]
+            out.append(
+                f"    fixing this function alone can save at most {memory_size(high - following)} "
+                f"if the next peak stays unchanged ({name}, {memory_size(following)})"
+            )
     if row.get("once"):
         out.append(
             f"    left out: {trace.plural(row['once'], 'one-time cost')} "
