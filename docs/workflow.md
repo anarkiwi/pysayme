@@ -143,7 +143,8 @@ pysayme churn collect --backend memray --facts pr.jsonl -- tests               #
 pysayme churn gate main.jsonl pr.jsonl --policy gate.toml
 ```
 
-`churn gate` exits 1 when a shared measure grew past the noise, the ratio and the floor.
+`churn gate` exits 1 when growth above a shared measure’s baseline maximum meets
+both limits and exceeds any noise measured on the PR.
 Memray judges functions and tests. Allocation lines help explain failures. To
 apply thresholds of your own, run `churn diff` and read its JSON lines. See
 [efficiency/memory.md](efficiency/memory.md#comparing-runs).

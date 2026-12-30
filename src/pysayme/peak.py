@@ -278,6 +278,9 @@ class Survey(guard.Traced):
              "imported": imported, "startup": startup}
         )  # fmt: skip
 
+    def checkpoint(self):
+        return self.facts.checkpoint(self.guard.lines())
+
     def records(self) -> list[dict]:
         """The facts records of this process: a ``run`` header, then the rest."""
         return self.facts.records(self.guard.lines())

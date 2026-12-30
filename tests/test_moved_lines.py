@@ -70,6 +70,7 @@ def test_noise_follows_moved_sites_and_stays_with_the_right_occurrence():
     assert len(rows) == 2
     first, second = rows[0], rows[1]
     assert first["noise"] == 4 and first["within_noise"]
+    assert first["baseline_max"] == 24 and "baseline_max" not in second
     assert second["noise"] == 0 and not second["within_noise"]
     for row in churn.diff(after, before):
         assert row["within_noise"] == (row["key"] == spread["key"])

@@ -177,12 +177,14 @@ class Recorder:
 
     def __init__(self):
         self.scope = "-"
+        self.updated = set()
         self.lines: dict = {}  # (line, func, callable, from, to, direction) -> entry
 
     def add(self, key: tuple, size: int) -> None:
         """One call: `key` is (line, function, callable, from, to[, direction]), the
         direction ``same`` when not given; `size` the bytes it copied."""
         key = key if len(key) == 6 else (*key, "same")
+        self.updated.add(key)
         got = self.lines.get(key)
         if got is None:
             got = self.lines[key] = {
@@ -341,6 +343,12 @@ class Watch(trace.Tool, Traced):
         self.facts = Recorder()
         self.facts.scope = test
         self.open = []
+
+    def checkpoint(self):
+        recent = Recorder()
+        recent.lines = {k: self.facts.lines[k] for k in self.facts.updated}
+        self.facts.updated.clear()
+        return recent.records() + self.guard.lines()
 
     def records(self) -> list[dict]:
         """The facts, and the tests that drove ``tracemalloc`` themselves."""

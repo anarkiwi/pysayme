@@ -49,7 +49,7 @@ from pathlib import Path
 
 import pytest
 
-from . import backend, churn, naming, trace, workers
+from . import backend, churn, naming, recovery, trace, workers
 
 ENV = "PYSAYME_CHURN"
 KEEP = ENV + "_KEEP"
@@ -297,7 +297,9 @@ class Tracking:
         self.capture = ""
 
     def start(self) -> bool:
-        self.tmp = tempfile.mkdtemp(prefix="pysayme-churn-")
+        self.tmp = tempfile.mkdtemp(
+            prefix="pysayme-churn-", dir=os.environ.get(recovery.DIRECTORY)
+        )
         return True
 
     def begin(self, test: str) -> None:
@@ -356,6 +358,18 @@ class Tracking:
 
     def spec(self) -> dict:
         return {"native": self.native}
+
+    def checkpoint(self):
+        """Snapshot aggregate keys resolved in the most recent capture."""
+        recent = Folder(self.folder.stacks.names)
+        recent.tests = self.folder.tests[-1:]
+        for site, within, _, funcs in self.folder.stacks.ids.values():
+            key = site, within
+            recent.sites[key] = self.folder.sites[key]
+            for func in funcs:
+                if func in self.folder.funcs:
+                    recent.funcs[func] = self.folder.funcs[func]
+        return recent.records()
 
     def records(self) -> list[dict]:
         return self.folder.records()

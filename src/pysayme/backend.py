@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import pytest
 
-from . import churn, workers
+from . import churn, recovery, workers
 
 
 def _nothing(*_args) -> None:
@@ -44,6 +44,7 @@ class Plugin:
         self.watch = watch
         self.floor = floor
         self.count = 0
+        self.journal = recovery.Journal()
 
     def pytest_sessionstart(self, session):  # pylint: disable=unused-argument
         self.watch.start()
@@ -54,11 +55,13 @@ class Plugin:
     ):  # pylint: disable=unused-argument
         """A test, from before its setup to after its teardown."""
         self.count += 1
+        self.journal.begin(item.nodeid)
         self.watch.begin(item.nodeid)
         try:
             yield
         finally:
             getattr(self.watch, "end", _nothing)(item.nodeid)
+            self.journal.complete(self.watch)
 
     def pytest_runtest_logreport(self, report):
         if report.failed:
@@ -67,7 +70,7 @@ class Plugin:
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         self.watch.stop()
         if self.count:  # not an xdist controller: its workers ran the tests
-            churn.append(self.path, self.watch.records())
+            self.journal.publish(self.path, self.watch.records())
 
 
 def configure(config, env: str, floor: int, make, name: str, backend=None):

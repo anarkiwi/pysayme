@@ -54,13 +54,9 @@ The rules:
   Advice only.
 - **What the GIL costs** (`gil_cost`, the gil backend's facts of GIL and free-threaded
   runs): the tests with the largest wall-time change. Advice only.
-- **Regressions** (`regressions`, over `churn.diff`'s ``delta`` rows): a measure shared
-  between runs that grew outside measured noise by at least `gate-ratio` times
-  (growth from zero meets any ratio) and by at
-  least `gate-min-bytes` (`gate-min-count` for a metric that counts, `churn.COUNT_METRICS`;
-  `gate-min-seconds` for one in seconds, `churn.TIME_METRICS`).
-  ``gate-metrics`` sets a ``ratio`` and ``floor`` per metric; the metrics in
-  ``gate-ignore`` and allocation sites are diagnostic only.
+- **Regressions** (`regressions`). Shared measures must grow beyond the baseline
+  maximum by both limits in `gate_limits`. Allocation sites and module bodies
+  are diagnostic only.
 """
 
 from __future__ import annotations
@@ -973,26 +969,32 @@ def gate_limits(metric: str, policy: Policy = Policy()) -> tuple:
 
 
 def regressions(rows, policy: Policy = Policy()) -> list[dict]:
-    """The ``delta`` rows (`churn.diff`) that are regressions: grown, not within the
-    noise, by at least `gate_limits` both as a ratio and in units; each row with its
-    ``limit_ratio`` and ``limit_floor``, the largest growth for its floor first."""
+    """Rank shared measures by growth over the baseline maximum relative to the floor."""
     out = []
     for row in rows:
         if row.get("kind") != "delta" or row["metric"] in policy.gate_ignore:
             continue
-        if row["a"] is None or row["b"] is None or row["key"].startswith("site "):
+        key = row["key"]
+        if row["a"] is None or row["b"] is None or key.startswith("site "):
             continue
-        if row["delta"] <= 0 or row["within_noise"]:
+        if key.startswith("function ") and key.endswith(":<module>"):
             continue
-        ratio, floor = gate_limits(row["metric"], policy)
-        if row["delta"] < floor or (row["ratio"] is not None and row["ratio"] < ratio):
+        if "baseline_max" not in row and row["within_noise"]:
             continue
-        out.append({**row, "limit_ratio": ratio, "limit_floor": floor})
-    out.sort(
-        key=lambda r: (
-            -r["delta"] / (r["limit_floor"] if r["limit_floor"] > 0 else 1),
-            r["key"],
-            r["metric"],
-        )
-    )
-    return out
+        baseline = row.get("baseline_max", row["a"])
+        delta = row["b"] - baseline
+        ratio = row["b"] / baseline if baseline else None
+        limit, floor = gate_limits(row["metric"], policy)
+        noise = row.get("after_noise", 0)
+        if delta <= noise or delta < floor or (ratio is not None and ratio < limit):
+            continue
+        out.append(
+            {**row, "gate_delta": delta, "gate_ratio": ratio,
+             "limit_ratio": limit, "limit_floor": floor}
+        )  # fmt: skip
+
+    def rank(item):
+        score = item["gate_delta"] / (item["limit_floor"] or 1)
+        return -score, item["key"], item["metric"]
+
+    return sorted(out, key=rank)

@@ -324,10 +324,12 @@ class Recorder:
         self.kernels: dict = {}  # (line, func, kernel) -> {test: calls}
         self.returns = 0
         self.worker_returns = 0
+        self.updated = collections.defaultdict(set)
         self.lock = threading.Lock()
 
     def kernel(self, line: str, func: str, kernel: str) -> None:
         """A call of numba `kernel` at project `line`, in `func`."""
+        self.updated["kernels"].add((line, func, kernel))
         got = self.kernels.setdefault((line, func, kernel), collections.Counter())
         got[self.scope] += 1
 
@@ -346,6 +348,7 @@ class Recorder:
                 frame = None
             key = self._array(func, at, array, given)
             if key is not None:
+                self.updated["arrays"].add(key)
                 self.arrays[key]["kernels"].update(kernels)
         if found:
             self._candidates(func, found)
@@ -452,6 +455,7 @@ class Recorder:
                 match = held
             del other, mine
         if match is not None and not _constant(data.reshape(-1)):
+            self.updated["replicas"].add((func, at, match))
             got = self.replicas.setdefault((func, at, match), [0, 0])
             got[0] += 1
             got[1] = max(got[1], data.nbytes)
@@ -477,6 +481,7 @@ class Recorder:
             held = self.pending.get(id(view))
             if held is not None and held[0]() is view:
                 continue
+            self.updated["retained"].add((func, where))
             got = self.retained.setdefault(
                 (func, where),
                 {"calls": 0, "view": 0, "root": 0, "held": 0, "drag": 0,
@@ -508,6 +513,7 @@ class Recorder:
             if size < RETAIN_FLOOR * kept:
                 continue
             for where in {where for _, where in members}:
+                self.updated["retained"].add(where)
                 got = self.retained[where]
                 got["held"] += 1
                 got["drag"] += size - kept
@@ -640,6 +646,16 @@ class Watch(trace.Tool):
         self.facts = Recorder(self.facts.floor)
         self.facts.scope = test
         self.calling.clear()
+
+    def checkpoint(self):
+        """Snapshot changed profiles without checking pending views twice."""
+        recent = Recorder(self.facts.floor)
+        recent.worker_returns = self.facts.worker_returns
+        for name, keys in self.facts.updated.items():
+            profiles = getattr(self.facts, name)
+            setattr(recent, name, {key: profiles[key] for key in keys})
+        self.facts.updated.clear()
+        return recent.records()
 
     def records(self) -> list[dict]:
         """The facts, the retention candidates still alive checked first; a running
