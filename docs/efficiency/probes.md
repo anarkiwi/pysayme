@@ -48,8 +48,13 @@ PySayMe retries that observation or changed run once. Persistent regrouping
 makes the test or affected array inconclusive. Functions whose values vary
 between observations are left out of digest comparisons.
 
-Each child gets a private directory for pytest temporary fixtures and Python's
-default temporary files. The parent removes it even if the child dies. PySayMe
+Each replay has its own temporary directory. Use pytest's `tmp_path`,
+`tempfile.TemporaryDirectory()` or `tempfile.TemporaryFile(dir=tmp_path)`
+for scratch writes. In a fresh interpreter the private `TMPDIR` is available
+during collection. A fork inherits files opened before the replay, so create
+temporary files inside the test or its fixtures. An explicit destination
+outside the private directory (even a shared `/tmp` path) is blocked.
+The parent removes the private directory even if the child dies. PySayMe
 compares the relative paths and contents of audited temporary outputs that
 remain at teardown. If the two observations agree and changing an array
 changes these files, the probe records a difference (`void: false` for a
@@ -62,7 +67,9 @@ An array-specific skip names its `func` and `index`.
 - `unstable` means persistent worker regrouping or baseline disagreement on
   the outcome, return sequences or temporary outputs.
 - `file_write` means a replay had unreadable outputs or attempted a blocked
-  write. PySayMe blocks audited opens for writing outside the private directory
+  write. The report names the closest project line for the blocked write,
+  such as `file_write at src/save.py:42`. The fact stores it in `site`.
+  PySayMe blocks audited opens for writing outside the private directory
   and direct writes to unrecognized file handles or descriptors above 2.
   A blocked baseline skips the test. A write specific to a changed array skips
   that array alone. The ordinary test can still write.

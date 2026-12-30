@@ -205,7 +205,8 @@ def _probe_notes(facts, rules):
         print(f"\npysayme: {len(found['skipped'])} inconclusive probes:")
         for r in found["skipped"][:LISTED]:
             target = f" {r['func']}{churn.position(r['index'])}" if "func" in r else ""
-            print(f"  {r['test']}{target}: {r['why']}")
+            site = f" at {r['site']}" if r.get("site") else ""
+            print(f"  {r['test']}{target}: {r['why']}{site}")
 
 
 def size(n):

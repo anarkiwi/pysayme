@@ -501,7 +501,7 @@ THREADED = {
 }
 
 
-def test_no_fork_while_threads_run_and_skips_are_not_failures(tmp_path):
+def test_no_fork_while_threads_run_and_skips_are_not_failures(tmp_path, capsys):
     write_tree(tmp_path, THREADED)
     facts = collect(
         tmp_path, tmp_path / "f.jsonl", "--backend", "probes", "--min-bytes", "4096",
@@ -513,6 +513,16 @@ def test_no_fork_while_threads_run_and_skips_are_not_failures(tmp_path):
     assert "test_a_before" not in why
     assert "test_b_worker" not in why
     assert why["test_b_changed_output"]["why"] == "file_write"
+    lines = (tmp_path / "tests/test_proj.py").read_text().splitlines()
+    for test, expected in [
+        ("test_b_changed_output", 'with open("counterfactual"'),
+        ("test_b_writes", 'with open("result"'),
+    ]:
+        path, number = why[test]["site"].rsplit(":", 1)
+        assert path == "tests/test_proj.py"
+        assert expected in lines[int(number) - 1]
+    assert main(["churn", "report", str(tmp_path / "f.jsonl")]) == 0
+    assert f"file_write at {why['test_b_writes']['site']}" in capsys.readouterr().out
     assert not (tmp_path / "counterfactual").exists()
     assert why["test_b_writes"]["why"] == "file_write"
     assert len((tmp_path / "result").read_text().splitlines()) == 1
@@ -594,6 +604,7 @@ def test_replay_detects_preopened_output_and_abnormal_exit(tmp_path, monkeypatch
     for name in ("test_write", "test_exit"):
         prober.probe(types.SimpleNamespace(config=config, nodeid=f"test_io.py::{name}"))
     assert [r["why"] for r in prober.rows] == ["file_write", "died"]
+    assert prober.rows[0]["site"] == "test_io.py:6"
     assert (tmp_path / "result").read_bytes() == b""
 
 
@@ -645,10 +656,20 @@ def test_temporary_inputs_and_array_specific_output(tmp_path):
                     return 1
             """,
             "tests/test_temp.py": """
+                import os
                 import tempfile
                 from proj import compute
 
+                private = tempfile.TemporaryDirectory()
+                early = open(os.path.join(private.name, "early"), "wb")
+
                 def test_data(tmp_path):
+                    early.write(b"input")
+                    early.close()
+                    private.cleanup()
+                    with tempfile.TemporaryFile(dir=tmp_path) as data:
+                        data.write(b"input")
+                        os.write(data.fileno(), b"data")
                     (tmp_path / "input").write_bytes(b"")
                     with tempfile.TemporaryDirectory() as scratch:
                         with open(scratch + "/data", "wb") as stream:
@@ -668,11 +689,11 @@ def test_temporary_inputs_and_array_specific_output(tmp_path):
         passed=True,
     )
     assert facts.headers[0]["metrics"] == ["void"]
+    assert not facts.skipped
     assert {r["func"]: r["void"] for r in facts.probes} == {
         "proj.py:unused": True,
         "proj.py:saved": False,
     }
-    assert not facts.skipped
 
 
 def test_boolean_perturbations_are_identical():
@@ -870,3 +891,37 @@ def test_parallel_half_checks_stop_after_a_change():
     assert len(halves) == 4 and all(name.endswith("@nan") for name in halves)
     assert not any(prober.rows[0]["halves"].values())
     assert prober.rows[0]["round"] is False
+
+
+def test_temporary_descriptors_require_private_regular_files(tmp_path, monkeypatch):
+    scratch = tmp_path / "work"
+    scratch.mkdir()
+    watch = probes.Watch(scratch=scratch)
+    file = scratch / "file"
+    with file.open("wb") as stream:
+        fd = stream.fileno()
+        assert watch._private_fd(fd, "app.py:1")
+        stream.write(b"first")
+        stream.flush()
+        assert list(watch.files()) == ["file"]
+        alias = tmp_path / "external"
+        alias.hardlink_to(file)
+        assert not watch._private_fd(fd, "app.py:2")
+        alias.unlink()
+
+        def no_proc(_):
+            raise FileNotFoundError
+
+        monkeypatch.setattr(os, "readlink", no_proc)
+        assert watch._private_fd(fd, "app.py:3")
+        file.unlink()
+        assert not watch._private_fd(fd, "app.py:4")
+
+
+def test_unreadable_temporary_output_preserves_project_site(tmp_path):
+    watch = probes.Watch(scratch=tmp_path)
+    path = tmp_path / "out"
+    assert watch._temporary(path, "app.py:6")
+    path.mkdir()
+    assert watch.files() is None
+    assert watch.site == "app.py:6"

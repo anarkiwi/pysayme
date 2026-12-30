@@ -274,7 +274,8 @@ class Watch(trace.Tool):
 
     def __init__(self, target=None, min_bytes=MIN_BYTES, scratch=None):
         self.scratch = scratch
-        self.outputs = set()
+        self.outputs = {}
+        self.site = None
         self.target = target
         self.min_bytes = min_bytes
         self.prints: list = []
@@ -286,26 +287,59 @@ class Watch(trace.Tool):
         self.lock = threading.Lock()
         self.skip = None
 
-    def _temporary(self, path):
+    def _temporary(self, path, site=None):
         if self.scratch is None:
             return False
         try:
             resolved = Path(os.fsdecode(path)).resolve()
             if not resolved.is_relative_to(self.scratch):
                 return False
-            if resolved.exists() and resolved.stat().st_nlink > 1:
-                return False
-            self.outputs.add(resolved)
+            try:
+                info = resolved.stat()
+            except FileNotFoundError:
+                pass
+            else:
+                if stat.S_ISDIR(info.st_mode):  # TemporaryFile opens its directory.
+                    return True
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                    return False
+            self.outputs[resolved] = site
             return True
         except (ValueError, OSError, RuntimeError):
             return False
 
+    def _private_fd(self, fd, site):
+        if self.scratch is None:
+            return False
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                return False
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        except OSError:
+            for path in self.outputs.copy():
+                try:
+                    if path.resolve() == path and os.path.samefile(path, fd):
+                        return True
+                except OSError:
+                    continue
+            return False
+        if not info.st_nlink:
+            return path.is_relative_to(self.scratch)
+        return self._temporary(path, site)
+
+    def _block(self, site):
+        self.site = self.site or site
+        self.skip = "file_write"
+        raise PermissionError("file output during a PySayMe probe")
+
     def files(self):
         """Content fingerprints of temporary outputs still present at teardown."""
         digests = {}
-        for path in self.outputs:
+        for path, site in self.outputs.items():
             try:
                 if path.resolve() != path or not stat.S_ISREG(path.stat().st_mode):
+                    self.site = self.site or site
                     return None
                 with path.open("rb") as stream:
                     key = str(path.relative_to(self.scratch))
@@ -313,6 +347,7 @@ class Watch(trace.Tool):
             except FileNotFoundError:
                 continue
             except OSError:
+                self.site = self.site or site
                 return None
         return digests
 
@@ -327,11 +362,11 @@ class Watch(trace.Tool):
             return
         frame = sys._getframe(1)
         while frame:
-            if self.name(frame.f_code):
-                if self._temporary(path):
-                    return
-                self.skip = "file_write"
-                raise PermissionError("file output during a PySayMe probe")
+            if rel := self.name(frame.f_code):
+                site = f"{rel}:{frame.f_lineno}"
+                if not self._temporary(path, site):
+                    self._block(site)
+                return
             frame = frame.f_back
 
     def name(self, code) -> str:
@@ -392,7 +427,7 @@ class Watch(trace.Tool):
 
     def called(self, code, _offset, function, arg):
         """Block direct writes through handles opened before the test."""
-        if not self.name(code):
+        if not (rel := self.name(code)):
             return sys.monitoring.DISABLE
         if function is os.write:
             fd = arg
@@ -409,14 +444,9 @@ class Watch(trace.Tool):
         else:
             return None
         if isinstance(fd, int) and fd > 2:
-            for path in self.outputs.copy():
-                try:
-                    if path.resolve() == path and os.path.samefile(path, fd):
-                        return None
-                except OSError:
-                    continue
-            self.skip = "file_write"
-            raise PermissionError("file output during a PySayMe probe")
+            site = f"{rel}:{sys._getframe(1).f_lineno}"
+            if not self._private_fd(fd, site):
+                self._block(site)
         return None
 
     def start(self) -> bool:
@@ -482,7 +512,6 @@ def single_threaded() -> None:
 
 def _observe(item, target, min_bytes, nextitem, directory):
     scratch = directory.resolve() / "work"
-    scratch.mkdir()
     tempfile.tempdir = os.environ["TMPDIR"] = str(scratch)
     factory = getattr(item.config, "_tmp_path_factory", None)
     if factory is not None:
@@ -499,6 +528,7 @@ def _observe(item, target, min_bytes, nextitem, directory):
         {
             "skip": watch.skip,
             "files": watch.files(),
+            "site": watch.site,
             "outcome": [(r.when, r.outcome) for r in reports],
             "passed": all(r.outcome == "passed" for r in reports),
             "prints": watch.prints,
@@ -510,6 +540,17 @@ def _observe(item, target, min_bytes, nextitem, directory):
 
 class _Inconclusive(Exception):
     """A replay could not produce a verdict."""
+
+    def __init__(self, reason, site=None):
+        super().__init__(reason)
+        self.site = site
+
+    def record(self, item, **target):
+        """A skipped test or array, with the first blocked write when known."""
+        row = {"kind": "probe_skip", "test": item.nodeid, "why": str(self), **target}
+        if self.site:
+            row["site"] = self.site
+        return row
 
 
 class _Died(_Inconclusive):
@@ -542,6 +583,7 @@ def _fresh(item, target, min_bytes, directory):
     root = config.rootpath
     output = Path(directory, "run.json")
     env = os.environ.copy()
+    env["TMPDIR"] = str(directory / "work")
     for key in (
         ENV,
         "PYTEST_ADDOPTS",
@@ -623,6 +665,7 @@ def run(item, target=None, min_bytes=MIN_BYTES, *, fresh=False):
     """Observe one isolated run of a test, returning None if it died."""
     execute = _fresh if fresh or not _can_fork() else _fork
     with tempfile.TemporaryDirectory() as directory:
+        Path(directory, "work").mkdir()
         payload = execute(item, target, min_bytes, Path(directory))
     if not payload:
         return None
@@ -632,7 +675,9 @@ def run(item, target=None, min_bytes=MIN_BYTES, *, fresh=False):
     except (ValueError, KeyError, TypeError):
         return None
     if result["skip"]:
-        raise _Inconclusive(result["skip"])
+        raise _Inconclusive(result["skip"], result.get("site"))
+    if result.get("files", {}) is None:
+        raise _Inconclusive("file_write", result.get("site"))
     return result
 
 
@@ -770,9 +815,7 @@ class Prober:
         try:
             self._probe(item)
         except _Inconclusive as exc:
-            self.rows.append(
-                {"kind": "probe_skip", "test": item.nodeid, "why": str(exc)}
-            )
+            self.rows.append(exc.record(item))
 
     def _baseline(self, item, base):
         for _ in range(2):
@@ -817,15 +860,7 @@ class Prober:
             except _Died:
                 raise
             except _Inconclusive as exc:
-                rows.append(
-                    {
-                        "kind": "probe_skip",
-                        "test": item.nodeid,
-                        "func": func,
-                        "index": at,
-                        "why": str(exc),
-                    }
-                )
+                rows.append(exc.record(item, func=func, index=at))
         self.rows.extend(rows)
         for key in completed:
             self.counts[key] += 1

@@ -1,0 +1,135 @@
+"""Function advice grounded in caller-specific cProfile and Memray records."""
+
+import marshal
+
+import pytest
+
+from pysayme import advise, churn, cli, load_config
+
+NUMPY = "/venv/site-packages/numpy"
+ROTATE = "/venv/site-packages/scipy/ndimage/_interpolation.py"
+
+
+def _profile(tmp_path, source, edges):
+    module = tmp_path / "work.py"
+    module.write_text(source)
+    config = tmp_path / "pyproject.toml"
+    config.write_text('[tool.pysayme]\nroots = ["work.py"]\n')
+    key = (str(module), 1, "f")
+    stats = {key: (1, 1, 0.1, 1.0, {})}
+    for path, name, elapsed in edges:
+        stats[(path, 20, name)] = (10, 10, 5.0, 5.0, {key: (2, 2, elapsed, elapsed)})
+    output = tmp_path / "out.prof"
+    with output.open("wb") as stream:
+        marshal.dump(stats, stream)
+    return config, output
+
+
+def _run(tmp_path, body, edges):
+    source = "def f(x):\n    " + body.replace("\n", "\n    ")
+    config, output = _profile(tmp_path, source, edges)
+    return advise.scan(
+        source, "work.py", load_config(config), profile=advise.Profile(output)
+    )
+
+
+def test_numpy_dominates_without_a_loop(tmp_path):
+    items = _run(
+        tmp_path,
+        "return nanmean(masked_array(x))",
+        [
+            (NUMPY + "/ma/core.py", "masked_array", 0.35),
+            (NUMPY + "/lib/_nanfunctions_impl.py", "nanmean", 0.4),
+            ("~", "<built-in method builtins.len>", 0.1),
+        ],
+    )
+    assert {i.kind for i in items} == {"DEPENDENCY", "MASKED_ARRAY"}
+    assert all("0.75s" in i.why and "of 1s" in i.why for i in items)
+    assert NUMPY in items[0].action and "validity mask" in items[1].action
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return rotate(x)[:, :3]",
+        "img = rotate(x)\nreturn img[5:8, :]",
+        "return rotate(x)[::4]",
+        "return rotate(x)[..., 1]",
+    ],
+)
+def test_only_a_window(tmp_path, body):
+    items = _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+    assert len(items) == 1 and items[0].kind == "SLICED_RESULT"
+    assert "0.4s" in items[0].why and "rotate(x)" in items[0].source
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return rotate(x)[:]",
+        "return rotate(x)[::-1]",
+        "return rotate(x)[:-1]",
+        "img = rotate(x)\nreturn img, img[:3]",
+        "global img\nimg = rotate(x)\nreturn img[:3]",
+        "return rotate(x)[:3], rotate(x)",
+        "return rotate(x)[...]",
+        "return rotate(x)[mask]",
+    ],
+)
+def test_ambiguous_or_full_use(tmp_path, body):
+    assert not _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+
+
+def test_advice_joins_churn_by_function(tmp_path, capsys):
+    config, output = _profile(tmp_path, "def f(x): return x", [])
+    path = tmp_path / "churn"
+    args = ["advise", "--config", str(config), "--churn", str(path)]
+    assert cli.main(args) == 2
+    args += ["--profile", str(output)]
+    assert cli.main(args) == 2
+    assert "no Memray volume" in capsys.readouterr().err
+    churn.append(
+        path,
+        [
+            {
+                "kind": "volume",
+                "func": "work.py:" + name,
+                "inclusive": size,
+                "self": 1,
+                "inclusive_allocations": 1,
+                "self_allocations": 1,
+            }
+            for name, size in [("f", 5000000), ("other", 3000000), ("f", 2000000)]
+        ],
+    )
+    assert cli.main(args) == 0
+    report = capsys.readouterr().out
+    assert "ALLOCATION" in report and "7.0 MB allocated" in report and "1s" in report
+
+
+def test_external_module_and_ambiguous_callee(tmp_path):
+    items = _run(
+        tmp_path,
+        "return rotate(x)[:5]",
+        [("/outside/transform.py", "rotate", 0.7), (ROTATE, "rotate", 0.1)],
+    )
+    assert [i.kind for i in items] == ["DEPENDENCY"]
+    assert "/outside/transform.py" in items[0].action
+
+
+def test_include_profiled_dependency(tmp_path, capsys):
+    package = tmp_path / ".venv/site-packages/imaging"
+    package.mkdir(parents=True)
+    dependency = package / "transform.py"
+    dependency.write_text("\n" * 19 + "def rotate(xs):\n    for x in xs: print(x)\n")
+    config, prof = _profile(
+        tmp_path, "def f(x): return rotate(x)", [(str(dependency), "rotate", 0.8)]
+    )
+    args = ["advise", "--profile", str(prof), "--config", str(config)]
+    assert cli.main(args) == 0
+    assert f"--include-dependency {package}" in capsys.readouterr().out
+    assert cli.main([*args, "--include-dependency", str(package)]) == 0
+    result = capsys.readouterr().out
+    assert "transform.py:21 rotate" in result and "DEPENDENCY" not in result
+    assert cli.main([*args, "--include-dependency", str(package / "missing")]) == 2
+    assert "no profiled Python sources" in capsys.readouterr().err

@@ -119,7 +119,7 @@ def parser():
     c.add_argument("--all", action="store_true", help="include allowlisted matches")
     d = sub.add_parser(
         "advise",
-        help="rank loops by static estimates or --profile function times (never fails)",
+        help="rank refactors by static estimates or --profile function times (never fails)",
     )
     _common(d)
     d.add_argument("--top", type=int, default=20, help="items to show (0: all)")
@@ -130,6 +130,18 @@ def parser():
     d.add_argument(
         "--profile",
         help="pstats file (python -m cProfile -o out.prof ...): rank by measured time",
+    )
+    d.add_argument(
+        "--include-dependency",
+        metavar="PATH",
+        action="append",
+        default=[],
+        help="also scan profiled Python files under this dependency (repeatable)",
+    )
+    d.add_argument(
+        "--churn",
+        metavar="PATH",
+        help="with --profile, show Memray allocation volume from churn facts",
     )
     d.add_argument(
         "--include-unprofiled",
@@ -164,6 +176,21 @@ def _advise(a):
             prof = advise.Profile(a.profile)
         except (OSError, EOFError, TypeError, ValueError) as err:
             print(f"pysayme: cannot read profile {a.profile}: {err}", file=sys.stderr)
+            return 2
+    if a.churn or a.include_dependency:
+        if prof is None:
+            print(
+                "pysayme: --churn and --include-dependency require --profile",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            for root in a.include_dependency:
+                prof.include(root, files, cfg)
+            if a.churn:
+                prof.allocations(a.churn)
+        except (KeyError, TypeError, ValueError, OSError) as err:
+            print(f"pysayme: {err}", file=sys.stderr)
             return 2
     found = advise.advise(
         files, cfg, a.top, a.min_score, tuple(a.kind or ()), prof, a.include_unprofiled

@@ -16,8 +16,8 @@ REPEATED    a scan or sort of a loop-invariant collection on every iteration
 GIL_THREADS a thread pool runs pure-Python loops, which the GIL runs one at a time
 NOGIL_MISSING  a numba function without ``nogil=True`` submitted to a thread pool
 
-The cost model is static: an iterable of unknown size counts as `UNKNOWN_TRIP` items,
-an array as `ARRAY_TRIP`, and each node, call and nested loop adds weight.
+Loop weights use unambiguous callee counts when available. Static estimates
+use UNKNOWN_TRIP for unknown lengths and ARRAY_TRIP for arrays.
 Independence of iterations assumes the callees are pure; the advice says so.
 Thread-pool advice assumes callees outside `NOGIL_ROOTS` / `NOGIL_CALLS` and I/O hold
 the GIL.
@@ -30,14 +30,12 @@ from __future__ import annotations
 
 import ast
 import math
-import pstats
-from pathlib import Path
 from collections import defaultdict
-from typing import NamedTuple
 
-from . import callfacts, vectorize
+from . import callfacts, hotspots, vectorize
 from .controlflow import FlowScope
 from .extract import COMMUTATIVE, DEFS, SCOPES
+from .hotspots import Advice, Profile
 from .passes import LOOPS, PassManager, analysis, function_index
 from .vecexpr import (
     ARRAY,
@@ -133,55 +131,6 @@ ADVICE = {
     "NOGIL_MISSING": "compiled without nogil=True, so the threads run it one at a time: "
     "add nogil=True to the decorator so they run it in parallel",
 }
-
-
-class Profile:  # pylint: disable=too-few-public-methods
-    """Measured time per function, from a pstats file (``python -m cProfile -o out.prof``).
-
-    A pstats file has no per-loop times, so a function's time is shared among its advised
-    loops by their static cost. Which time depends on what the advice removes: kinds that
-    run the body across cores (`CUMULATIVE_KINDS`) gain from the callees' time too, while
-    a rewrite that only removes interpreter overhead (vectorize, JIT, a better algorithm)
-    leaves the callees as slow as they were, so it is scored on the function's own time.
-    """
-
-    def __init__(self, path):
-        stats = pstats.Stats(str(path)).stats  # pylint: disable=no-member
-        self.rows = [
-            (Path(f).as_posix(), line, name, ct, tt, calls)
-            for (f, line, name), (_, calls, tt, ct, _) in stats.items()
-        ]
-
-    def find(self, rel, name, lo, hi):
-        """(cumulative seconds, own seconds, calls) of the function `name` defined on lines
-        lo..hi of `rel`, or None when the profile never saw it run."""
-        hits = [
-            (ct, tt, calls)
-            for f, line, n, ct, tt, calls in self.rows
-            if n == name and lo <= line <= hi and (f == rel or f.endswith("/" + rel))
-        ]
-        if not hits:
-            return None
-        return tuple(sum(h[i] for h in hits) for i in range(3))
-
-
-class Advice(NamedTuple):
-    """One place worth refactoring."""
-
-    path: str
-    line: int
-    qualname: str
-    kind: str
-    score: float
-    why: str
-    action: str
-    source: str
-
-    def __str__(self):
-        return (
-            f"{self.score:5.1f}  {self.kind:<13} {self.path}:{self.line} {self.qualname}\n"
-            f"          {self.why}\n          -> {self.action}\n          `{self.source}`"
-        )
 
 
 class _Flow(ast.NodeVisitor):
@@ -391,6 +340,9 @@ class _Advisor:
         self.measured = measured
         self.out, self.marked = [], {}
         self.iterations = scope.iterations()
+        self.trips = hotspots.profile_trips(
+            scope, ctx.get("edges"), measured and measured[2]
+        )
         self.trace = ctx.get("trace")
         if self.trace is not None:
             for node in self.iterations:
@@ -436,6 +388,8 @@ class _Advisor:
 
     # -- cost ---------------------------------------------------------------------
     def trip(self, node):
+        if node in self.trips:
+            return self.trips[node]
         if isinstance(node, ast.While):
             return UNKNOWN_TRIP
         it = node.iter
@@ -645,7 +599,12 @@ class _Advisor:
                 shared=len(fl.shared),
                 early=fl.early,
             )
-        base = f"~{trip} iterations, per-iteration weight {per_iter:.0f}"
+        count = (
+            f"measured {trip:g} iterations per call"
+            if node in self.trips
+            else f"~{trip} iterations"
+        )
+        base = f"{count}, per-iteration weight {per_iter:.0f}"
         if carried:
             if self.numeric(node):
                 self.marked[id(node)] = "JIT"
@@ -1167,7 +1126,7 @@ def trace_loops(
     trace,
     libs=(),
     serial_cost=50_000,
-    profile=None,
+    profile: Profile | None = None,
     keep_unprofiled=False,
 ):
     """Return unranked advice and optionally record decisions keyed by loop node."""
@@ -1189,14 +1148,17 @@ def trace_loops(
     scopes = tuple(scopes)
     fields = _sequence_fields(tree, scopes)
     for qual, fn, sc in scopes:
-        if not profile:
-            measured = None
-        elif fn is None:
-            measured = profile.find(profile_path, "<module>", 1, 1)
-        else:
+        key = (profile_path, "<module>", 1, 1)
+        if profile and fn is not None:
             first = min([d.lineno for d in fn.decorator_list] + [fn.lineno])
-            measured = profile.find(profile_path, fn.name, first, fn.lineno)
-        out += _Advisor(sc, rel, qual, ctx, measured, fields.get(fn, ())).run()
+            key = (profile_path, fn.name, first, fn.lineno)
+        measured = profile.find(*key) if profile else None
+        ctx["edges"] = profile.edges(*key) if measured else {}
+        items = _Advisor(sc, rel, qual, ctx, measured, fields.get(fn, ())).run()
+        if measured and fn is not None:
+            evidence = hotspots.Evidence(rel, qual, measured, ctx["edges"], cfg)
+            evidence.extend(items, fn, sc, getattr(profile, "volumes", {}))
+        out += items
     return out
 
 

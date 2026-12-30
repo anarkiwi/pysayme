@@ -2,11 +2,11 @@
 
 # pylint: disable=redefined-outer-name,duplicate-code
 import ast
-import cProfile
-import importlib.util
+import sys
 import textwrap
 
 import pytest
+from conftest import launch
 
 from pysayme import Config, advise
 from pysayme.cli import main
@@ -696,12 +696,17 @@ def profiled(tmp_path):
     module.write_text(HOT)
     data = tmp_path / "data.txt"
     data.write_text("a b c\n" * 50)
-    spec = importlib.util.spec_from_file_location("work", module)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    prof = cProfile.Profile()
-    prof.runcall(mod.hot, [str(data)] * 20)
-    prof.dump_stats(str(tmp_path / "out.prof"))
+    launch(
+        [
+            sys.executable,
+            "-c",
+            "import cProfile, sys, work; cProfile.run('work.hot([sys.argv[1]] * 80)', sys.argv[2])",
+            data,
+            tmp_path / "out.prof",
+        ],
+        cwd=module.parent,
+        check=True,
+    )
     return tmp_path
 
 
@@ -713,7 +718,7 @@ def test_profile_ranks_by_measured_time_and_drops_what_never_ran(profiled):
     prof = advise.Profile(profiled / "out.prof")
     got = advise.advise(files, cfg, top=0, min_score=0, profile=prof)
     assert {a.qualname for a in got} == {"hot"}
-    assert all("measured" in a.why for a in got)
+    assert any("measured 80 iterations per call" in a.why for a in got)
     both = advise.advise(
         files, cfg, top=0, min_score=0, profile=prof, keep_unprofiled=True
     )
