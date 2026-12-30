@@ -453,15 +453,47 @@ relative to the config directory.
 
 A pstats file records time per function. `advise` matches each function by file (equal, or
 a path ending in it), name, and a definition line between its first decorator and its
-`def`; the module body is matched as `<module>` at line 1. The function's time is shared
+`def`; the module body is matched as `<module>` at line 1. For loop advice the time is shared
 among its advised loops by their static cost, and the score is `10 * log10(1 + seconds *
 share * 1e6 * gain / 1000)`. Which time depends on the kind: `PARALLEL`, `CONCURRENT`,
 `SERIAL`, `GIL_THREADS` and `NOGIL_MISSING` advice uses cumulative time, since running
-iterations side by side also saves the callees' time. Every other kind removes only
+iterations side by side also saves the callees' time. Other loop advice removes only
 interpreter overhead and leaves the callees as slow as before, so it uses the function's
 own time, and its note says which. Functions the profile never saw run are dropped;
 `--include-unprofiled` lists them at score 0. Per-loop times need a line profiler; Scalene
 output is not read. An unreadable profile exits 2.
+
+When a direct call runs once on every iteration of an unconditional outer
+loop, PySayMe divides its caller-specific count by the enclosing function's
+invocation count. This gives mean iterations per call. Short measured loops
+below `--min-trip` skip pool advice. Ambiguous sites, conditional paths,
+nested loops and conflicting counts keep the static estimate.
+
+A function can also get advice without any loop. These scores use the
+measured seconds directly, with unit gain and no loop weighting.
+
+- `DEPENDENCY` identifies a package or external file taking more than half
+  the function's cumulative time in direct calls. Rerun with the suggested
+  `--include-dependency PATH` to analyze the profiled Python files there
+  alongside your project, including those in a Git-ignored environment.
+- `MASKED_ARRAY` identifies a majority spent in direct NumPy masked-array
+  or `nan*` calls. Check NaN handling and masks before sharing a validity mask.
+- `SLICED_RESULT` identifies a timed external call with a single sliced use,
+  either directly or through one local assignment. Check the slice against
+  the actual dimensions. Profiles record neither output shapes nor how
+  much work a smaller output would save.
+
+To see heap traffic next to time, collect Memray facts for the same workload.
+
+```
+pysayme churn collect --backend memray --facts heap.jsonl -- tests/test_hot_path.py
+pysayme advise --profile out.prof --churn heap.jsonl
+```
+
+The join uses project-relative paths and qualified function names. Inclusive
+bytes sum all recorded calls and their callees. They measure allocation
+volume, so adding caller and callee totals would double count. A match with
+no other advice gets an `ALLOCATION` entry ranked by cumulative time.
 
 ### Flags
 
@@ -471,6 +503,8 @@ output is not read. An unreadable profile exits 2.
 | `--min-score S` | `10.0` | score floor |
 | `--kind K ...` | all | only these kinds, e.g. `PARALLEL JIT` |
 | `--profile PATH` | | rank by a cProfile pstats file's measured time |
+| `--churn PATH` | | attach Memray volume from saved churn facts |
+| `--include-dependency PATH` | | scan profiled files in this dependency (repeatable) |
 | `--include-unprofiled` | off | with `--profile`, also list functions it never saw run |
 | `--min-trip N` | `vectorize-min-trip` | smallest trip count considered |
 

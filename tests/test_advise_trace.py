@@ -1,9 +1,11 @@
 """Production advisor decisions on the original analyzer's syntax nodes."""
 
 import ast
+import sys
 import json
 
 import pytest
+from conftest import launch
 
 from pysayme import Config, advise, vectorize
 
@@ -134,11 +136,61 @@ def test_small_formatting_dictionary(view):
 
 
 def test_dictionary_expansion_or_intervening_mutation_is_unknown():
-    records = _trace("""
+    source = """
 def show(extra):
     for key in {'x': 1, **extra}: print(key)
     d = {}
     d.update(extra)
     for key in d: print(key)
-""")
+"""
+    records = _trace(source)
     assert [r["trip"] for r in records] == [advise.UNKNOWN_TRIP] * 2
+
+
+def _measured(tmp_path, body):
+    source = """
+def work(x):
+    return sum(i for i in range(x))
+
+def run(xs):
+"""
+    source += body
+    module = tmp_path / "audit.py"
+    module.write_text(
+        source + "\nfor _ in range(40): run(range(4))\n", encoding="utf-8"
+    )
+    path = tmp_path / "out.prof"
+    launch([sys.executable, "-m", "cProfile", "-o", path, module], check=True)
+    return _trace(source), _trace(source, advise.Profile(path))
+
+
+def test_short_measured_loops_suppress_pool_advice(tmp_path):
+    static, measured = _measured(
+        tmp_path,
+        """
+    for x in xs:
+        work(x)
+    for x in xs[::2]:
+        print(x)
+""",
+    )
+    assert [r["findings"][0]["kind"] for r in static] == ["PARALLEL", "CONCURRENT"]
+    assert [r["trip"] for r in measured] == [4, 2]
+    assert all(r["reason"] == "below minimum trip count" for r in measured)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    for x in xs:\n        if x: work(x)",
+        "    for x in xs:\n        x and work(x)",
+        "    for x in xs:\n        if x: continue\n        work(x)",
+        "    for x in xs:\n        work(x)\n    work(1)",
+        "    other = work\n    for x in xs: work(x)\n    other(1)",
+        "    for x in xs:\n        for y in xs: work(y)",
+        "    if xs:\n        for x in xs: work(x)",
+    ],
+)
+def test_non_unique_or_conditional_counts_are_not_trips(tmp_path, body):
+    _, measured = _measured(tmp_path, body)
+    assert all(r["trip"] == advise.UNKNOWN_TRIP for r in measured)
