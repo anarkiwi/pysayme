@@ -4,6 +4,7 @@ import ast
 import math
 import os
 import pstats
+import shlex
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import NamedTuple
@@ -40,6 +41,8 @@ class Profile:
         self._names = defaultdict(list)
         self._out = defaultdict(dict)
         self.volumes = {}
+        self.sources = {}
+        self.included = set()
         for key, (_, calls, own, total, callers) in stats.items():
             row = (*key, total, own, calls)
             self.rows.append(row)
@@ -79,7 +82,7 @@ class Profile:
         """Include only profiled Python files under an explicitly requested dependency."""
         root = Path(root).resolve()
         seen = {path.resolve() for path, _, _ in files}
-        paths = {Path(row[0]) for row in self.rows if row[0].endswith(".py")}
+        paths = {cfg.base / row[0] for row in self.rows if row[0].endswith(".py")}
         matched = False
         for path in sorted(paths):
             if not path.is_relative_to(root) or not path.resolve().is_relative_to(root):
@@ -90,17 +93,28 @@ class Profile:
                     files.append((path, os.path.relpath(path, cfg.base), ""))
         if not matched:
             raise ValueError(f"no profiled Python sources under {root}")
-        cfg.roots = [*cfg.roots, root]
+        self.included.add(root)
 
     def allocations(self, path):
         """Join inclusive heap volume by the project's qualified function key."""
-        facts = churn.load(path, include=lambda row: row.get("kind") == "volume")
-        if not facts.volumes:
+        totals = Counter()
+        within = defaultdict(Counter)
+        for row in churn.read_records(path):
+            if row.get("kind") == "volume":
+                totals[row["func"]] += row["inclusive"]
+            elif row.get("kind") == "site" and row.get("func") and row.get("within"):
+                source = row["within"].rpartition(":")[0]
+                within[row["func"]][source] += row["volume"]
+        if not totals:
             raise ValueError("no Memray volume records")
-        self.volumes = {
-            k.replace(".<locals>.", "."): v["inclusive"]
-            for k, v in facts.volumes.items()
-        }
+        self.volumes = {}
+        self.sources = {}
+        for func, size in totals.items():
+            key = func.replace(".<locals>.", ".")
+            self.volumes[key] = size
+            for source, amount in within[func].most_common(1):
+                if source and 2 * amount > size:
+                    self.sources[key] = (source, amount)
 
 
 def _edge_counts(scope, edges):
@@ -145,17 +159,26 @@ def profile_trips(scope, edges, calls):
     if not graph.complete:
         return {}
     counts = _edge_counts(scope, edges)
+    if not counts:
+        return {}
+    nested = {
+        b
+        for loop in graph.loops.values()
+        if loop.parent and not graph.loops[loop.parent].parent
+        for b in loop.blocks
+    }
     flow = scope.flow()
     trips = {}
     for node, loop in graph.loops.items():
-        if loop.parent or not flow.dominates(loop.header, graph.exit):
+        if loop.parent or (calls > 1 and not flow.dominates(loop.header, graph.exit)):
             continue
         body = graph.starts[node.body[0]]
         ends = [*loop.backedges, *(b for b, _ in loop.exits if flow.dominates(body, b))]
         observed = {
             counts[graph.blocks[b].node]
             for b in loop.blocks
-            if graph.blocks[b].node in counts
+            if b not in nested
+            and graph.blocks[b].node in counts
             and flow.dominates(body, b)
             and all(flow.dominates(b, end) for end in ends)
         }
@@ -190,10 +213,20 @@ def _limited(index):
     if isinstance(index.step, ast.Constant) and isinstance(index.step.value, int):
         if index.step.value > 1:
             return True
+    if isinstance(index.upper, ast.Subscript) and _metadata(index.upper.value):
+        return False
     return isinstance(index.upper, ast.Constant) or (
         index.lower is not None
         and index.upper is not None
         and not isinstance(index.upper, ast.UnaryOp)
+    )
+
+
+def _metadata(parent):
+    return (
+        isinstance(parent, ast.Attribute)
+        and isinstance(parent.ctx, ast.Load)
+        and parent.attr in {"shape", "ndim", "size", "dtype", "strides", "nbytes"}
     )
 
 
@@ -203,8 +236,8 @@ def _windows(fn, scope):
         child: node for node in ast.walk(fn) for child in ast.iter_child_nodes(node)
     }
     names = defaultdict(list)
-    for node in parents:
-        if isinstance(node, ast.Name):
+    for node, parent in parents.items():
+        if isinstance(node, ast.Name) and not _metadata(parent):
             names[node.id].append(node)
     calls = defaultdict(list)
     for node in _own(fn.body):
@@ -275,17 +308,19 @@ class Evidence:  # pylint: disable=too-few-public-methods
             ),
         )
 
-    def extend(self, items, fn, scope, volumes):
+    def extend(self, items, fn, scope, profile):
         """Add non-loop findings and annotate all measured advice with heap traffic."""
         for dep, seconds in self.deps.most_common(1):
-            if seconds > self.total / 2:
+            if seconds > self.total / 2 and not any(
+                dep.is_relative_to(root) for root in getattr(profile, "included", ())
+            ):
                 items.append(
                     self._item(
                         fn,
                         "DEPENDENCY",
                         seconds,
                         dep.name,
-                        f"rerun with --include-dependency {dep}",
+                        f"rerun with --include-dependency {shlex.quote(str(dep))}",
                     )
                 )
         if self.masked > self.total / 2:
@@ -311,7 +346,8 @@ class Evidence:  # pylint: disable=too-few-public-methods
                             "if equivalent, compute only the requested region for small slices",
                         )
                     )
-        volume = volumes.get(f"{self.rel}:{self.qual}")
+        key = f"{self.rel}:{self.qual}"
+        volume = getattr(profile, "volumes", {}).get(key)
         if volume is not None:
             if not items:
                 items.append(
@@ -323,7 +359,9 @@ class Evidence:  # pylint: disable=too-few-public-methods
                         "inspect allocation sites in the Memray churn report",
                     )
                 )
+            detail = f"{churn.mb(volume)} allocated (inclusive)"
+            if key in profile.sources:
+                source, amount = profile.sources[key]
+                detail += f", including {churn.mb(amount)} in {source}"
             for i, item in enumerate(items):
-                items[i] = item._replace(
-                    why=f"{item.why}, {churn.mb(volume)} allocated (inclusive)"
-                )
+                items[i] = item._replace(why=f"{item.why}, {detail}")

@@ -67,6 +67,7 @@ def test_only_a_window(tmp_path, body):
     "body",
     [
         "return rotate(x)[:]",
+        "img = rotate(x)\nreturn img[0:img.shape[0]]",
         "return rotate(x)[::-1]",
         "return rotate(x)[:-1]",
         "img = rotate(x)\nreturn img, img[:3]",
@@ -133,3 +134,96 @@ def test_include_profiled_dependency(tmp_path, capsys):
     assert "transform.py:21 rotate" in result and "DEPENDENCY" not in result
     assert cli.main([*args, "--include-dependency", str(package / "missing")]) == 2
     assert "no profiled Python sources" in capsys.readouterr().err
+
+
+def test_strip_located_by_image_dimensions(tmp_path):
+    body = """image = rotate(x)
+mid = image.shape[0] // 2
+return image[mid-1:mid+1, :]"""
+    items = _run(tmp_path, body, [(ROTATE, "rotate", 0.7)])
+    assert any(item.kind == "SLICED_RESULT" for item in items)
+    assert not _run(
+        tmp_path,
+        body.replace("return", "consume(image)\nreturn"),
+        [(ROTATE, "rotate", 0.4)],
+    )
+
+
+def test_relative_dependency_keeps_slice_advice(tmp_path, capsys):
+    source = tmp_path / "image tools.py"
+    source.write_text("\n" * 19 + "def rotate(x): return x\n")
+    config, output = _profile(
+        tmp_path, "def f(x): return rotate(x)[:3]", [(source.name, "rotate", 0.7)]
+    )
+    args = ["advise", "--config", str(config), "--profile", str(output)]
+    assert cli.main(args) == 0
+    assert f"--include-dependency '{source}'" in capsys.readouterr().out
+    assert cli.main([*args, "--include-dependency", str(source)]) == 0
+    result = capsys.readouterr().out
+    assert "SLICED_RESULT" in result and "DEPENDENCY" not in result
+
+
+def test_join_reports_majority_allocation_source(tmp_path, capsys):
+    config, output = _profile(
+        tmp_path,
+        "def f(x): return nanmean(x)",
+        [(NUMPY + "/lib/_nanfunctions_impl.py", "nanmean", 0.8)],
+    )
+    path = tmp_path / "heap"
+    churn.append(
+        path,
+        [
+            {
+                "kind": "volume",
+                "func": "work.py:f",
+                "inclusive": 10000000,
+                "self": 0,
+                "self_allocations": 0,
+                "inclusive_allocations": 3,
+            },
+            *[
+                {
+                    "kind": "site",
+                    "func": "work.py:f",
+                    "within": f"numpy/ma/core.py:{line}",
+                    "volume": 3000000,
+                }
+                for line in (10, 20)
+            ],
+            {
+                "kind": "site",
+                "func": "work.py:other",
+                "within": "other.py:30",
+                "volume": 9000000,
+            },
+        ],
+    )
+    args = [
+        "advise",
+        "--config",
+        str(config),
+        "--profile",
+        str(output),
+        "--churn",
+        str(path),
+        "--kind",
+        "MASKED_ARRAY",
+    ]
+    assert cli.main(args) == 0
+    text = capsys.readouterr().out
+    assert "10.0 MB allocated (inclusive), including 6.0 MB in numpy/ma/core.py" in text
+    assert "0.8s" in text and "other.py" not in text
+
+
+def test_including_numpy_preserves_masked_call_evidence(tmp_path, capsys):
+    package = tmp_path / "site-packages/numpy"
+    core = package / "ma/core.py"
+    core.parent.mkdir(parents=True)
+    core.write_text("\n" * 19 + "def masked_array(x): return x\n")
+    config, prof = _profile(
+        tmp_path, "def f(x): return masked_array(x)", [(str(core), "masked_array", 0.9)]
+    )
+    args = ["advise", "--config", str(config), "--profile", str(prof)]
+    assert cli.main([*args, "--include-dependency", str(package)]) == 0
+    result = capsys.readouterr().out
+    assert "MASKED_ARRAY" in result and "DEPENDENCY" not in result

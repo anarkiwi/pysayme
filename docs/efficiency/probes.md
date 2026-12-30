@@ -71,6 +71,8 @@ An array-specific skip names its `func` and `index`.
   such as `file_write at src/save.py:42`. The fact stores it in `site`.
   PySayMe blocks audited opens for writing outside the private directory
   and direct writes to unrecognized file handles or descriptors above 2.
+  These checks also cover local tests and fixtures excluded from profiling.
+  Their temporary outputs still count when comparing replays.
   A blocked baseline skips the test. A write specific to a changed array skips
   that array alone. The ordinary test can still write.
 - `died` means a child failed to produce a result, including a timeout or

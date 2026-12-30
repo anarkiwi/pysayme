@@ -578,6 +578,7 @@ def test_fresh_interpreter_replays_selected_test(tmp_path, monkeypatch):
 
 
 def test_replay_detects_preopened_output_and_abnormal_exit(tmp_path, monkeypatch):
+    monkeypatch.setenv(trace.EXCLUDE, "test_io.py")
     write_tree(
         tmp_path,
         {
@@ -925,3 +926,55 @@ def test_unreadable_temporary_output_preserves_project_site(tmp_path):
     path.mkdir()
     assert watch.files() is None
     assert watch.site == "app.py:6"
+
+
+def test_excluded_tests_still_guard_writes_and_compare_temporary_files(tmp_path):
+    write_tree(
+        tmp_path,
+        {
+            "pyproject.toml": """
+                [tool.pysayme]
+                exclude = ["tests/**"]
+            """,
+            "proj.py": """
+                import numpy as np
+                def make():
+                    return np.arange(8192)
+                def compute():
+                    return make()
+            """,
+            "tests/conftest.py": """
+                import pytest
+                @pytest.fixture
+                def output(tmp_path_factory):
+                    return tmp_path_factory.mktemp("private") / "result"
+            """,
+            "tests/test_io.py": """
+                from pathlib import Path
+                from proj import compute
+
+                def test_external():
+                    with Path("external").open("ab") as stream:
+                        stream.write(b"x")
+
+                def test_private(output):
+                    output.write_bytes(compute().tobytes())
+            """,
+        },
+    )
+    facts = collect(
+        tmp_path, tmp_path / "probe.jsonl", "--backend", "probes", "--void-only",
+        passed=True,
+    )  # fmt: skip
+    assert (tmp_path / "external").read_bytes() == b"x"
+    assert facts.skipped == [
+        {
+            "kind": "probe_skip",
+            "test": "tests/test_io.py::test_external",
+            "why": "file_write",
+            "site": "tests/test_io.py:5",
+        }
+    ]
+    assert [(row["func"], row["void"]) for row in facts.probes] == [
+        ("proj.py:make", False)
+    ]
