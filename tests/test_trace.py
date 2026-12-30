@@ -1223,7 +1223,7 @@ class Gain:
 
     @staticmethod
     def square(values):
-        return values * values
+        return np.square(values)
 
     @classmethod
     def unit(cls, values):
@@ -1939,13 +1939,13 @@ def test_many_small_repeats_driven_by_tests_follow_trace_tests(tests):
 
 def test_the_start_callback_numbers_project_code_and_silences_libraries():
     # pylint: disable=protected-access
-    tr._PROJECT_FILES.clear()
+    tr._monitored_file.cache_clear()
     before = dict(tr._invocations())
     assert tr._started(json.dumps.__code__, 0) is sys.monitoring.DISABLE
     assert tr._started(signal.__code__, 0) is None
     assert tr._invocations() != before
     assert tr._started(None, 0) is None  # a fault is swallowed
-    tr._PROJECT_FILES.clear()
+    tr._monitored_file.cache_clear()
 
 
 def test_two_watchers_get_distinct_tool_ids_and_release_frees_them():

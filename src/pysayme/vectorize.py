@@ -959,9 +959,11 @@ def scan(source, rel, cfg, skipped=None):
         findings = sc.findings(rel, qual) if imported else ()
         out.extend(findings)
         if skipped is not None:
-            for line in provenance.untyped_loops(sc, findings):
-                if cfg.includes(rel, line):
-                    skipped.append((rel, line))
+            skipped.update(
+                rel
+                for line in provenance.untyped_loops(sc, findings)
+                if cfg.includes(rel, line)
+            )
     return out
 
 

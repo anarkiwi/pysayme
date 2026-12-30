@@ -265,8 +265,6 @@ _MONITOR: dict = {"tool": None}
 #: The serial of each invocation of a project function: its ``id(frame)`` on each thread.
 _INVOKED = threading.local()
 _SERIALS = itertools.count(1)
-#: Whether each file seen starting is project code, for the monitoring callback.
-_PROJECT_FILES: dict = {}
 #: Python library functions with local return events for direct project calls.
 _TIMED: set = set()
 _NATIVE = {id(kind) for kind in (types.BuiltinFunctionType, np.ufunc, type(np.sum))}
@@ -746,15 +744,15 @@ def _invocations() -> dict:
     return held
 
 
+_monitored_file = functools.cache(project_file)
+
+
 def _started(code, _offset):
     """``PY_START``: a project function's new invocation takes a new serial, so a frame
     address reused after a frame exits names a new invocation. A library's code stops
     reporting after its first start."""
     try:
-        project = _PROJECT_FILES.get(code.co_filename)
-        if project is None:
-            project = _PROJECT_FILES[code.co_filename] = project_file(code.co_filename)
-        if not project:
+        if not _monitored_file(code.co_filename):
             return sys.monitoring.DISABLE
         _invocations()[id(sys._getframe(1))] = next(_SERIALS)
     except Exception:  # pylint: disable=broad-exception-caught
@@ -764,10 +762,7 @@ def _started(code, _offset):
 
 def _library_call(code, _offset, function, _arg):
     """Time direct calls to unwrapped public NumPy and SciPy functions."""
-    project = _PROJECT_FILES.get(code.co_filename)
-    if project is None:
-        project = _PROJECT_FILES[code.co_filename] = project_file(code.co_filename)
-    if not project:
+    if not _monitored_file(code.co_filename):
         return sys.monitoring.DISABLE
     trace = _top()
     if trace is None or trace.depth():
@@ -849,7 +844,7 @@ def _monitor() -> bool:
     if _MONITOR["tool"] is not None:
         return True
     _INVOKED = threading.local()
-    _PROJECT_FILES.clear()
+    _monitored_file.cache_clear()
     # Never the debugger's or coverage's id (`TOOL_IDS`).
     events = sys.monitoring.events
     tool = watch(
