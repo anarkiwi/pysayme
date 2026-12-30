@@ -200,7 +200,7 @@ every test it runs; select tests on its command line, or leave `trace` off and u
 
 While a trace is entered it wraps the numpy and scipy primitives that cost something
 (`pysayme.trace.PRIMITIVES`: convolutions and correlations, the FFTs, resampling, filters,
-order statistics such as `median` and `sort`, `einsum`, `ndimage` filters and others) and
+order statistics such as `median` and `sort`, `einsum`, `ndimage` filters including `gaussian_filter1d` and others) and
 the functions the settings name. For each call it keeps the op, a key for each argument,
 the nearest three project frames, the project frames with their invocation serials, the
 process and the wall time. A traced call made inside a traced call, on the same thread, is
@@ -225,6 +225,14 @@ A call is keyed by its signature, with defaults applied, so `fft(x, 8)`, `fft(x,
   defaults hold, so `lambda v: v * k` made with two values of `k` is two calls;
 - an array by a blake2b digest of its dtype, shape and bytes;
 - a list, tuple, dict or dataclass by what it holds, to any depth.
+
+Corresponding NumPy and SciPy FFTs can share a duplicate group. For example,
+`numpy.fft.rfft(a=x)` and `scipy.fft.rfft(x, norm="backward")` match when
+both return the same dtype. The trace normalizes the input argument name,
+treats the default normalization as `"backward"` and omits an empty SciPy
+plan. Transform names, sizes, axes, input digests and output precision still
+distinguish calls. Mixed groups name both operations. Older trace files
+without result dtype information keep the libraries separate.
 
 An argument that has no value to read (an object with only a default `repr`, an object
 array, a device tensor whose `__array__` cannot copy to the host) makes the whole call
@@ -253,8 +261,17 @@ python -m pysayme.trace report .pysayme/trace.jsonl --top 25 [--json]
 | duplicates | the same op, parameters and input bytes more than once in a run, ranked by the time of every call after the first, with that time's share of all traced time |
 | shared | duplicates made under more than one `Trace.tag`; set `trace.tag` to the consumer that is running (a sensor, a pass) and work several consumers repeat shows as one row |
 | siblings | the same op on the same input bytes under different parameters, such as one signal transformed at two sizes; not mergeable as they stand, but one lower-level product may feed both |
+| library calls seen but not traced | direct calls from project code to unwrapped public NumPy and SciPy functions, ranked by total elapsed time |
 
-Each row names the call path, innermost first: `a.py:9<b.py:4<c.py:7`. `report` takes
+The last section (`untraced` in JSON) uses `sys.monitoring` when a tool ID
+is available. It includes ordinary synchronous Python functions and NumPy
+builtins, ufuncs and array function dispatchers. It excludes calls inside
+traced operations. These inclusive times can overlap other work, including
+callbacks. The trace records counts and time only for these calls. They
+cannot produce duplicate findings. Review the expensive ones for possible
+additions to `trace-primitives`.
+
+Each duplicate row names the call path, innermost first: `a.py:9<b.py:4<c.py:7`. `report` takes
 several files, and reads each file's `.gw<N>` and `.child-<pid>` companions.
 
 Around any code:

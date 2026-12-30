@@ -8,6 +8,7 @@ import sys
 import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -346,6 +347,51 @@ def test_the_watch_notes_candidates_and_changes_its_target(here):
     finally:
         target.stop()
     assert target.applied == 1 and not target.candidates
+
+
+def test_nested_target_isolated_from_siblings_and_input(monkeypatch):
+    @dataclass(slots=True)
+    class Result:
+        """A return with no instance dictionary."""
+
+        arrays: dict
+
+    watch = probes.Watch(min_bytes=1)
+    monkeypatch.setattr(watch, "name", lambda _: "proj.py")
+
+    def observed(inputs):
+        data = inputs.arrays["source"]
+        result = Result({"own": [data.copy(), data.copy()], "shared": data[:]})
+        watch.returned(observed.__code__, 0, result)
+        return result
+
+    source = Result({"source": np.arange(64)})
+    baseline = observed(source)
+    func = watch.prints[0][0]
+    assert set(watch.candidates) == {
+        (func, ".arrays['own'][0]"),
+        (func, ".arrays['own'][1]"),
+    }
+    watch.target = (func, ".arrays['own'][1]", "void@zero")
+    changed = observed(source)
+    assert watch.applied == 1
+    assert not changed.arrays["own"][1].any()
+    np.testing.assert_array_equal(changed.arrays["own"][0], np.arange(64))
+    np.testing.assert_array_equal(source.arrays["source"], np.arange(64))
+    assert probes.digest(baseline)[0] != probes.digest(changed)[0]
+
+
+def test_probe_selection_and_verdict_keep_mixed_paths(tmp_path):
+    prober = probes.Prober(void_only=True)
+    prober.run, _ = _runs({})
+    candidates = prober.run(Item())["candidates"]
+    candidates["p.py:f", "['dead']"] = candidates["p.py:f", -1]
+    prober.probe(Item())
+    path = tmp_path / "facts"
+    churn.append(path, prober.records())
+    facts = churn.load(path)
+    found = policy.sensitivity_verdict(facts, policy.Policy(probes_min_bytes=1)).found
+    assert set(found) == {"void:p.py:f", "void:p.py:f['dead']"}
 
 
 def test_worker_return_ownership_and_order(monkeypatch):

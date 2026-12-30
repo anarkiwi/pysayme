@@ -37,7 +37,6 @@ from .vecexpr import (
     FRESH,
     GROWERS,
     LIKELY,
-    NUMBA,
     PROVED,
     REDUCERS,
     REDUCE_OPS,
@@ -52,7 +51,6 @@ from .vecexpr import (
     _array,
     _assigned_name,
     _call,
-    _dotted,
     _len,
     _names,
     _np,
@@ -881,19 +879,6 @@ def _read_elsewhere(loop, grow, name):
     )
 
 
-def _decorated(fn, aliases):
-    for d in fn.decorator_list:
-        node = d.func if isinstance(d, ast.Call) else d
-        dotted = _dotted(node) or ""
-        full = aliases.get(dotted.split(".")[0], dotted.split(".")[0])
-        if (
-            full.split(".")[0] in ("numba", "cython")
-            or dotted.rsplit(".", 1)[-1] in NUMBA
-        ):
-            return True
-    return False
-
-
 def _helpers(tree):
     """Module-level one-expression functions that may be inlined, by dotted name."""
     out = {}
@@ -938,7 +923,7 @@ def scopes(tree, cfg, aliases=None):
             direct.update(cls.body)
     yield "<module>", None, module
     for qual, fn in _defs(tree.body):
-        if not _decorated(fn, aliases):
+        if not provenance.compiled(fn, aliases):
             scope = _Scope.of(fn, aliases, helpers, cfg)
             scope.module_bindings = module_names
             if fn in direct:
@@ -959,18 +944,26 @@ def excluded(rel, cfg):
     return any(fnmatch(rel, p) for p in cfg.vectorize_exclude)
 
 
-def scan(source, rel, cfg):
+def scan(source, rel, cfg, skipped=None):
     """Findings in one file's `source`."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return []
     aliases = import_map(tree)
-    if not array_imported(aliases, cfg):
+    imported = array_imported(aliases, cfg)
+    if not imported and (skipped is None or "for" not in source):
         return []
     out = []
     for qual, _, sc in scopes(tree, cfg, aliases):
-        out.extend(sc.findings(rel, qual))
+        findings = sc.findings(rel, qual) if imported else ()
+        out.extend(findings)
+        if skipped is not None:
+            skipped.update(
+                rel
+                for line in provenance.untyped_loops(sc, findings)
+                if cfg.includes(rel, line)
+            )
     return out
 
 
@@ -985,12 +978,12 @@ def read_sources(files, cfg):
             continue
 
 
-def find(files, cfg):
+def find(files, cfg, skipped=None):
     """Findings of every (path, rel, _) in `files`, deduplicated by allowlist key and
     filtered to `cfg.vectorize_confidence`."""
     out = {}
     for rel, text in read_sources(files, cfg):
-        for f in scan(text, rel, cfg):
+        for f in scan(text, rel, cfg, skipped):
             if f.tier == LIKELY and cfg.vectorize_confidence != LIKELY:
                 continue
             if cfg.includes(rel, f.line):

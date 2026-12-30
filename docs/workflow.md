@@ -150,7 +150,7 @@ apply thresholds of your own, run `churn diff` and read its JSON lines. See
 ### Memory verdicts
 
 The arrays, copies and probes backends' findings (`narrow:`, `replica:`, `broadcast:`, `retain:`,
-`astype:`, `void:`, `partial:`) use the allowlist. `churn verdicts` fails on them:
+`astype:`, `array:`, `void:`, `partial:`) use the allowlist. `churn verdicts` fails on them:
 
 ```bash
 pysayme churn collect --backend arrays --facts f.jsonl -- -n 4 tests

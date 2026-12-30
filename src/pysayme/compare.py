@@ -67,13 +67,18 @@ def _site_measures(facts: Facts):
                 yield f"test {test}", metric, got[metric]
 
 
+def position(index: int | str) -> str:
+    """Bracketed numeric index or a container path."""
+    return index if isinstance(index, str) else f"[{index}]"
+
+
 def _array_measures(facts: Facts):
     for got in facts.arrays.values():
-        key = f"array {got['func']}[{got['index']}] {got['dtype']}"
+        key = f"array {got['func']}{position(got['index'])} {got['dtype']}"
         yield key, "calls", got["calls"]
         yield key, "bytes_max", got["bytes"].high
     for (func, at, held), got in facts.replicas.items():
-        yield f"replica {func}[{at}] <- {held}", "count", got["count"]
+        yield f"replica {func}{position(at)} <- {held}", "count", got["count"]
     for got in facts.retained.values():
         yield f"retain {got['func']}{got['where']}", "drag", got["drag"]
 
@@ -118,8 +123,7 @@ def noise(runs: list) -> list[dict]:
 
 
 def _spread(facts: Facts, key) -> float | None:
-    """The run-to-run spread `facts` recorded for a measure: 0 when it was measured and
-    held still, None when no noise was measured."""
+    """Return the run-to-run spread, zero for stable values or None without repeat runs."""
     got = facts.noise.get(key)
     if got is not None:
         return got["spread"]
@@ -130,7 +134,7 @@ def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
     """``delta`` records, one per measure that differs between `a` and `b` (every measure
     with `everything`): its value in each (None where absent), ``delta`` (``b - a``, an
     absent value counting 0), ``ratio`` (``b / a``, None without both or with ``a`` 0), and
-    ``noise``, the larger run-to-run spread either side measured (None if neither did),
+    ``noise``, the larger available spread (None without repeat runs),
     with ``within_noise`` (``|delta| <= noise``; None without a noise estimate)."""
     left, right = measures(a), measures(b)
     out = []

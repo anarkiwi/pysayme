@@ -668,21 +668,21 @@ class _Advisor:
     # -- algorithmic patterns -----------------------------------------------------
     def algorithmic(self, s, chain):
         chain_trip = math.prod(self.trip(c) for c in chain)
-        if not chain or chain_trip < self.ctx["min_trip"]:
-            if isinstance(s, ast.For):
-                self.pairwise(s, chain)
-            return
-        exprs = {
-            ast.For: lambda x: [x.iter],
-            ast.While: lambda x: [x.test],
-            ast.If: lambda x: [x.test],
-            ast.With: lambda x: [i.context_expr for i in x.items],
-            ast.Try: lambda x: [],
-        }.get(type(s), lambda x: [x])(s)
-        seen, stored = set(), _stores(chain)
-        for e in exprs:
-            for n in ast.walk(e):
-                self.pattern(n, s, stored, chain_trip, seen)
+        seen = set()
+        stored = _stores(chain)
+        if (
+            isinstance(s, ast.AugAssign)
+            and chain
+            and chain_trip >= self.ctx["min_trip"]
+        ):
+            self.pattern(s, s, stored, chain_trip, seen)
+        for part in ast.iter_child_nodes(s):
+            if isinstance(part, (ast.stmt, ast.ExceptHandler)):
+                continue
+            for node, trip, bound in self._expressions(part, chain_trip):
+                if trip < self.ctx["min_trip"] or (not chain and bound is None):
+                    continue
+                self.pattern(node, s, stored, trip, seen, bound or ())
         if isinstance(s, ast.For):
             self.pairwise(s, chain)
 
@@ -694,17 +694,18 @@ class _Advisor:
             else node.id in self.listish
         )
 
-    def pattern(self, n, s, stored, chain_trip, seen):
+    def pattern(self, n, s, stored, chain_trip, seen, bound=()):
         """Advice on node `n` of statement `s`, inside loops that store `stored`."""
-        if isinstance(n, ast.Compare) and any(
-            isinstance(o, (ast.In, ast.NotIn)) for o in n.ops
-        ):
-            right = n.comparators[-1]
-            if (
-                isinstance(right, ast.Name)
-                and self._linear(right)
-                and ("m", right.id) not in seen
-            ):
+        if isinstance(n, ast.Compare):
+            for op, right in zip(n.ops, n.comparators):
+                if (
+                    not isinstance(op, (ast.In, ast.NotIn))
+                    or not isinstance(right, ast.Name)
+                    or right.id in bound
+                    or ("m", right.id) in seen
+                    or not self._linear(right)
+                ):
+                    continue
                 seen.add(("m", right.id))
                 self.add(
                     s,
@@ -719,6 +720,8 @@ class _Advisor:
             and isinstance(n.func.value, ast.Name)
         ):
             name, attr = n.func.value.id, n.func.attr
+            if name in bound:
+                return
             if (
                 attr in ("index", "count", "remove")
                 and self._linear(n.func.value)
@@ -758,7 +761,12 @@ class _Advisor:
             and len(n.args) == 1
         ):
             a = n.args[0]
-            if isinstance(a, ast.Name) and a.id not in stored and a.id not in self.strs:
+            if (
+                isinstance(a, ast.Name)
+                and a.id not in stored
+                and a.id not in bound
+                and a.id not in self.strs
+            ):
                 if ("r", a.id, n.func.id) not in seen:
                     seen.add(("r", a.id, n.func.id))
                     self.add(
@@ -798,19 +806,35 @@ class _Advisor:
                 return
 
     # -- threads and the GIL --------------------------------------------------------
-    def calls(self, node, trip):
-        """(call, trip) of each call in expression `node` outside nested scopes, `trip`
-        scaled by the comprehensions around it."""
+    def _expressions(self, node, trip, bound=None):
+        """Calls and comparisons with their iteration counts and comprehension bindings."""
         if isinstance(node, SCOPES):
             return
         if isinstance(
             node, (ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)
         ):
-            trip *= math.prod(self.iter_trip(g.iter) for g in node.generators)
-        if isinstance(node, ast.Call):
-            yield node, trip
-        for c in ast.iter_child_nodes(node):
-            yield from self.calls(c, trip)
+            for gen in node.generators:
+                yield from self._expressions(gen.iter, trip, bound)
+                trip *= self.iter_trip(gen.iter)
+                bound = (bound or set()) | _stores([gen.target])
+                for condition in gen.ifs:
+                    yield from self._expressions(condition, trip, bound)
+            for part in (
+                (node.key, node.value)
+                if isinstance(node, ast.DictComp)
+                else (node.elt,)
+            ):
+                yield from self._expressions(part, trip, bound)
+            return
+        if isinstance(node, (ast.Call, ast.Compare)):
+            yield node, trip, bound
+        for child in ast.iter_child_nodes(node):
+            yield from self._expressions(child, trip, bound)
+
+    def calls(self, node, trip):
+        for expr, times, _ in self._expressions(node, trip):
+            if isinstance(expr, ast.Call):
+                yield expr, times
 
     @staticmethod
     def iter_key(it):

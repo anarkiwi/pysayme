@@ -162,3 +162,22 @@ def test_portable_traceback_order():
         traces=list(snapshot.traces), statistics=snapshot.statistics
     )
     assert list(_blocks(public)) == [(stack, 123)]
+
+
+def test_shared_allocation_is_split_by_caller(tmp_path, monkeypatch, capsys):
+    (tmp_path / "shared_alloc.py").write_text(
+        "held = []\n"
+        "def allocate(): held.append(bytearray(65536))\n"
+        "def keep(i):\n"
+        "    allocate()\n"
+        "    if i < 2: allocate()\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert main(["retention", "shared_alloc:keep", "--runs", "4"]) == 0
+    growing, plateau = capsys.readouterr().out.split("other sites with net growth")
+    assert (
+        "shared_alloc.py:2 called from " in growing and "shared_alloc.py:4:" in growing
+    )
+    assert (
+        "shared_alloc.py:2 called from " in plateau and "shared_alloc.py:5:" in plateau
+    )

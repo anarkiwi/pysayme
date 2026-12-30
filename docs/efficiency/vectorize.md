@@ -36,7 +36,11 @@ pysayme advise --profile out.prof   # ranked by measured time
 
 - Every function, method and nested function is its own scope, named by qualname; the
   module body is the scope `<module>`.
-- A file that imports no module of `array-libs` is skipped.
+- Only files importing an `array-libs` module produce vectorization findings.
+  The standalone command also counts unmatched `for` loops over unannotated
+  parameters, including direct iteration, slices, `enumerate`, `zip` and
+  `range(len(x))`. The count is informational. Annotate array parameters
+  with `numpy.ndarray` to let the matcher check those loops.
 - A function decorated by anything from `numba` or `cython`, or by a decorator named
   `jit`, `njit`, `vectorize`, `guvectorize`, `stencil` or `cfunc`, is skipped.
 - Files matching a `vectorize-exclude` glob are skipped. The default leaves out tests
@@ -385,7 +389,7 @@ separately.
 | `SERIAL` | a carried name, any other body, static cost at least 50 000 | restructure: blocking, a tree reduction, hoisting |
 | `PARALLEL` | nothing carried, no shared write (attribute stores, subscripts not indexed by the loop variable, mutating another collection), no `break`, `return`, `yield` or `await`, per-iteration weight at least 60 and cost at least 5 000 | a process pool |
 | `CONCURRENT` | as `PARALLEL`, with I/O in the body (`open`, `print`, `time.sleep`, `requests`, `subprocess`, `socket`, `read_text`, `execute`, ...) | threads or asyncio |
-| `MEMBERSHIP` | `x in L`, `L.index`, `L.count`, `L.remove` on a list or tuple inside a loop | a set or dict built once |
+| `MEMBERSHIP` | `x in L`, `L.index`, `L.count`, `L.remove` on a list or tuple inside a loop, comprehension or generator expression | a set or dict built once |
 | `PAIRWISE` | a loop over the same collection as an enclosing one (`range(len(X))` and `range(i + 1, len(X))` count as `X`) | broadcasting, sort and sweep, a hash join, `scipy.spatial` |
 | `LIST_HEAD` | `pop(0)` or `insert(0, ...)` in a loop | `collections.deque` |
 | `STRCAT` | `s += ...` on a name assigned a string, in a loop | `"".join` |

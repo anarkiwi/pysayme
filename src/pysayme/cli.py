@@ -37,6 +37,7 @@ from . import (
     retention,
     semantic,
     sources,
+    trace,
     vectorize,
     workers,
 )
@@ -712,7 +713,14 @@ def _vectorize(a):
     files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
     if a.reached_by and not reached.collect(cfg, a.reached_by):
         return 2
-    found = {k: str(f) for k, f in vectorize.find(files, cfg).items()}
+    skipped = collections.Counter()
+    found = {k: str(f) for k, f in vectorize.find(files, cfg, skipped).items()}
+    if skipped:
+        count = trace.plural(skipped.total(), "loop")
+        print(
+            f"vectorize skipped {count} over unannotated parameters. "
+            "Annotate array inputs with numpy.ndarray to enable matching."
+        )
     result = gate.check(cfg, found, kinds=dict.fromkeys(found, "vectorize"))
     result.how = gate.VECTORIZE_HOW
     return _show(result, a.all)

@@ -114,6 +114,26 @@ def static(value, name: str, default=None):
     return found
 
 
+def record_fields(value) -> dict | None:
+    """Stored fields of a dataclass, including slots, without calling its accessors."""
+    tp = type(value)
+    declared = on_type(tp, "__dataclass_fields__")
+    if type(declared) is not dict or issubclass(tp, type):
+        return None
+    held = fields(value) or {}
+    result = {}
+    for name in declared:
+        if type(name) is not str:
+            continue
+        if name in held:
+            result[name] = held[name]
+        elif type(on_type(tp, name)) is types.MemberDescriptorType:
+            item = static(value, name, _MISSING)
+            if item is not _MISSING:
+                result[name] = item
+    return result
+
+
 #: DLPack's device types (``DLDeviceType``), as `device` names them.
 DLPACK_DEVICES = {
     1: "cpu", 2: "cuda", 3: "cuda_host", 4: "opencl", 7: "vulkan", 8: "metal", 9: "vpi",

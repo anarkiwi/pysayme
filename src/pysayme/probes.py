@@ -55,7 +55,7 @@ from _pytest.runner import runtestprotocol
 
 from . import arraylike, churn, naming, policy, trace
 from .arraylike import isa
-from .arrays import returned
+from .arrays import arguments, returned
 
 _REPLAY = "PYSAYME_PROBE_REPLAY"
 ENV = "PYSAYME_PROBES"
@@ -175,7 +175,9 @@ def _digest(value, full, decision, depth=0) -> bool:
     name = type(value).__name__.encode()
     full.update(name)
     decision.update(name)
-    fields = arraylike.fields(value)
+    fields = arraylike.record_fields(value)
+    if fields is None:
+        fields = arraylike.fields(value)
     if depth < DEPTH and fields is not None:
         out = False
         for k, one in list(fields.items())[:MEMBERS]:
@@ -441,8 +443,7 @@ def _hosted(value) -> list:
 def _own(frame, code, value) -> bool:
     """Whether `value` is the function's own: writeable, and no argument shares its
     memory."""
-    f_locals = frame.f_locals
-    given = [arraylike.host(f_locals.get(n)) for n in naming.parameters(code)]
+    given = [arraylike.host(one) for one in arguments(frame, code)]
     given = [one for one in given if one is not None]
     return value.flags.writeable and not any(
         np.may_share_memory(value, one) for one in given
@@ -801,7 +802,7 @@ class Prober:
                 for k, v in base["candidates"].items()
                 if self.counts[k] < self.per_func
             ),
-            key=lambda kv: (-kv[1]["bytes"], kv[0]),
+            key=lambda kv: (-kv[1]["bytes"], churn.output_item(kv)),
         )[: self.per_test]
         if not chosen:
             return

@@ -48,6 +48,7 @@ from .compare import (  # pylint: disable=unused-import
     measures,
     noise,
     number,
+    position,
 )
 
 SCHEMA = 1
@@ -439,6 +440,16 @@ class Recorder:
 # -- reading ---------------------------------------------------------------------------------
 
 
+def output_key(func, index, *rest):
+    """Order integer output indexes numerically before container paths."""
+    return func, isinstance(index, str), index, *rest
+
+
+def output_item(item):
+    """Sort a facts mapping item by its output key."""
+    return output_key(*item[0])
+
+
 class Facts:
     """The records of one or more facts files, merged: `headers`, `funcs` (function ->
     calls, dropped and per-bucket histograms, summed over processes), `calls` (every call
@@ -635,7 +646,7 @@ class Facts:
         axes every return longer than one along was repeated on) and ``replicas`` (the
         earlier functions whose live returns it repeated: name -> count)."""
         out = []
-        for (name, at, dtype), got in sorted(self.arrays.items()):
+        for (name, at, dtype), got in sorted(self.arrays.items(), key=output_item):
             if func is not None and name != func:
                 continue
             twins = {
@@ -781,7 +792,7 @@ class Facts:
                 }  # fmt: skip
             got["bytes"] = max(got["bytes"], record["bytes"])
             got["records"].append(record)
-        return [by[key] for key in sorted(by)]
+        return [by[key] for key in sorted(by, key=lambda key: output_key(*key))]
 
     @property
     def floor(self) -> int:
