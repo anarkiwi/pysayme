@@ -2,6 +2,8 @@
 
 from contextlib import ExitStack
 import os
+from pathlib import Path
+import select
 import signal
 import sys
 from types import SimpleNamespace
@@ -43,14 +45,28 @@ def test_focus_returns_successful_child_output():
 
 
 def test_timeout_captures_current_line_before_first_checkpoint(
-    project, monkeypatch, capsys
+    project, monkeypatch, capsys, request
 ):
     monkeypatch.chdir(project)
+    os.mkfifo("ready")
+    ready = os.open("ready", os.O_RDWR | os.O_NONBLOCK)
+    request.addfinalizer(lambda: os.close(ready))
+    stop = focus_timeout.stop
+
+    def stop_when_ready(child, stack):
+        try:
+            assert select.select([ready], [], [], 60)[0]
+            assert os.read(ready, 1) == b"1"
+        finally:
+            stop(child, stack)
+
+    monkeypatch.setattr(focus_timeout, "stop", stop_when_ready)
     (project / "proj.py").write_text(
-        "import os, time\n"
+        "import os, signal\n"
         "def stalled():\n"
         "    if os.environ.get('PYSAYME_PEAK_FOCUS'):\n"
-        "        time.sleep(60)\n"
+        "        ready = os.open('ready', os.O_WRONLY)\n"
+        "        os.write(ready, b'1'); signal.pause()\n"
         "    return len(bytearray(1 << 23))\n"
     )
     (project / "tests/test_proj.py").write_text(
@@ -61,7 +77,7 @@ def test_timeout_captures_current_line_before_first_checkpoint(
             [
                 "peak",
                 "--focus-timeout",
-                "5",
+                "0",
                 "--",
                 "-p",
                 "no:pysayme",
@@ -73,7 +89,7 @@ def test_timeout_captures_current_line_before_first_checkpoint(
         == 0
     )
     err = capsys.readouterr().err
-    assert "running at timeout: proj.py:4" in err
+    assert "running at timeout: proj.py:5" in err
 
 
 def test_timeout_selects_main_thread_and_project_caller(project, here):
@@ -86,6 +102,33 @@ def test_timeout_selects_main_thread_and_project_caller(project, here):
         f'  File "{here.__file__}", line 5 in padded\n'
     )
     assert focus_timeout.location(path) == "pkg/slow.py:7 (called from proj.py:5)"
+
+
+@pytest.mark.usefixtures("here")
+def test_timeout_skips_sampler_and_its_dependencies(project):
+    package = project / "alias"
+    package.symlink_to(Path(focus_timeout.__file__).parent, target_is_directory=True)
+    source = project / "source"
+    source.symlink_to(project, target_is_directory=True)
+    path = project / "stack"
+    sample = (
+        "10\nCurrent thread 0x000a (most recent call first):\n"
+        '  File "/lib/site-packages/psutil/_psosx.py", line 7 in memory_info\n'
+        f'  File "{package}/runtime.py", line 12 in resident\n'
+        f'  File "{package}/peak.py", line 23 in sample\n'
+    )
+    path.write_text(sample)
+    assert focus_timeout.location(path) is None
+    caller = f'  File "{source}/proj.py", line 5 in work\n'
+    path.write_text(sample + caller)
+    assert focus_timeout.location(path) == "proj.py:5"
+    path.write_text(
+        sample
+        + '  File "/lib/site-packages/pkg/slow.py", line 8 in run\n'
+        + caller
+        + f'  File "{source}/proj.py", line 10 in outer\n'
+    )
+    assert focus_timeout.location(path) == "pkg/slow.py:8 (called from proj.py:5)"
 
 
 def test_timeout_respects_reserved_signal(tmp_path, monkeypatch, request):

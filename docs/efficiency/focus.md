@@ -11,6 +11,32 @@ the requested modules before tracing, so their setup allocations stay out
 of the focused measurement. Import time counts toward the rerun timeout.
 Preloading can change initialization order and module state.
 
+## Numba warm-up
+
+When the target triggers Numba compilation, focus pauses detailed monitoring
+until the outermost recognized compiler call returns or raises. It also stops
+allocation tracing when it owns the tracer and the test has no active tracing
+session. Focus measures growth separately before and after compilation and
+reports the largest segment. An allocation that spans the pause counts in
+the segment where it was made. The survey still ranks whole calls. A later
+call at the same input size takes precedence over a segmented first call.
+
+Compilation still counts toward the deadline. To measure a warmed kernel,
+create an importable module such as `warmup.py` in the project root that
+calls the dispatcher once for each signature used by the test.
+
+```python
+import numpy as np
+from myproject.kernels import transform
+
+transform(np.zeros(8, dtype=np.float64))
+```
+
+Run `pysayme peak --preload warmup -- tests`. Match argument types,
+array dimensions and memory layout to the real inputs. Importing a lazily
+compiled dispatcher alone does not compile its signatures. The warm-up
+runs in each focus process and may change caches or other module state.
+
 ## Reading partial results
 
 Deep tracing starts when the target function first runs in the CLI rerun.
@@ -28,8 +54,9 @@ include memory used by PySayMe and the Python runtime. A later call could have u
 memory.
 
 At the deadline, the CLI requests a traceback from the focus process.
-**Running at timeout** identifies the main thread's innermost Python line
-and, when available, the nearest project caller. For a native call it shows
+**Running at timeout** identifies the main thread's innermost Python line outside
+PySayMe and its sampling calls, along with the nearest available project caller.
+For a native call it shows
 the Python call site. This single observation can help locate a stall even
 before the first memory sample. It does not measure time spent on that line.
 The rerun uses SIGUSR2 when available and allows up to one additional second

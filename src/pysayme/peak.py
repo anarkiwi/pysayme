@@ -8,11 +8,8 @@ from __future__ import annotations
 
 # pylint: disable=too-many-instance-attributes
 
-import ast
-import functools
 import importlib
 import json
-import linecache
 import os
 import sys
 import threading
@@ -29,6 +26,7 @@ from . import (
     focus_timeout,
     guard,
     naming,
+    peak_arrays,
     policy,
     runtime,
     trace,
@@ -93,90 +91,6 @@ def _held_arrays(value, found, seen, depth=0):
         members = list(fields.values())[:MEMBERS]
     for member in members:
         _held_arrays(member, found, seen, depth + 1)
-
-
-@functools.lru_cache(maxsize=128)
-def _repeat_sites(filename):
-    """Source lines that build owners with ``repeat(arange(...), counts)``."""
-    try:
-        tree = ast.parse("".join(linecache.getlines(filename)), filename)
-    except (OSError, SyntaxError, ValueError):
-        return frozenset()
-
-    def call_name(node, name):
-        return (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == name
-        )
-
-    return frozenset(
-        node.lineno
-        for node in ast.walk(tree)
-        if call_name(node, "repeat") and node.args and call_name(node.args[0], "arange")
-    )
-
-
-def _smallest_dtype(lo, hi, dtype):
-    """The smallest narrower integer dtype that contains the observed range."""
-    for kind in (
-        np.uint8,
-        np.int8,
-        np.uint16,
-        np.int16,
-        np.uint32,
-        np.int32,
-        np.uint64,
-        np.int64,
-    ):
-        candidate = np.dtype(kind)
-        if candidate.itemsize >= dtype.itemsize:
-            continue
-        limits = np.iinfo(candidate)
-        if limits.min <= lo <= hi <= limits.max:
-            return candidate.name
-    return None
-
-
-def _packed_fields(arrays):
-    """Likely bit fields beside a packed integer array, checked on bounded samples."""
-    found = set()
-    for packed in arrays:
-        packed_range = packed.get("range")
-        if not packed_range or packed_range[0] < 0 or not packed.get("sample"):
-            continue
-        packed_bits = np.dtype(packed["dtype"]).itemsize * 8
-        related = []
-        for field in arrays:
-            field_range = field.get("range")
-            samples = field.get("sample")
-            same_size = field.get("shape") == packed.get("shape")
-            usable = field_range and field_range[0] >= 0 and samples
-            same_samples = len(samples or ()) == len(packed["sample"])
-            if (
-                field is packed
-                or not same_size
-                or not usable
-                or not same_samples
-                or field_range[0] == field_range[1]
-            ):
-                continue
-            width = max(1, field_range[1].bit_length())
-            if width >= packed_bits:
-                continue
-            mask = (1 << width) - 1
-            if any(
-                all(
-                    ((value >> shift) & mask) == target
-                    for value, target in zip(packed["sample"], samples)
-                )
-                for shift in range(packed_bits - width + 1)
-            ):
-                related.append(field)
-        if len(related) >= 2:
-            for field in related:
-                found.add((packed.get("site"), field.get("site"), packed["bytes"]))
-    return sorted(found, key=lambda item: -item[2])
 
 
 def _arrays(value, depth=0, seen=None) -> int:
@@ -421,6 +335,9 @@ class Focus(guard.Traced):
         self.names = naming.Names()
         self.min_bytes = min_bytes
         self.given = given  # the input size the survey ranked, if it said
+        self.compiler = None
+        self.restart = False
+        self.segmented = False
         self.depth = 0
         self.code = None
         self.sizes: set = set()
@@ -469,11 +386,24 @@ class Focus(guard.Traced):
         if self.calls and peak > self.calls[-1][1]:
             self.calls[-1][1] = peak
 
-    # tool A: the focus function's own entry and exit
     def started(self, code, _offset):
+        module = naming.COMPILERS.get(code.co_name)
+        if (
+            module
+            and module.startswith("numba.")
+            and _frame(1).f_globals.get("__name__") == module
+        ):
+            if _ident() == _MAIN and self.depth and self.code and self.compiler is None:
+                self.compiler = id(_frame(1))
+                self.segmented = True
+                self._finish_segment()
+                self.restart = self.began and not self.guard.nested and _is_tracing()
+                if self.restart:
+                    guard.stop_tracing()
+            return None
         if self.names.function(code) != self.func:
             return sys.monitoring.DISABLE
-        if _ident() != _MAIN:
+        if _ident() != _MAIN or self.compiler is not None:
             return None
         self.depth += 1
         if self.depth == 1:
@@ -486,43 +416,57 @@ class Focus(guard.Traced):
             if self.deferred:
                 self.trace(FRAMES)
                 self.deferred = False
-            self._reset()
-            self.code = code
-            self.key = key
-            self.valid = _is_tracing()
-            self.entry, _ = _traced()
-            self.guard.reset()
-            self.rss_sampled = not runtime.reset_peak()
-            status = runtime.status()
-            self.rss_start = status.get("VmRSS")
-            self.rss_enabled = self.rss_start is not None
-            self.rss_baseline = status.get("VmHWM")
-            self.rss_sampled |= self.rss_baseline is None
-            self.rss_high = self.rss_start
-            self.high = self.entry
-            self.checkpoint_at = self.next = self.entry + BLOCK
-            events = sys.monitoring.events
-            sys.monitoring.set_events(
-                self.inner,
-                events.CALL | events.C_RETURN | events.C_RAISE | events.PY_RETURN,
-            )
+            self.segmented = False
+            self._begin_segment(code, key)
         return None
 
-    def returned(self, code, _offset, _value):
+    def _begin_segment(self, code, key):
+        self._reset()
+        self.code = code
+        self.key = key
+        self.valid = _is_tracing()
+        self.entry, _ = _traced()
+        self.guard.reset()
+        self.rss_sampled = not runtime.reset_peak()
+        status = runtime.status()
+        self.rss_start = status.get("VmRSS")
+        self.rss_enabled = self.rss_start is not None
+        self.rss_baseline = status.get("VmHWM")
+        self.rss_sampled |= self.rss_baseline is None
+        self.rss_high = self.rss_start
+        self.high = self.entry
+        self.checkpoint_at = self.next = self.entry + BLOCK
+        events = sys.monitoring.events
+        sys.monitoring.set_events(
+            self.inner,
+            events.CALL | events.C_RETURN | events.C_RAISE | events.PY_RETURN,
+        )
+
+    def _finish_segment(self):
+        sys.monitoring.set_events(self.inner, 0)
+        self.peak = max(self.peak, _traced()[1])
+        self._close()
+
+    def returned(self, code, _offset, _value, frame=None):
+        if code.co_name in naming.COMPILERS and self.compiler is not None:
+            if self.compiler == id(frame or _frame(1)):
+                self.compiler = None
+                if self.restart:
+                    guard.start_tracing(self.frames)
+                self._begin_segment(self.code, self.key)
+            return None
         if self.names.function(code) != self.func:
-            return sys.monitoring.DISABLE
-        if _ident() != _MAIN or not self.depth:
+            return None if code.co_name in naming.COMPILERS else sys.monitoring.DISABLE
+        if _ident() != _MAIN or not self.depth or self.compiler is not None:
             return None
         self.depth -= 1
         if not self.depth and self.code is not None:
-            sys.monitoring.set_events(self.inner, 0)
-            self.peak = max(self.peak, _traced()[1])
-            self._close()
+            self._finish_segment()
         return None
 
     def unwound(self, code, offset, _exc):
         # PY_UNWIND cannot be disabled: CPython would raise and drop the callback.
-        self.returned(code, offset, None)
+        self.returned(code, offset, None, _frame(1))
 
     # tool B: everything while it runs
     def _save(self, record):
@@ -570,7 +514,7 @@ class Focus(guard.Traced):
             if array.size:
                 lo, hi = int(array.min()), int(array.max())
                 if dtype.kind in "iu":
-                    fits = _smallest_dtype(lo, hi, dtype)
+                    fits = peak_arrays.smallest_dtype(lo, hi, dtype)
                     why = "no narrower integer dtype fits" if fits is None else None
                 else:
                     why = None
@@ -601,7 +545,7 @@ class Focus(guard.Traced):
             )  # pylint: disable=no-member
             site = self.names.line(filename, line)
             for frame in allocation:
-                if frame.lineno in _repeat_sites(
+                if frame.lineno in peak_arrays.repeat_sites(
                     frame.filename
                 ):  # pylint: disable=no-member
                     repeat_site = self.names.line(
@@ -650,7 +594,7 @@ class Focus(guard.Traced):
         active = {id(array) for array in arrays}
         for ident in self.array_cache.keys() - active:
             self.array_cache.pop(ident, None)
-        self.packed_candidates = _packed_fields(facts)
+        self.packed_candidates = peak_arrays.packed_fields(facts)
         self.repeat_candidates = [
             (fact["repeat_site"], fact["bytes"])
             for fact in facts
@@ -779,6 +723,7 @@ class Focus(guard.Traced):
             "func": self.func,
             "excess": excess,
             "repeat": self.key[1],
+            "segmented": self.segmented,
             "touched": sorted(self.guard.touched.get(self.scope, ())),
             "high": self.high - self.entry,
             "rss_peak": self.rss_high if self.rss_enabled else None,
@@ -920,19 +865,35 @@ def _python(function) -> bool:
     )
 
 
-def _focus_lines(focus: dict) -> list[str]:
-    """The additional details collected during one focus run."""
+def _focus_notes(focus):
+    """Which part of the call the measurements cover."""
     out = []
     if focus.get("partial"):
         place = focus.get("sample")
-        detail = f"sampled near {place}" if place else "best completed call"
+        detail = (
+            "largest completed segment"
+            if focus.get("segmented")
+            else "best completed call"
+        )
+        if place:
+            detail = f"sampled near {place}"
         out.append(f"    partial focus ({detail}): {mb(focus['excess'])} above entry")
     if not focus.get("repeat", True) and not focus.get("partial"):
         out.append(
             "    focus: the test made no second call at this size; one-time costs may be in it"
         )
+    if focus.get("segmented"):
+        out.append(
+            "    focus paused for Numba compilation; showing the largest measured segment"
+        )
     if focus.get("touched"):
         out.append(f"    focus test touched tracemalloc: {', '.join(focus['touched'])}")
+    return out
+
+
+def _focus_lines(focus: dict) -> list[str]:
+    """The additional details collected during one focus run."""
+    out = _focus_notes(focus)
     for place, deep, size in focus["live"]:
         via = f" -> {deep}" if deep and not deep.startswith(_IMPORT) else ""
         out.append(f"    live at the peak: {place}{via}: {mb(size)}")

@@ -10,7 +10,7 @@ import pytest
 import numpy as np
 
 from conftest import launch
-from pysayme import churn, peak, policy, trace
+from pysayme import churn, peak, peak_arrays, policy, trace
 from pysayme.policy import Policy
 from pysayme import cli
 from pysayme.cli import _flags
@@ -876,7 +876,7 @@ def test_timeout_uses_only_an_atomic_checkpoint(project, monkeypatch, capsys, fo
     [(0, 255, "uint8"), (-128, 127, "int8"), (-1, 128, "int16"), (0, 65536, None)],
 )
 def test_narrow_integer_range(low, high, expected):
-    assert peak._smallest_dtype(low, high, np.dtype("int32")) == expected
+    assert peak_arrays.smallest_dtype(low, high, np.dtype("int32")) == expected
 
 
 def test_packed_fields_require_two_matching_samples():
@@ -894,8 +894,8 @@ def test_packed_fields_require_two_matching_samples():
     first = sample("first", [0, 1, 0, 1])
     second = sample("second", [0, 0, 1, 1])
     unrelated = sample("other", [1, 0, 1, 0])
-    assert not peak._packed_fields([packed, first, unrelated])
-    assert set(peak._packed_fields([packed, first, second, unrelated])) == {
+    assert not peak_arrays.packed_fields([packed, first, unrelated])
+    assert set(peak_arrays.packed_fields([packed, first, second, unrelated])) == {
         ("packed", "first", 4),
         ("packed", "second", 4),
     }
@@ -966,3 +966,12 @@ def test_completed_partial_focus_omits_import_locations():
     assert "proj.py:4" in lines[1]
     assert "PySayMe" in lines[2]
     assert "importlib" not in "".join(lines)
+
+
+def test_repeat_sites_distinguish_owner_arrays_from_data(tmp_path):
+    source = tmp_path / "arrays.py"
+    source.write_text("np.repeat(x, counts)\nnp.repeat(np.arange(n), counts)\n")
+    assert peak_arrays.repeat_sites(str(source)) == {2}
+    invalid = tmp_path / "incomplete.py"
+    invalid.write_text("np.repeat(")
+    assert not peak_arrays.repeat_sites(str(invalid))
