@@ -922,7 +922,8 @@ def test_focus_preloads_before_tracing(project, monkeypatch, capsys):
     ]
     assert cli.main(args) == 0
     assert (project / "preloaded").read_text() == "False"
-    assert "live at the peak" in capsys.readouterr().out
+    report = capsys.readouterr().out
+    assert "live at the peak" in report and "focus peak above entry" in report
     args[4] = "pysayme_nonexistent_preload"
     assert cli.main(args) == 2
     assert "pysayme_nonexistent_preload" in capsys.readouterr().err
@@ -964,7 +965,7 @@ def test_completed_partial_focus_omits_import_locations():
         }
     )
     assert "proj.py:4" in lines[1]
-    assert "PySayMe" in lines[2]
+    assert "PySayMe" in lines[-1]
     assert "importlib" not in "".join(lines)
 
 

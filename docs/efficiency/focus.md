@@ -11,6 +11,33 @@ the requested modules before tracing, so their setup allocations stay out
 of the focused measurement. Import time counts toward the rerun timeout.
 Preloading can change initialization order and module state.
 
+## Reading the peak breakdown
+
+The first line describes the **survey** call that earned the ranking. Focus runs
+the test again in a fresh process, preferring the same input size and a repeat
+call. Cache state, call selection and [Numba compilation](#numba-warm-up) can
+change the peak. Compare the live allocations with **focus peak above entry**,
+the largest increase in traced bytes during the selected call or measured segment.
+
+The **itemised** subtotal adds the displayed live allocations. If the focus
+peak is 183 MiB above entry and the listed sites account for 111 MiB, the report shows
+72 MiB **not itemised**. PySayMe calculates the difference in bytes before
+rounding. The remainder alone cannot tell you how much a change will save.
+
+- Focus takes snapshots at geometrically spaced increases in traced memory.
+  A temporary allocation may be gone by the next snapshot. Focus keeps
+  allocations whose traceback includes the target and accounts for at least
+  64 KiB in total. It groups these by site and shows the six largest groups.
+- A live allocation counts at its full size. Freeing memory that was present
+  at entry reduces net growth. If the subtotal exceeds that growth, the
+  report flags the difference.
+- Each C call's peak measures growth from that call's own entry and can
+  overlap the listed allocations. Resident memory (RSS) covers the entire
+  process. Neither figure adds to the subtotal.
+
+Peak sizes use B, KiB (1,024 bytes) and MiB (1,048,576 bytes).
+`--facts` saves survey sizes in bytes.
+
 ## Numba warm-up
 
 When the target triggers Numba compilation, focus pauses detailed monitoring
@@ -48,7 +75,8 @@ the previous file atomically in the CLI's temporary directory.
 
 If a rerun times out, the report labels checkpoint details **partial focus**.
 A sample gives the traced growth and the nearest project call site.
-An allocation may have occurred elsewhere. A completed call includes the
+It has no live allocation snapshot or subtotal. An allocation may have occurred
+elsewhere. A completed call includes the
 usual live allocation and C peak details. The untracked RSS estimate can
 include memory used by PySayMe and the Python runtime. A later call could have used more
 memory.

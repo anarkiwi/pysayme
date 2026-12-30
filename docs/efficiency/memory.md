@@ -107,7 +107,7 @@ gate judge.
 | Instrument | Entry point | Records | Overhead | Where it is described |
 |---|---|---|---|---|
 | peak survey (`tracemalloc`) | `pysayme peak`; `churn collect --backend tracemalloc` | `function`, `call`, `totals`, `tracemalloc` | about 2x; grows with project calls and the arrays they are handed | [How the `tracemalloc` survey measures](#how-the-tracemalloc-survey-measures) |
-| peak focus | `pysayme peak` (one rerun per ranked call; `--no-focus` skips) | the lines live at the call's peak, printed | one test rerun per ranked call, a snapshot at each new high | [Commands](#commands) |
+| peak focus | `pysayme peak` unless `--no-focus` is set | live allocation sites and their subtotal against focus excess, printed | one test rerun per ranked call, snapshots at geometrically spaced increases | [Reading the peak breakdown](focus.md#reading-the-peak-breakdown) |
 | memray | `churn collect --backend memray` (`pysayme[churn]`) | `site`, `volume`, `test` | low | [How the memray backend attributes](#how-the-memray-backend-attributes) |
 | arrays | `churn collect --backend arrays`; `trace-memory = true` | `array`, `replica`, `retain`, `kernel` | about 2x | [How the arrays backend measures](#how-the-arrays-backend-measures), [Arrays beside a trace](#arrays-beside-a-trace-trace-memory) |
 | probes | `churn collect --backend probes` | `probe`, `probe_skip` | isolated observations and one child per change, 120 s limit per child | [How the probes backend changes arrays](#how-the-probes-backend-changes-arrays) |
@@ -189,9 +189,15 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
 
 - **`peak`** runs the tests under the `tracemalloc` survey and ranks calls with the
   default policy. Each top call's test is then rerun alone, watching only that function.
-  The rerun names the lines live at its peak, inside dependencies too (`proj.py:5 ->
-  numpy/lib/_arraypad_impl.py:115`). It also names the peak inside each C call, charged
-  to the line that made the call. `--no-focus` skips the reruns. `--floor` adds, for each
+  The rerun lists live allocations, including those inside dependencies (`proj.py:5 ->
+  numpy/lib/_arraypad_impl.py:115`). Their subtotal is compared with the rerun's own
+  traced growth above entry. The report labels any positive remainder **not itemised**
+  and flags a subtotal that exceeds net growth. C call peaks and RSS are separate
+  measurements. See [Reading the peak breakdown](focus.md#reading-the-peak-breakdown)
+  for the snapshot limits and how a pause for Numba compilation affects the comparison.
+  Peak reports use B, KiB and MiB. Other sections formatted by `churn.mb` use decimal
+  kB (1,000 bytes) and MB (1,000,000 bytes). Saved facts keep sizes in bytes.
+  `--no-focus` skips the reruns. `--floor` adds, for each
   ranked function, whether it would lower through XLA
   ([The XLA coverage check](#the-xla-coverage-check-peak---floor)).
   Focus snapshots are taken at geometrically spaced memory increases. Each focus rerun
