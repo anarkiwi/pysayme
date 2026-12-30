@@ -134,17 +134,8 @@ def test_a_compute_hold_beside_a_parked_thread_is_charged_to_the_holder_alone():
 
 
 def test_busy_python_threads_contend_and_hold_little():
-    def work():
-        threads = [threading.Thread(target=busy, args=(0.3,)) for _ in range(2)]
-        for one in threads:
-            one.start()
-        for one in threads:
-            one.join()
-
-    record, sites = unstarved(
-        lambda: _beat(work), lambda got: got[0]["cpu"] >= 0.75 * got[0]["wall"]
-    )
-    assert record["stalled"] <= 0.2 * record["wall"], (record, sites)
+    record, _ = _threads(busy, 0.3)
+    assert record["stalled"] <= 0.2 * record["wall"], record
     assert record["threads"] >= 2
 
 
