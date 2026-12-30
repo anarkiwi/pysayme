@@ -4,6 +4,8 @@ the per-measure deltas between two runs, judging nothing."""
 
 from __future__ import annotations
 
+import re
+from collections import defaultdict
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -56,11 +58,16 @@ def _call_measures(facts: Facts):
         yield f"function {func}", "inclusive_volume", got["inclusive"]
 
 
+def _site_key(site):
+    within = f" -> {site['within']}" if site["within"] else ""
+    return f"site {site['line']}{within}"
+
+
 def _site_measures(facts: Facts):
     for site in facts.sites.values():
-        within = f" -> {site['within']}" if site["within"] else ""
+        key = _site_key(site)
         for metric in ("volume", "allocations", "mapped", "outlived"):
-            yield f"site {site['line']}{within}", metric, site[metric]
+            yield key, metric, site[metric]
     for test, got in facts.tests.items():
         if got.get("tracked"):
             for metric in TEST_COUNTS:
@@ -103,16 +110,55 @@ def _other_measures(facts: Facts):
                 yield f"{kind} {row['line']}", metric, row[metric]
 
 
+_LINE = re.compile(
+    r"(site|copy|gil_site|gil_wait_site) (.+?):([0-9]+)(#[0-9a-fA-F]+(?: .*)?)"
+)
+
+
+def _identities(keys):
+    """Rank identical source lines numerically within their path and measurement context."""
+    groups = defaultdict(list)
+    identities = {}
+    for key in keys:
+        match = _LINE.fullmatch(key)
+        if match is None:
+            identities[key] = key
+        else:
+            kind, path, line, context = match.groups()
+            groups[kind, path, context].append((int(line), key))
+    for group, occurrences in groups.items():
+        for rank, (_, key) in enumerate(sorted(occurrences)):
+            identities[key] = (group, rank)
+    return identities
+
+
+def _aligned(runs):
+    """Match measurements across runs, preferring names from the first run with a value."""
+    series = {}
+    for index, facts in enumerate(runs):
+        values = measures(facts)
+        keys = values.keys() | facts.noise.keys()
+        identities = _identities({key for key, _ in keys})
+        for key, metric in keys:
+            group = series.setdefault((identities[key], metric), {})
+            group[index] = (key, values.get((key, metric)))
+    for (_, metric), group in series.items():
+        key = next((k for k, value in group.values() if value is not None), None)
+        if key is not None:
+            yield (key, metric), group
+
+
 def noise(runs: list) -> list[dict]:
     """The spread of each measure over `runs` (`Facts` of the same tests run again): a
     ``noise_run`` record (how many runs, how many measures), then a ``noise`` record per
     measure that differed (its least and greatest value, a run without it counting 0).
     A measure with no ``noise`` record was the same in every run."""
-    seen = [measures(one) for one in runs]
-    keys = sorted(set().union(*seen)) if seen else []
-    out = [{"kind": "noise_run", "runs": len(runs), "measures": len(keys)}]
-    for key, metric in keys:
-        values = [one.get((key, metric), 0) for one in seen]
+    seen = sorted(_aligned(runs), key=lambda row: row[0])
+    out = [{"kind": "noise_run", "runs": len(runs), "measures": len(seen)}]
+    for (key, metric), group in seen:
+        values = [value for _, value in group.values() if value is not None]
+        if len(values) < len(runs):
+            values.append(0)
         low, high = min(values), max(values)
         if high != low:
             out.append(
@@ -136,18 +182,23 @@ def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
     absent value counting 0), ``ratio`` (``b / a``, None without both or with ``a`` 0), and
     ``noise``, the larger available spread (None without repeat runs),
     with ``within_noise`` (``|delta| <= noise``; None without a noise estimate)."""
-    left, right = measures(a), measures(b)
     out = []
-    for key, metric in sorted(set(left) | set(right)):
-        one, two = left.get((key, metric)), right.get((key, metric))
+    sites = {_site_key(site): site for site in b.sites.values()}
+    for (key, metric), group in sorted(_aligned((b, a)), key=lambda row: row[0]):
+        left, one = group.get(1, (None, None))
+        right, two = group.get(0, (None, None))
         delta = (two or 0) - (one or 0)
         if not delta and not everything:
             continue
         spreads = [
-            s for s in (_spread(a, (key, metric)), _spread(b, (key, metric)))
+            s for s in (_spread(a, (left, metric)), _spread(b, (right, metric)))
             if s is not None
         ]  # fmt: skip
-        out.append(delta_row(key, metric, one, two, max(spreads) if spreads else None))
+        row = delta_row(key, metric, one, two, max(spreads) if spreads else None)
+        if two is not None and key in sites:
+            site = sites[key]
+            row.update(func=site["func"], tests=sorted(site["tests"].keys() - {"..."}))
+        out.append(row)
     return out
 
 

@@ -74,8 +74,8 @@ def _facts(tmp_path, name, scale=1, noise=()):
          **dict.fromkeys(churn.SITE_SUMS, 8 * scale),
          "size": churn.Histogram().to_json(), "lifetime": churn.Histogram().to_json(),
          "tests": {}},
-        {"kind": "volume", "func": "p.py:f", "self": scale, "self_allocations": 1,
-         "inclusive": scale, "inclusive_allocations": 1},
+        {"kind": "volume", "func": "p.py:f", "self": 8 * scale, "self_allocations": 1,
+         "inclusive": 8 * scale, "inclusive_allocations": 1},
         {"kind": "test", "test": "t", "tracked": True,
          **dict.fromkeys(churn.TEST_COUNTS, scale)},
         {"kind": "replica", "func": "p.py:g", "index": -1, "held": "p.py:h",
@@ -177,7 +177,7 @@ def test_only_numbers_are_measures(value, number):
     assert churn.number(value) == number
 
 
-def _delta(metric, a, b, noise=None, key="site p.py:3#ab"):
+def _delta(metric, a, b, noise=None, key="test t"):
     return churn.delta_row(key, metric, a, b, noise)
 
 
@@ -189,7 +189,9 @@ def test_regressions_grew_past_both_limits_outside_noise():
         _delta("volume", big, 2 * big, noise=1, key="measured"),  # outside it
         _delta("volume", 100 * big, 101 * big, key="relative"),  # under the ratio
         _delta("volume", 1, 1 << 19, key="absolute"),  # under the floor
-        _delta("volume", None, big, key="new"),  # new: any ratio
+        _delta("volume", None, big, key="new"),
+        _delta("volume", 0, big, key="zero"),
+        _delta("volume", big, 3 * big, key="site p.py:3#ab"),
         _delta("volume", 2 * big, big, key="shrunk"),
         _delta("minor_faults", 100, 5000, key="faults"),  # counts: their own floor
         _delta("minor_faults", 100, 500, key="few"),
@@ -198,8 +200,8 @@ def test_regressions_grew_past_both_limits_outside_noise():
     ]
     found = policy.regressions(rows)
     assert [(r["key"], r["metric"]) for r in found] == [
-        ("faults", "minor_faults"), ("measured", "volume"), ("new", "volume"),
-        ("site p.py:3#ab", "volume"),
+        ("faults", "minor_faults"), ("measured", "volume"), ("test t", "volume"),
+        ("zero", "volume"),
     ]  # fmt: skip
     assert found[1]["limit_ratio"] == 1.1 and found[1]["limit_floor"] == 1 << 20
     rules = policy.Policy(
@@ -207,7 +209,7 @@ def test_regressions_grew_past_both_limits_outside_noise():
         gate_ignore=(),
     )
     keys = {r["key"] for r in policy.regressions(rows, rules)}
-    assert keys == {"new", "measured", "site p.py:3#ab", "relative", "asked"}
+    assert keys == {"zero", "measured", "test t", "relative", "asked"}
     assert policy.gate_limits("minor_faults", rules) == (1.1, 10**4)
 
 
@@ -220,6 +222,7 @@ def test_the_gate_command_fails_on_a_regression_and_diff_does_not(tmp_path, caps
     out, err = capsys.readouterr()
     assert "  copy p.py:3#ab numpy.copy <f8-><f8 copied: 0 kB -> 67.1 MB" in out
     assert "  process t minor_faults: 7 -> 7340032 (+7340025, 1048576.00x;" in out
+    assert "    related site p.py:3#ab -> numpy/x.py:1 volume" in out
     assert "regressions among" in err and "no noise estimate" in err
     assert main(["churn", "gate", str(before), str(before)]) == 0
     assert main(["churn", "gate", "--ratio", "1e9", str(before), str(after)]) == 0
@@ -262,3 +265,28 @@ def test_a_policy_file_sets_limits_per_metric(tmp_path):
     path.write_text("[gate-metrics]\nvolume = {limit = 2}\n")
     with pytest.raises(ValueError, match="gate-metrics.volume: a table of ratio"):
         policy.read_policy(path)
+
+
+def test_gate_explains_shared_growth_but_accepts_new_helpers_and_arena_moves(
+    tmp_path, capsys
+):
+    mib = 1 << 20
+    rows = [
+        _delta("self_volume", None, 8 * mib, key="function p.py:helper"),
+        _delta("peak", 8 * mib, 2 * mib),
+        _delta("mapped", 0, mib, key="site p.py:2#ab"),
+        _delta("outlived", 0, mib, key="site p.py:2#ab"),
+        dict(_delta("volume", None, 8 * mib, key="site p.py:4#cd"), tests=["t"]),
+        dict(_delta("volume", None, 20 * mib, key="site p.py:8#ef"), tests=["other"]),
+    ]
+    path = tmp_path / "delta.jsonl"
+    args = ["churn", "gate", "--deltas", str(path)]
+    churn.append(path, rows)
+    assert main(args) == 0
+    out, err = capsys.readouterr()
+    assert not out and "3 new measures" in err
+    churn.append(path, [_delta("volume", mib, 9 * mib)])
+    assert main(args) == 1
+    out, err = capsys.readouterr()
+    assert "related site p.py:4#cd volume (new, " in out
+    assert "p.py:8" not in out and "1 regressions among" in err

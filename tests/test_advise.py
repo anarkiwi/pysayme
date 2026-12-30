@@ -786,6 +786,92 @@ def test_comprehension_membership(expr, expected):
     ] * expected
 
 
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "self.ids = list(ids)",
+        "self.ids = sorted(ids)",
+        "self.ids = [x for x in ids]",
+        "self.ids: list[int] = ids",
+        "self.ids = ids",
+    ],
+)
+def test_generator_membership_in_instance_list(setup):
+    source = f"""
+    class Index:
+        def count(self, queries):
+            return sum(1 for q in queries if q in self.ids)
+
+        def __init__(self, ids: list[int]):
+            {setup}
+    """
+    (finding,) = run(source)
+    assert finding.kind == "MEMBERSHIP" and finding.qualname == "Index.count"
+    assert finding.source == "q in self.ids"
+    assert "scans list `self.ids`" in finding.why
+
+
+def test_field_membership_is_local_to_class_and_receiver():
+    source = """
+    class Linear:
+        ids: list[int]
+
+        def count(self, queries):
+            return sum(q not in self.ids for q in queries)
+
+        def shadow(self, objects):
+            return sum(1 in self.ids for self in objects)
+
+        def other(self, obj, queries):
+            return sum(q in obj.ids for q in queries)
+
+    class Hashed:
+        def __init__(self, ids):
+            self.ids = set(ids)
+
+        def count(self, queries):
+            return sum(q in self.ids for q in queries)
+    """
+    assert [a.qualname for a in run(source)] == ["Linear.count"]
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        "self.ids = set(ids)",
+        "self.ids = {}",
+        "self.ids = ids",
+        "self.ids = []\n            self.ids = set(ids)",
+    ],
+)
+def test_non_list_and_unknown_attribute_membership_stays_quiet(setup):
+    source = f"""
+    class Index:
+        def __init__(self, ids):
+            {setup}
+
+        def count(self, queries):
+            return sum(1 for q in queries if q in self.ids)
+    """
+    assert not run(source)
+
+
+def test_membership_uses_class_local_allocation_without_module_scope():
+    source = """
+class Linear:
+    values = list(range(100))
+    ids = values
+
+    def count(self, queries):
+        return sum(1 for q in queries if q in self.ids)
+"""
+    tree = ast.parse(source)
+    cfg = Config()
+    methods = list(advise.vectorize.scopes(tree, cfg))[1:]
+    (finding,) = advise.trace_loops(tree, "m.py", cfg, methods, None)
+    assert finding.kind == "MEMBERSHIP"
+
+
 @pytest.mark.parametrize("imports", ["", HEAD])
 def test_vectorize_counts_untyped_inputs_without_gating(tmp_path, capsys, imports):
     (tmp_path / "pyproject.toml").write_text('[tool.pysayme]\nroots = ["."]\n')

@@ -54,13 +54,13 @@ The rules:
   Advice only.
 - **What the GIL costs** (`gil_cost`, the gil backend's facts of GIL and free-threaded
   runs): the tests with the largest wall-time change. Advice only.
-- **Regressions** (`regressions`, over `churn.diff`'s ``delta`` rows): a measure that grew,
-  outside the run-to-run noise (where the facts record one) by at least `gate-ratio` times
-  (a measure new in the later run, or 0 before, counts as grown by any ratio) and by at
+- **Regressions** (`regressions`, over `churn.diff`'s ``delta`` rows): a measure shared
+  between runs that grew outside measured noise by at least `gate-ratio` times
+  (growth from zero meets any ratio) and by at
   least `gate-min-bytes` (`gate-min-count` for a metric that counts, `churn.COUNT_METRICS`;
   `gate-min-seconds` for one in seconds, `churn.TIME_METRICS`).
   ``gate-metrics`` sets a ``ratio`` and ``floor`` per metric; the metrics in
-  ``gate-ignore`` are never failed on. ``pysayme churn gate`` exits 1 on any.
+  ``gate-ignore`` and allocation sites are diagnostic only.
 """
 
 from __future__ import annotations
@@ -979,6 +979,8 @@ def regressions(rows, policy: Policy = Policy()) -> list[dict]:
     out = []
     for row in rows:
         if row.get("kind") != "delta" or row["metric"] in policy.gate_ignore:
+            continue
+        if row["a"] is None or row["b"] is None or row["key"].startswith("site "):
             continue
         if row["delta"] <= 0 or row["within_noise"]:
             continue

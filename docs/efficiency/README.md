@@ -83,8 +83,8 @@ belong in CI and which to run by hand.
 
 - **`pysayme churn diff A B`**: compares two facts files; prints per-measure deltas and
   never fails.
-- **`pysayme churn gate A B`**: a gate. Fails when a measure grew past the policy's
-  limits and the run-to-run noise. Costs one measured run per side.
+- **`pysayme churn gate A B`**: fails when a shared measure grew past the policy's
+  limits and the run-to-run noise. Memray judges functions and tests. Costs one measured run per side.
 - Detail: [memory.md, Comparing runs](memory.md#comparing-runs).
 
 ## Measurements
