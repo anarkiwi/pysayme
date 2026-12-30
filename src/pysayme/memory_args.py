@@ -74,8 +74,8 @@ def _churn(sub, backends):
     )
     t = verbs.add_parser(
         "gate",
-        help="fail (exit 1) on measures that grew past the policy's limits between two "
-        "facts files, outside run-to-run noise (runs no test)",
+        help="fail (exit 1) on shared measures that grew past policy limits between two "
+        "facts files, outside run-to-run noise (Memray sites explain failures)",
     )
     t.add_argument("--policy", help="a TOML file of policy settings")
     t.add_argument(

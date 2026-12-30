@@ -389,7 +389,7 @@ separately.
 | `SERIAL` | a carried name, any other body, static cost at least 50 000 | restructure: blocking, a tree reduction, hoisting |
 | `PARALLEL` | nothing carried, no shared write (attribute stores, subscripts not indexed by the loop variable, mutating another collection), no `break`, `return`, `yield` or `await`, per-iteration weight at least 60 and cost at least 5 000 | a process pool |
 | `CONCURRENT` | as `PARALLEL`, with I/O in the body (`open`, `print`, `time.sleep`, `requests`, `subprocess`, `socket`, `read_text`, `execute`, ...) | threads or asyncio |
-| `MEMBERSHIP` | `x in L`, `L.index`, `L.count`, `L.remove` on a list or tuple inside a loop, comprehension or generator expression | a set or dict built once |
+| `MEMBERSHIP` | `x in L`, `L.index`, `L.count`, `L.remove` on a list or tuple inside a loop, comprehension or generator expression. Membership tests include fields such as `q in self.ids` when annotations or assignments identify the sequence | a set or dict built once |
 | `PAIRWISE` | a loop over the same collection as an enclosing one (`range(len(X))` and `range(i + 1, len(X))` count as `X`) | broadcasting, sort and sweep, a hash join, `scipy.spatial` |
 | `LIST_HEAD` | `pop(0)` or `insert(0, ...)` in a loop | `collections.deque` |
 | `STRCAT` | `s += ...` on a name assigned a string, in a loop | `"".join` |

@@ -838,8 +838,10 @@ rows = facts.functions(metric="over", percentile=95)
 ## Comparing runs
 
 `churn.measures(facts)` flattens loaded facts into `(key, metric) -> number`. The key
-names the kind and the thing, with the names the facts use. A line key keeps its source
-hash, so a measure survives an edit that only moves its line.
+names the kind and the thing, with the names the facts use. For line measures, comparisons
+match the path, hash of the stripped source and context such as the dependency or copy
+operation. Repeated identical lines pair in line-number order. Moving a line preserves
+the match. Inserting or deleting one of several identical lines can change the pairing.
 
 | Key | Metrics |
 |---|---|
@@ -889,13 +891,25 @@ pysayme churn gate main.jsonl pr.jsonl --policy gate.toml
 pysayme churn diff main.jsonl pr.jsonl --out d.jsonl && pysayme churn gate --deltas d.jsonl
 ```
 
-A delta row is a regression (`policy.regressions`) when all of these hold:
-- the measure grew (`delta > 0`);
-- it is not within the run-to-run noise. Without a noise estimate, the limits alone
-  judge it;
-- it grew by at least `gate-ratio` times. A measure absent from the earlier run, or 0 in
-  it, counts as grown by any ratio;
-- it grew by at least `gate-min-bytes`, `gate-min-count` for a metric that counts
+For Memray, only functions and tests measured in both runs can fail the gate.
+A new helper, renamed function or rewritten line stays visible in `churn diff`.
+If a change adds work, the gate can still catch growth in a shared caller or test.
+Keep test IDs stable so there is a baseline to compare.
+
+Allocation sites help explain failures. Python can charge an arena mapping to
+different import lines across runs, moving both `mapped` and `outlived` bytes.
+The gate shows the largest related site increase outside noise for a failing
+test metric or function volume when available. Site totals span all tests.
+Site deltas include the owning `func` and recorded `tests` from the later run.
+Other backends still judge their own comparable measures, including GIL lines.
+
+The gate applies these checks in `policy.regressions`.
+
+- Both runs contain the key and metric. Memray allocation sites are diagnostic only.
+- The measure grew (`delta > 0`).
+- Growth exceeds the measured noise, if available.
+- Growth meets `gate-ratio`. Growth from a measured zero meets any ratio.
+- Growth reaches at least `gate-min-bytes`, `gate-min-count` for a metric that counts
   (`calls`, `all_calls`, `allocations`, `count`, `minor_faults`, `major_faults`,
   `stalls`, `samples`), or `gate-min-seconds` for one in seconds (`stalled`,
   `max_stall`, `contended_stalled`, `gil_waiting`, `serialized`, `waited`).

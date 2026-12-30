@@ -603,7 +603,37 @@ def _churn_gate(a):
     else:
         print("pysayme: churn gate takes two facts files or --deltas", file=sys.stderr)
         return 2
-    found = policy.regressions(rows, rules)
+    return _show_regressions(rows, policy.regressions(rows, rules))
+
+
+def _related_sites(rows, found):
+    """Largest site increases for each failing function or test and metric."""
+    wanted = {(r["key"], r["metric"]) for r in found}
+    sites = {}
+    for row in rows:
+        if (
+            not row["key"].startswith("site ")
+            or row["delta"] <= 0
+            or row["within_noise"]
+        ):
+            continue
+        metric = row["metric"]
+        owners = [("test " + test, metric) for test in row.get("tests", ())]
+        if metric == "volume" and row.get("func"):
+            owners.extend(
+                ("function " + row["func"], m)
+                for m in ("self_volume", "inclusive_volume")
+            )
+        for owner in owners:
+            if owner in wanted and (
+                owner not in sites or row["delta"] > sites[owner]["delta"]
+            ):
+                sites[owner] = row
+    return sites
+
+
+def _show_regressions(rows, found):
+    sites = _related_sites(rows, found) if found else {}
 
     def shown(metric, n):
         if n is None:
@@ -612,8 +642,9 @@ def _churn_gate(a):
             return str(n)
         return notes.ms(n) if metric in churn.TIME_METRICS else notes.size(n)
 
+    printed = set()
     for r in found:
-        grown = "new" if r["ratio"] is None else f"{r['ratio']:.2f}x"
+        grown = "from zero" if r["ratio"] is None else f"{r['ratio']:.2f}x"
         noise = (
             "" if r["noise"] is None else f", noise {shown(r['metric'], r['noise'])}"
         )
@@ -623,9 +654,19 @@ def _churn_gate(a):
             f"{noise}; limits {r['limit_ratio']:g}x and "
             f"{shown(r['metric'], r['limit_floor'])})"
         )
+        site = sites.get((r["key"], r["metric"]))
+        if site and (site["key"], site["metric"]) not in printed:
+            printed.add((site["key"], site["metric"]))
+            change = "new, " if site["a"] is None else "+"
+            print(
+                f"    related {site['key']} {site['metric']} "
+                f"({change}{shown(site['metric'], site['delta'])} across tests)"
+            )
     known = any(r["noise"] is not None for r in rows)
+    new = sum(r["a"] is None for r in rows)
     print(
         f"pysayme: {len(found)} regressions among {len(rows)} deltas"
+        + (f" ({new} new measures, details in churn diff)" if new else "")
         + ("" if known else NO_NOISE),
         file=sys.stderr,
     )

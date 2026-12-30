@@ -36,6 +36,7 @@ from collections import defaultdict
 from typing import NamedTuple
 
 from . import callfacts, vectorize
+from .controlflow import FlowScope
 from .extract import COMMUTATIVE, DEFS, SCOPES
 from .passes import LOOPS, PassManager, analysis, function_index
 from .vecexpr import (
@@ -308,12 +309,85 @@ def _parallel_blocker(scope, node, effects):
     return None
 
 
+def _sequence_annotation(annotation):
+    if isinstance(annotation, ast.Subscript):
+        annotation = annotation.value
+    return (_dotted(annotation) or "").rsplit(".", 1)[-1] in {
+        "list",
+        "List",
+        "Sequence",
+        "tuple",
+        "Tuple",
+    }
+
+
+def _sequence_value(scope, node):
+    """Whether a stored value is a sequence by annotation or allocation site."""
+    if isinstance(node, ast.AnnAssign) and _sequence_annotation(node.annotation):
+        return True
+    value = node.value
+    if isinstance(value, ast.Name):
+        if scope.single(value.id) and any(
+            p.arg == value.id and _sequence_annotation(p.annotation)
+            for p in scope.params
+        ):
+            return True
+        if scope.once(value.id) and scope.values.get(value.id):
+            value = scope.values[value.id][0]
+        else:
+            value = scope.origins().get(value)
+    return (
+        isinstance(value, ast.Tuple)
+        or callfacts.allocation(value, scope.library_calls()) is ast.List
+    )
+
+
+def _sequence_fields(tree, scopes):
+    """Map each instance method to the class's consistently sequence-valued fields."""
+    by_def = {fn: scope for _, fn, scope in scopes}
+    result = {}
+    for cls in ast.walk(tree):
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        methods = [
+            fn
+            for fn in cls.body
+            if fn in by_def and by_def[fn].parameters[:1] == ("self",)
+        ]
+        if not methods:
+            continue
+        first = by_def[methods[0]]
+        body = FlowScope(first.al, (), cls.body)
+        body.call_environment = first.call_environment
+        lists, other = set(), set()
+        for scope in [body, *(by_def[fn] for fn in methods)]:
+            for node in scope.nodes():
+                if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                    target = node.targets[0]
+                elif isinstance(node, ast.AnnAssign):
+                    target = node.target
+                else:
+                    continue
+                if scope is body and isinstance(target, ast.Name):
+                    name = target.id
+                elif (
+                    scope is not body and _method(target) and target.value.id == "self"
+                ):
+                    name = target.attr
+                else:
+                    continue
+                (lists if _sequence_value(scope, node) else other).add(name)
+        result.update(dict.fromkeys(methods, lists - other))
+    return result
+
+
 class _Advisor:
     """Advice for one function."""
 
-    def __init__(self, scope, rel, qual, ctx, measured=None):
+    def __init__(self, scope, rel, qual, ctx, measured=None, fields=()):
         self.sc, self.rel, self.qual, self.ctx = scope, rel, qual, ctx
         self.passes = PassManager()
+        self.fields = fields
         self.measured = measured
         self.out, self.marked = [], {}
         self.iterations = scope.iterations()
@@ -335,14 +409,7 @@ class _Advisor:
         """Names holding lists/tuples (membership is linear) and strings."""
         lists, other, strs = set(), set(), set()
         for p in self.sc.params:
-            ann = ast.unparse(p.annotation) if p.annotation is not None else ""
-            if ann.split("[", maxsplit=1)[0].rsplit(".", 1)[-1] in (
-                "list",
-                "List",
-                "Sequence",
-                "tuple",
-                "Tuple",
-            ):
+            if _sequence_annotation(p.annotation):
                 lists.add(p.arg)
         for n in self.sc.nodes():
             name = _assigned_name(n)
@@ -687,6 +754,12 @@ class _Advisor:
             self.pairwise(s, chain)
 
     def _linear(self, node):
+        if isinstance(node, ast.Attribute):
+            return (
+                _method(node) in self.fields
+                and node.value.id == "self"
+                and self.sc.single("self")
+            )
         site = self.sc.origins().get(node)
         return (
             callfacts.allocation(site, self.sc.library_calls()) is ast.List
@@ -698,20 +771,22 @@ class _Advisor:
         """Advice on node `n` of statement `s`, inside loops that store `stored`."""
         if isinstance(n, ast.Compare):
             for op, right in zip(n.ops, n.comparators):
+                if not isinstance(op, (ast.In, ast.NotIn)):
+                    continue
+                name = _dotted(right)
                 if (
-                    not isinstance(op, (ast.In, ast.NotIn))
-                    or not isinstance(right, ast.Name)
-                    or right.id in bound
-                    or ("m", right.id) in seen
+                    not name
+                    or name.partition(".")[0] in bound
+                    or ("m", name) in seen
                     or not self._linear(right)
                 ):
                     continue
-                seen.add(("m", right.id))
+                seen.add(("m", name))
                 self.add(
                     s,
                     "MEMBERSHIP",
                     chain_trip * UNKNOWN_TRIP,
-                    f"`{_text(n, 60)}` scans list `{right.id}` on each of ~{chain_trip} iterations",
+                    f"`{_text(n, 60)}` scans list `{name}` on each of ~{chain_trip} iterations",
                     source=_text(n),
                 )
         elif (
@@ -1111,6 +1186,8 @@ def trace_loops(
     profile_path = rel
     if profile and rel.startswith("../"):
         profile_path = (cfg.base / rel).resolve().as_posix()
+    scopes = tuple(scopes)
+    fields = _sequence_fields(tree, scopes)
     for qual, fn, sc in scopes:
         if not profile:
             measured = None
@@ -1119,7 +1196,7 @@ def trace_loops(
         else:
             first = min([d.lineno for d in fn.decorator_list] + [fn.lineno])
             measured = profile.find(profile_path, fn.name, first, fn.lineno)
-        out += _Advisor(sc, rel, qual, ctx, measured).run()
+        out += _Advisor(sc, rel, qual, ctx, measured, fields.get(fn, ())).run()
     return out
 
 
