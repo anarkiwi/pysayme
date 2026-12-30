@@ -262,3 +262,27 @@ def test_same_dtype_copy_has_its_own_verdict(project, capsys):
     assert occurred == {key} and "copy=False" in found[key]
     assert main(["churn", "verdicts", str(out)]) == 1
     assert "same-dtype astype" in capsys.readouterr().out
+
+
+def test_array_copy_verdict_excludes_conversions_and_sharing(project):
+    with (project / "proj.py").open("a") as handle:
+        handle.write(
+            "\ndef array_copy(x):\n"
+            "    held = np.array(x, dtype=x.dtype)\n"
+            "    converted = np.array(x, dtype=np.float32)\n"
+            "    shared = np.array(x, copy=False)\n"
+            "    return held, converted, shared\n"
+        )
+    with (project / "tests/test_proj.py").open("a") as handle:
+        handle.write(
+            "\ndef test_array_copy():\n"
+            "    from proj import array_copy\n"
+            "    array_copy(np.arange(8192, dtype=np.float64))\n"
+        )
+    facts = collect(
+        project, project / "copies.jsonl", "--backend", "copies", passed=True
+    )
+    found, occurred, _ = policy.verdict(facts)
+    (key,) = found
+    assert key.startswith("array:proj.py:") and occurred == {key}
+    assert "numpy.asarray" in found[key] and "same-dtype numpy.array" in found[key]

@@ -36,17 +36,22 @@ def _blocks(snapshot):
 
 
 def _site(stack, filename):
-    worker = stack[-1][0] in (threading.__file__, thread.__file__)
-    nearest = None
+    included = stack[-1][0] in (threading.__file__, thread.__file__)
+    frames = []
     for frame in stack:
         path = frame[0]
         if path == __file__:
             break
-        if path == filename:
-            return nearest or frame
-        if nearest is None and trace.project_file(path):
-            nearest = frame
-    return (nearest or stack[0]) if worker else None
+        included |= path == filename
+        if len(frames) < 2 and (path == filename or trace.project_file(path)):
+            frames.append(frame)
+        if included and len(frames) == 2:
+            break
+    return (tuple(frames) or stack[:1]) if included else None
+
+
+def _location(site):
+    return " called from ".join(str(tracemalloc.Frame(frame)) for frame in site)
 
 
 def _sample(filename):
@@ -55,8 +60,8 @@ def _sample(filename):
     sites = defaultdict(int)
     for stack, size in _blocks(snapshot):
         if snapshot.traceback_limit == 1:
-            site = stack[0]
-            if site[0] in (__file__, tracemalloc.__file__):
+            site = stack[:1]
+            if site[0][0] in (__file__, tracemalloc.__file__):
                 continue
         else:
             site = _site(stack, filename)
@@ -97,15 +102,16 @@ def _measure(target, runs, min_bytes, progress, frames, net_only=False):
         start = baseline.get(site, 0)
         if end > start and end - start >= min_bytes:
             rows = sustained if site in candidates else other
-            rows.append((tracemalloc.Frame(site), start, end))
+            rows.append((site, start, end))
     for rows in sustained, other:
-        rows.sort(key=lambda r: (r[1] - r[2], r[0].filename, r[0].lineno))
+        rows.sort(key=lambda r: (r[1] - r[2], r[0]))
     return sustained, other
 
 
 def growth(target, runs, min_bytes, progress=True, *, frames=FRAMES):
     """Return sites growing every call after the first, with baseline and final bytes."""
-    return _measure(target, runs, min_bytes, progress, frames)[0]
+    rows, _ = _measure(target, runs, min_bytes, progress, frames)
+    return [(tracemalloc.Frame(site[0]), start, end) for site, start, end in rows]
 
 
 def run(args):
@@ -143,11 +149,15 @@ def run(args):
     else:
         print(f"{args.target}: {len(rows)} sites grew after every call since the first")
         for site, start, end in rows:
-            print(f"  {site}: +{end-start:,} bytes retained ({start:,} to {end:,})")
+            print(
+                f"  {_location(site)}: +{end-start:,} bytes retained ({start:,} to {end:,})"
+            )
         if other:
             print(
                 f"{args.target}: {len(other)} other sites with net growth (including plateaus)"
             )
     for site, start, end in other:
-        print(f"  {site}: {end:,} bytes still held (+{end-start:,} since first call)")
+        print(
+            f"  {_location(site)}: {end:,} bytes still held (+{end-start:,} since first call)"
+        )
     return 0

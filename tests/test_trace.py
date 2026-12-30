@@ -2061,3 +2061,65 @@ def test_cross_scope_excludes_collection_and_distinguishes_two_changes():
             trace.scope = scope
             np.fft.fft(signal(), n, axis)
     assert not tr.cross_tests(calls_of(trace))
+
+
+def test_ndimage_filters_trace_only_the_outer_operation():
+    from scipy import ndimage  # pylint: disable=import-outside-toplevel
+
+    x = signal()
+    with tr.Trace() as trace:
+        for _ in range(2):
+            ndimage.gaussian_filter1d(x, 1)
+            ndimage.gaussian_filter(x, 1)
+            ndimage.sobel(x)
+    assert len(trace.calls) == 6
+    assert duplicates_of(trace) == {
+        ("scipy.ndimage:gaussian_filter1d", 2),
+        ("scipy.ndimage:gaussian_filter", 2),
+        ("scipy.ndimage:sobel", 2),
+    }
+
+
+def test_matching_ffts_share_a_repeat_across_libraries():
+    from scipy import fft  # pylint: disable=import-outside-toplevel
+
+    x = signal()
+    with tr.Trace() as trace:
+        np.fft.fft(a=x)
+        fft.fft(x.copy(), workers=1, norm="backward")
+        fft.fft(x, norm="ortho")
+        np.fft.rfft(x)
+        fft.fft(x, n=128)
+    op = "numpy.fft:fft / scipy.fft:fft"
+    assert duplicates_of(trace) == {(op, 2)}
+    calls = calls_of(trace)
+    assert any(key.endswith(op) for key in tr.findings(calls, min_bytes=0)[0])
+    calls[1]["scope"] = "second"
+    assert [row["op"] for row in tr.cross_tests(calls) if not row["argument"]] == [op]
+    calls[1]["scope"] = calls[0]["scope"]
+    calls[1]["fft_dtype"] = "<c8"
+    assert not tr.analyse(calls)[0]
+
+
+def test_untraced_library_time_is_separate_from_repeats(tmp_path):
+    from scipy import ndimage  # pylint: disable=import-outside-toplevel
+
+    x = signal()
+    path = str(tmp_path / "tr.jsonl")
+    for _ in range(2):
+        with tr.Trace() as trace:
+            np.sum(x)
+            ndimage.zoom(x, 2, order=1)
+            np.fft.fft(x)
+        trace.dump(path)
+    assert [row["op"] for row in tr.read(path)] == ["numpy.fft:fft"] * 2
+    data = tr.analysis([path])
+    assert data["calls"] == 2
+    timings = data["untraced"]
+    assert {row["op"]: row["calls"] for row in timings} == {
+        "numpy:sum": 2,
+        "scipy.ndimage:zoom": 2,
+    }
+    assert timings[0]["seconds"] >= timings[1]["seconds"] > 0
+    assert tr.analysis([path], top=1)["untraced"] == timings[:1]
+    assert "library calls seen but not traced" in tr.report(path)

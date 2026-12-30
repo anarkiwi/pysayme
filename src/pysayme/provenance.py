@@ -4,7 +4,17 @@ import ast
 from collections import defaultdict
 
 from .dataflow import _postorder
-from .vecexpr import ARRAY, ELEM, _assigned_name, _is_array_annotation, _names, numbers
+from .vecexpr import (
+    ARRAY,
+    ELEM,
+    NUMBA,
+    _array,
+    _dotted,
+    _assigned_name,
+    _is_array_annotation,
+    _names,
+    numbers,
+)
 
 
 def _components(users, inputs):
@@ -95,3 +105,39 @@ def settle(scope):
                 pending.update(users[name] & group)
             pending.difference_update(conflicts)
     numbers(scope, users)
+
+
+def compiled(fn, aliases):
+    for d in fn.decorator_list:
+        node = d.func if isinstance(d, ast.Call) else d
+        dotted = _dotted(node) or ""
+        full = aliases.get(dotted.split(".")[0], dotted.split(".")[0])
+        if (
+            full.split(".")[0] in ("numba", "cython")
+            or dotted.rsplit(".", 1)[-1] in NUMBA
+        ):
+            return True
+    return False
+
+
+def untyped_loops(scope, findings):
+    """Unmatched for loops over parameters with no annotation or local rebinding."""
+    unknown = {
+        p.arg for p in scope.params if p.annotation is None and scope.once(p.arg)
+    }
+    if not unknown:
+        return
+    matched = {f.line for f in findings}
+    for node, loop in scope.iterations().items():
+        if node.lineno in matched or loop.kind in ("predicate", "items"):
+            continue
+        inputs = loop.inputs
+        if loop.kind == "range":
+            inputs = (scope.bound(loop.stop)[0],)
+        for source in inputs:
+            root = _array(source)
+            if isinstance(root, ast.Subscript) and isinstance(root.slice, ast.Slice):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in unknown:
+                yield node.lineno
+                break

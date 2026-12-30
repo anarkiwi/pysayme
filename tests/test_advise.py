@@ -765,3 +765,39 @@ def test_cli_profile_external_checkout(profiled, capsys):
     out, err = capsys.readouterr()
     assert "measured function times" in err and "estimated loop shares" in err
     assert "../src/work.py" in out and "hot" in out and "cold" not in out
+
+
+@pytest.mark.parametrize(
+    "expr, expected",
+    [
+        ("sum(v in seen for v in items)", True),
+        ("any(v not in seen for v in items)", True),
+        ("[v for v in items if v in seen]", True),
+        ("sum(v in seen for v in range(2))", False),
+        ("any(0 in seen for seen in items)", False),
+        ("any(v for v in choose(0 in seen))", False),
+        ("any(v in keys for v in items)", False),
+    ],
+)
+def test_comprehension_membership(expr, expected):
+    findings = run(f"def f(items, keys: set, seen: list):\n    return {expr}")
+    assert [a.kind for a in findings if a.kind == "MEMBERSHIP"] == [
+        "MEMBERSHIP"
+    ] * expected
+
+
+@pytest.mark.parametrize("imports", ["", HEAD])
+def test_vectorize_counts_untyped_inputs_without_gating(tmp_path, capsys, imports):
+    (tmp_path / "pyproject.toml").write_text('[tool.pysayme]\nroots = ["."]\n')
+    (tmp_path / "work.py").write_text(
+        imports + "def work(x, y, z: list):\n"
+        "    for value in x: print(value)\n"
+        "    for i in range(len(y)): print(y[i])\n"
+        "    for i, value in enumerate(x): print(value)\n"
+        "    for pair in zip(x, y): print(pair)\n"
+        "    for item in x[1:]: print(item)\n"
+        "    for v in z: print(v)\n"
+        "    for j in range(100): print(j)\n"
+    )
+    assert main(["vectorize", "--config", str(tmp_path / "pyproject.toml")]) == 0
+    assert "skipped 5" in capsys.readouterr().out

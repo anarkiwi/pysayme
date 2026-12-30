@@ -1,6 +1,8 @@
 """The arrays backend of the memory facts: what project functions return."""
 
 # pylint: disable=protected-access
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 import mmap
 import sys
@@ -220,7 +222,50 @@ def test_views_are_found_in_what_a_function_returns():
     deep = [[[[base[:1]]]]]
     assert arrays.views(deep) == []
     assert [at for at, _ in arrays.returned((np.ones(2), 3, np.ones(1)))] == [0, 2]
-    assert arrays.returned([np.ones(1)]) == []
+    assert arrays.returned([base]) == [("[0]", base)]
+
+
+def test_nested_returns_keep_distinct_paths_and_tuple_indexes(tmp_path):
+    @dataclass(slots=True)
+    class Result:
+        """An array field without an instance dictionary."""
+
+        data: np.ndarray
+
+    base = np.arange(1024) % 7
+    result = (base, {"kept": Result(base.copy())})
+    rec = arrays.Recorder()
+    rec.add("proj.py:run", result)
+    path = tmp_path / "facts"
+    churn.append(path, rec.records())
+    facts = churn.load(path)
+    rows = policy.returned_arrays(facts, policy.Policy(arrays_min_bytes=1))
+    assert [r["index"] for r in rows["narrow"]] == [0, "[1]['kept'].data"]
+    assert rows["replicas"][0]["index"] == "[1]['kept'].data"
+    assert ("array proj.py:run[1]['kept'].data <i8", "calls") in churn.measures(facts)
+    assert (
+        "narrow:proj.py:run[1]['kept'].data -> int64:uint8"
+        in policy.memory_verdict(facts).occurred
+    )
+    cycle = []
+    cycle.extend([cycle, Result(base[:2])])
+    assert [path for path, _ in arrays.views(cycle)] == ["[*].data"]
+    assert [path for path, _ in arrays.returned(cycle)] == ["[1].data"]
+
+
+def test_clean_report_counts_unmeasured_worker_returns(here, tmp_path, capsys):
+    watch = arrays.Watch()
+    assert watch.start()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            assert len(list(workers.map(here.labels, [1024] * 8))) == 8
+    finally:
+        watch.stop()
+    out = tmp_path / "worker.jsonl"
+    churn.append(out, watch.records())
+    assert not churn.load(out).returned()
+    assert main(["churn", "report", str(out)]) == 0
+    assert "skipped 8 project returns on worker threads" in capsys.readouterr().out
 
 
 def test_the_dtypes_a_call_was_handed():
@@ -233,7 +278,7 @@ def test_the_dtypes_a_call_was_handed():
         b={"x": np.ones(1, np.uint8)},
         c=np.ones(1),
     )[0]
-    assert got == {"<f4", "|u1", "<f8"}  # not the int16 in a list inside *rest
+    assert got == {"<f4", "|u1", "<f8", "<i2"}
     assert call(1)[0] == set()
 
 

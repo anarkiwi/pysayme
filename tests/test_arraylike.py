@@ -3,6 +3,7 @@
 # pylint: disable=protected-access
 import sys
 import types
+from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -72,6 +73,25 @@ def test_no_backend_reads_an_attribute_through_a_project_hook(asked):
     assert arrays.views(Hostile(a[2:]))[0][0] == ".held"
     assert probes.digest(one)[0] != "?"
     assert copies._source(one) == "Hostile"
+    assert not asked
+
+
+def test_dataclass_fields_bypass_attribute_hooks_and_properties(asked):
+    @dataclass
+    class Record(Hostile):
+        """A record with a stored field and a descriptor."""
+
+        data: np.ndarray
+
+        @property
+        def derived(self):
+            asked.append("derived")
+            raise RuntimeError
+
+    data = np.arange(8)
+    record = Record(data)
+    assert arrays.returned({"row": record}) == [("['row'].data", data)]
+    assert probes.digest(record)[0] != "?"
     assert not asked
 
 

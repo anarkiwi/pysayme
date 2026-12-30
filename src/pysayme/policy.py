@@ -107,11 +107,11 @@ NOT_PROJECT = ("(test)", "(other)")
 #: The verdicts' gate keys, by the backend whose facts judge them.
 NARROW, REPLICA, BROADCAST, RETAIN = "narrow:", "replica:", "broadcast:", "retain:"
 VOID, PARTIAL, PRECISION = "void:", "partial:", "precision:"
-ASTYPE = "astype:"
+COPY_KEYS = {"ndarray.astype": "astype:", "numpy.array": "array:"}
 KEYS = {
     "arrays": (NARROW, REPLICA, BROADCAST, RETAIN),
     "probes": (VOID, PARTIAL),
-    "copies": (ASTYPE,),
+    "copies": tuple(COPY_KEYS.values()),
 }
 #: Bytes a narrowing, replica or broadcast must hold to be a finding.
 MEMORY_MIN_BYTES = 4096
@@ -417,7 +417,7 @@ def returned_arrays(facts: churn.Facts, policy: Policy = Policy()) -> dict:
     rows = [
         r for r in facts.returned() if (r["bytes"].high or 0) >= policy.arrays_min_bytes
     ]
-    rows.sort(key=lambda r: (-r["bytes"].high, r["func"], r["index"]))
+    rows.sort(key=lambda r: (-r["bytes"].high, churn.output_key(r["func"], r["index"])))
     narrow = [r for r in rows if r["narrower"] and r["inherited"] < r["calls"]]
     constant = [r for r in rows if r["constant_axes"] or r["constant"] == r["calls"]]
     replicas = [
@@ -425,7 +425,12 @@ def returned_arrays(facts: churn.Facts, policy: Policy = Policy()) -> dict:
         for (func, at, held), got in facts.replicas.items()
         if got["bytes"] >= policy.arrays_min_bytes
     ]
-    replicas.sort(key=lambda r: (-r["bytes"] * r["count"], r["func"], r["index"]))
+    replicas.sort(
+        key=lambda r: (
+            -r["bytes"] * r["count"],
+            churn.output_key(r["func"], r["index"]),
+        )
+    )
     retained = [
         r for r in facts.retained.values()
         if r["held"] and r["root"] >= policy.arrays_min_bytes
@@ -481,7 +486,7 @@ def probe_outcomes(facts: churn.Facts, policy: Policy = Policy()) -> dict:
 
 
 def _largest(row: dict) -> tuple:
-    return (-row["bytes"], row["func"], row["index"])
+    return (-row["bytes"], churn.output_key(row["func"], row["index"]))
 
 
 def process_tests(facts: churn.Facts, policy: Policy = Policy()) -> list[dict]:
@@ -596,9 +601,9 @@ class Verdict(NamedTuple):
     notes: str
 
 
-def output_name(func: str, index: int) -> str:
+def output_name(func: str, index: int | str) -> str:
     """`func`'s result, or its output `index` where it returns several."""
-    return f"{func}[{index}]" if index >= 0 else func
+    return func if index == -1 else func + churn.position(index)
 
 
 def _distinct_sample(facts: churn.Facts) -> int:
@@ -781,6 +786,14 @@ def memory_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
     loose = _retained(facts, policy, out)
     top = policy.notes_top or None
     lines = []
+    missed = sum(
+        h.get("worker_returns", 0) for h in facts.headers if h["backend"] == "arrays"
+    )
+    if missed:
+        lines.append(
+            "arrays measured the main thread only and skipped "
+            f"{plural(missed, 'project return')} on worker threads."
+        )
     if loose:
         lines.append(
             f"{len(loose)} functions returned views of a buffer at least "
@@ -798,7 +811,9 @@ def memory_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
             f"{len(constant)} functions returned only constant arrays (a scalar, or a "
             "buffer the caller fills?):"
         )
-        constant.sort(key=lambda r: (-r["bytes"].high, r["func"], r["index"]))
+        constant.sort(
+            key=lambda r: (-r["bytes"].high, churn.output_key(r["func"], r["index"]))
+        )
         lines += [
             f"  {output_name(r['func'], r['index'])}: {plural(r['calls'], 'call')} in "
             f"{plural(len(r['tests']), 'test')}, up to {mb(r['bytes'].high)}"
@@ -892,24 +907,30 @@ def sensitivity_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdic
 
 
 def copy_verdict(facts: churn.Facts, policy: Policy = Policy()) -> Verdict:
-    """Measured copies made by astype without changing the dtype."""
+    """Measured copies made by astype or numpy.array without changing the dtype."""
     out = Verdict({}, set(), "")
     for row in facts.copies.values():
         dtype = row["from"]
+        prefix = COPY_KEYS.get(row["callable"])
         if (
-            row["callable"] != "ndarray.astype"
+            not prefix
             or dtype != row["to"]
             or dtype == "?"
             or np.dtype(dtype).kind == "V"
             or row["calls"] == row["none"]
         ):
             continue
-        key = f"{ASTYPE}{row['line']} -> {dtype}"
+        key = f"{prefix}{row['line']} -> {dtype}"
         out.occurred.add(key)
         if row["copied"] >= policy.memory_min_bytes:
+            method, suggestion = (
+                ("numpy.array", "numpy.asarray")
+                if row["callable"] == "numpy.array"
+                else ("astype", "copy=False")
+            )
             out.found[key] = (
-                f"{row['func']} copied {mb(row['copied'])} with same-dtype astype "
-                f"({dtype}). Use copy=False if sharing storage is safe [{key}]"
+                f"{row['func']} copied {mb(row['copied'])} with same-dtype {method} "
+                f"({dtype}). Use {suggestion} if sharing storage is safe [{key}]"
             )
     return out
 

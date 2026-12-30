@@ -25,7 +25,7 @@ hide a repeat nor invent one. Arguments are keyed before the call, so a function
 overwrites its input is keyed by what it was given, and a call is keyed by signature, so
 ``fft(x, 8)`` and ``fft(x, n=8)`` are one op.
 
-A run is the unit (one test, or one ``with Trace()`` block). The report has three sections:
+A run is the unit (one test, or one ``with Trace()`` block). The report covers:
 
 - duplicates: the same op, parameters and input bytes more than once in a run, ranked by
   the time of every call after the first. Merge them by calling once, or cache.
@@ -34,6 +34,8 @@ A run is the unit (one test, or one ``with Trace()`` block). The report has thre
 - siblings: the same op on the same input bytes under different parameters (a signal
   transformed at two sizes). They cannot merge as they stand, but one lower-level product
   may feed both.
+- untraced: time in public NumPy and SciPy functions called directly from project code
+  without an operation wrapper.
 
 A constant array (zeros, a DC level) repeats by coincidence and is left out. A traced call
 made inside a traced call is the outer call's work. Traces nest, and threads are traced
@@ -100,6 +102,56 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+_FFT = {
+    f"{package}.fft:{name}": name
+    for package in ("numpy", "scipy")
+    for name in (
+        "fft",
+        "ifft",
+        "rfft",
+        "irfft",
+        "fftn",
+        "ifftn",
+        "rfftn",
+        "irfftn",
+        "fft2",
+        "ifft2",
+        "rfft2",
+        "irfft2",
+        "hfft",
+        "ihfft",
+    )
+}
+_FILTERS = (
+    "correlate1d",
+    "convolve1d",
+    "gaussian_filter1d",
+    "gaussian_filter",
+    "prewitt",
+    "sobel",
+    "generic_laplace",
+    "laplace",
+    "gaussian_laplace",
+    "generic_gradient_magnitude",
+    "gaussian_gradient_magnitude",
+    "correlate",
+    "convolve",
+    "uniform_filter1d",
+    "uniform_filter",
+    "minimum_filter1d",
+    "maximum_filter1d",
+    "minimum_filter",
+    "maximum_filter",
+    "rank_filter",
+    "median_filter",
+    "percentile_filter",
+    "generic_filter1d",
+    "generic_filter",
+    "vectorized_filter",
+    "spline_filter",
+    "spline_filter1d",
+)
+
 #: `module:attribute` of each costly primitive. Patched where its module is already
 #: imported, and in every module that imported it by name. One that is not installed is
 #: skipped; the settings' ``primitives`` add to these and must resolve.
@@ -116,23 +168,9 @@ PRIMITIVES = (
     "numpy:sort",
     "numpy:argsort",
     "numpy:unique",
-    "numpy.fft:fft",
-    "numpy.fft:ifft",
-    "numpy.fft:rfft",
-    "numpy.fft:irfft",
-    "numpy.fft:fftn",
-    "numpy.fft:ifftn",
     "numpy.linalg:lstsq",
     "numpy.linalg:solve",
     "numpy.linalg:norm",
-    "scipy.fft:fft",
-    "scipy.fft:ifft",
-    "scipy.fft:rfft",
-    "scipy.fft:irfft",
-    "scipy.fft:fftn",
-    "scipy.fft:ifftn",
-    "scipy.fft:fft2",
-    "scipy.fft:ifft2",
     "scipy.signal:convolve",
     "scipy.signal:correlate",
     "scipy.signal:fftconvolve",
@@ -153,10 +191,8 @@ PRIMITIVES = (
     "scipy.signal:firwin",
     "scipy.signal:spectrogram",
     "scipy.signal:stft",
-    "scipy.ndimage:uniform_filter1d",
-    "scipy.ndimage:median_filter",
-    "scipy.ndimage:minimum_filter1d",
-    "scipy.ndimage:maximum_filter1d",
+    *_FFT,
+    *(f"scipy.ndimage:{name}" for name in _FILTERS),
 )
 #: The trace file a pytest run writes, relative to the pyproject's directory.
 OUTPUT = ".pysayme/trace.jsonl"
@@ -231,6 +267,9 @@ _INVOKED = threading.local()
 _SERIALS = itertools.count(1)
 #: Whether each file seen starting is project code, for the monitoring callback.
 _PROJECT_FILES: dict = {}
+#: Python library functions with local return events for direct project calls.
+_TIMED: set = set()
+_NATIVE = {id(kind) for kind in (types.BuiltinFunctionType, np.ufunc, type(np.sum))}
 
 
 def use(pyproject) -> None:
@@ -354,6 +393,7 @@ class Call:
     #: Whether the serials name invocations exactly (``sys.monitoring`` was available).
     exact: bool = False
     arguments: tuple = ()
+    fft_dtype: str = ""
 
 
 # -- keying ---------------------------------------------------------------------------------
@@ -491,6 +531,22 @@ def _binder(function):
         return bound.arguments
 
     return bind
+
+
+def _fft_binder(bind):
+    """Use common parameter names for NumPy and SciPy transforms."""
+
+    def normalized(args, kwargs):
+        bound = bind(args, kwargs)
+        if bound is None:
+            return None
+        if bound.get("plan") is None:
+            bound.pop("plan", None)
+        if bound.get("norm") == "backward":
+            bound["norm"] = None
+        return {("a" if name == "x" else name): value for name, value in bound.items()}
+
+    return normalized
 
 
 def _named(bind, args: tuple, kwargs: dict) -> list[tuple[str, object]]:
@@ -706,6 +762,87 @@ def _started(code, _offset):
     return None
 
 
+def _library_call(code, _offset, function, _arg):
+    """Time direct calls to unwrapped public NumPy and SciPy functions."""
+    project = _PROJECT_FILES.get(code.co_filename)
+    if project is None:
+        project = _PROJECT_FILES[code.co_filename] = project_file(code.co_filename)
+    if not project:
+        return sys.monitoring.DISABLE
+    trace = _top()
+    if trace is None or trace.depth():
+        return None
+    spec = _library_spec(function)
+    if spec:
+        op, target = spec
+        _timings(trace)[id(sys._getframe(1))] = target, op, time.perf_counter()
+    return None
+
+
+def _library_spec(function):
+    """The operator and matching return event target for a direct library call."""
+    kind = type(function)
+    if kind is not types.FunctionType and id(kind) not in _NATIVE:
+        return None
+    module = getattr(function, "__module__", "numpy")
+    if not isinstance(module, str) or module.partition(".")[0] not in (
+        "numpy",
+        "scipy",
+    ):
+        return None
+    name = function.__name__
+    if name.startswith("_"):
+        return None
+    op = f"{module.partition('._')[0]}:{name}"
+    if kind is not types.FunctionType:
+        return op, function
+    if (
+        "__pysayme_wrapped__" in function.__dict__
+        or inspect.isgeneratorfunction(function)
+        or inspect.iscoroutinefunction(function)
+        or inspect.isasyncgenfunction(function)
+    ):
+        return None
+    target = function.__code__
+    if target not in _TIMED:
+        sys.monitoring.set_local_events(
+            _MONITOR["tool"], target, sys.monitoring.events.PY_RETURN
+        )
+        _TIMED.add(target)
+    return op, target
+
+
+def _timings(trace):
+    pending = getattr(trace._local, "pending", None)
+    if pending is None:
+        pending = trace._local.pending = {}
+    return pending
+
+
+def _elapsed(caller, target):
+    trace = _top()
+    if trace is None:
+        return
+    pending = _timings(trace)
+    entry = pending.get(id(caller))
+    if entry and entry[0] is target:
+        _, op, began = pending.pop(id(caller))
+        seconds = time.perf_counter() - began
+        with trace._lock:
+            row = trace.untraced.setdefault(op, [0, 0.0])
+            row[0] += 1
+            row[1] += seconds
+
+
+def _native_end(_code, _offset, function, _arg):
+    _elapsed(sys._getframe(1), function)
+
+
+def _python_end(code, _offset, _value):
+    if code in _TIMED:
+        _elapsed(sys._getframe(1).f_back, code)
+
+
 def _monitor() -> bool:
     """Number invocations from now on; whether a ``sys.monitoring`` tool id was free."""
     global _INVOKED  # pylint: disable=global-statement
@@ -714,15 +851,40 @@ def _monitor() -> bool:
     _INVOKED = threading.local()
     _PROJECT_FILES.clear()
     # Never the debugger's or coverage's id (`TOOL_IDS`).
-    tool = watch("pysayme.trace", {sys.monitoring.events.PY_START: _started})
+    events = sys.monitoring.events
+    tool = watch(
+        "pysayme.trace",
+        {
+            events.PY_START: _started,
+            events.CALL: _library_call,
+            events.C_RETURN: _native_end,
+            events.C_RAISE: _native_end,
+            events.PY_UNWIND: _python_end,
+        },
+        on=False,
+    )
     if tool is None:
         return False
     _MONITOR["tool"] = tool
+    sys.monitoring.register_callback(tool, events.PY_RETURN, _python_end)
+    sys.monitoring.set_events(
+        tool,
+        events.PY_START
+        | events.CALL
+        | events.C_RETURN
+        | events.C_RAISE
+        | events.PY_UNWIND,
+    )
     return True
 
 
 def _unmonitor() -> None:
     """Stop numbering invocations and free the tool id."""
+    if _MONITOR["tool"] is not None:
+        sys.monitoring.set_events(_MONITOR["tool"], 0)
+    for code in _TIMED:
+        sys.monitoring.set_local_events(_MONITOR["tool"], code, 0)
+    _TIMED.clear()
     release_tool(_MONITOR["tool"])
     _MONITOR["tool"] = None
 
@@ -809,6 +971,7 @@ class Trace:
     flush: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _flushed: float = field(default_factory=time.monotonic)
+    untraced: dict = field(default_factory=dict)
 
     def _consumer(self) -> tuple[str, str]:
         return getattr(self._local, "consumer", (self._scope, self._tag))
@@ -840,7 +1003,9 @@ class Trace:
         """How many traced calls this thread is inside."""
         return getattr(self._local, "depth", 0)
 
-    def record(self, op: str, key: tuple, where: tuple, seconds: float) -> None:
+    def record(
+        self, op: str, key: tuple, where: tuple, seconds: float, result=None
+    ) -> None:
         """Append a call made at `where` (`_where`), whatever goes wrong: a trace is
         never the reason a run fails."""
         try:
@@ -861,6 +1026,11 @@ class Trace:
                 stack,
                 exact,
                 arguments,
+                (
+                    result.dtype.str
+                    if op in _FFT and isinstance(result, np.ndarray)
+                    else ""
+                ),
             )
             with self._lock:
                 self.calls.append(call)
@@ -914,15 +1084,18 @@ class Trace:
                 _restore()
 
     def dump(self, path: str | None = None) -> None:
-        """Append the calls to `path` (else `output`) as JSON lines, and forget them."""
+        """Flush calls and aggregate library timings to `path` (else `output`) as JSON lines."""
         with self._lock:
             held, self.calls = self.calls, []
+            costs, self.untraced = self.untraced, {}
             self._flushed = time.monotonic()
-        if held:
+        if held or costs:
             where = path or self.output
             os.makedirs(os.path.dirname(os.path.abspath(where)), exist_ok=True)
             with open(where, "a", encoding="utf-8") as out:
                 out.writelines(json.dumps(one.__dict__) + "\n" for one in held)
+                if costs:
+                    out.write(json.dumps({"untraced": costs}) + "\n")
 
 
 def _top() -> Trace | None:
@@ -977,6 +1150,8 @@ def _recorded(op: str, function):
     the same bytes is one duplicate and not a pile of small ones.
     """
     bind = _binder(function)
+    if op in _FFT and bind is not None:
+        bind = _fft_binder(bind)
 
     @functools.wraps(function)
     def traced(*args, **kwargs):
@@ -997,10 +1172,12 @@ def _recorded(op: str, function):
                     (),
                 )  # an argument that fails to key is unkeyable
             begin = time.perf_counter()
+            result = None
             try:
-                return function(*args, **kwargs)
+                result = function(*args, **kwargs)
+                return result
             finally:
-                trace.record(op, key, where, time.perf_counter() - begin)
+                trace.record(op, key, where, time.perf_counter() - begin, result)
         finally:
             trace._local.depth = 0
 
@@ -1324,6 +1501,7 @@ def start_child() -> None:
 
     def forked() -> None:
         trace.calls = []  # the forking process's to write
+        trace.untraced = {}
         trace.output = f"{out}.child-{os.getpid()}"
         trace._lock = threading.Lock()
         trace._flushed = time.monotonic()
@@ -1350,6 +1528,18 @@ def start_child() -> None:
 # -- the report -------------------------------------------------------------------------------
 
 
+def _operation(call):
+    """Compare corresponding successful transforms only at matching output precision."""
+    op = call["op"]
+    if op in _FFT and call.get("fft_dtype"):
+        return (_FFT[op], call["fft_dtype"])
+    return op
+
+
+def _label(group):
+    return " / ".join(sorted({call["op"] for call in group}))
+
+
 def _groups(calls: list[dict]) -> tuple[dict, dict]:
     """`(same, near)`: the keyable calls on input that is not all constant, by
     `(scope, op, params, inputs)` and by `(scope, op, inputs)`, in the order read."""
@@ -1361,9 +1551,10 @@ def _groups(calls: list[dict]) -> tuple[dict, dict]:
             inputs and all(digest.startswith("C:") for digest in inputs)
         ):
             continue
-        same[(one["scope"], one["op"], one["params"], inputs)].append(one)
+        op = _operation(one)
+        same[(one["scope"], op, one["params"], inputs)].append(one)
         if inputs:
-            near[(one["scope"], one["op"], inputs)].append(one)
+            near[(one["scope"], op, inputs)].append(one)
     return same, near
 
 
@@ -1371,12 +1562,12 @@ def analyse(calls: list[dict]) -> tuple[list[dict], list[dict]]:
     """`(duplicates, siblings)` of a run's calls, each ranked by the time a merge saves."""
     same, near = _groups(calls)
     duplicates = []
-    for (scope, op, params, _), group in same.items():
+    for (scope, _, params, _), group in same.items():
         if len(group) > 1:
             _, *rest = sorted(group, key=lambda c: c["seconds"], reverse=True)
             duplicates.append(
                 {
-                    "op": op,
+                    "op": _label(group),
                     "params": params,
                     "scope": scope,
                     "calls": len(group),
@@ -1390,12 +1581,12 @@ def analyse(calls: list[dict]) -> tuple[list[dict], list[dict]]:
                 }
             )
     siblings = []
-    for (scope, op, _), group in near.items():
+    for (scope, _, _), group in near.items():
         variants = {c["params"] for c in group}
         if len(variants) > 1:
             siblings.append(
                 {
-                    "op": op,
+                    "op": _label(group),
                     "scope": scope,
                     "variants": sorted(variants)[:6],
                     "count": len(variants),
@@ -1508,9 +1699,10 @@ def _repeats(calls: list[dict]) -> list[dict]:
     innermost functions, its op, scope, input size, time and the call paths of it and its
     original."""
     out = []
-    for (scope, op, _, _), group in _groups(calls)[0].items():
+    for (scope, _, _, _), group in _groups(calls)[0].items():
         if len(group) < 2:
             continue
+        op = _label(group)
         for shared, one, original in _attribute(group):
             if shared == "?":
                 continue
@@ -1676,7 +1868,7 @@ def _written(path: str) -> list[str]:
     return sorted(set(glob.glob(path)) | set(_companions(path)))
 
 
-def read(path: str) -> list[dict]:
+def read(path: str, costs=None) -> list[dict]:
     """The calls of a trace file and of the files beside it a worker or child wrote; a
     pattern in `path` names its files."""
     names = _written(path)
@@ -1685,7 +1877,16 @@ def read(path: str) -> list[dict]:
     calls = []
     for name in names:
         with open(name, encoding="utf-8") as lines:
-            calls += [json.loads(line) for line in lines if line.strip()]
+            for row in (json.loads(line) for line in lines if line.strip()):
+                if "untraced" not in row:
+                    calls.append(row)
+                elif costs is not None:
+                    for op, (count, seconds) in row["untraced"].items():
+                        entry = costs.setdefault(
+                            op, {"op": op, "calls": 0, "seconds": 0.0}
+                        )
+                        entry["calls"] += count
+                        entry["seconds"] += seconds
     return calls
 
 
@@ -1722,8 +1923,13 @@ def _sections(calls: list[dict], top: int) -> dict:
 
 
 def analysis(paths: list[str], top: int = 25) -> dict:
-    """The report as data: counts, then `duplicates`, `shared` and `siblings` rows."""
-    return _sections([one for path in paths for one in read(path)], top)
+    """The report as data, including aggregate timing for untraced operations."""
+    costs = {}
+    data = _sections([one for path in paths for one in read(path, costs)], top)
+    data["untraced"] = sorted(
+        costs.values(), key=lambda row: (-row["seconds"], row["op"])
+    )[:top]
+    return data
 
 
 def _shared_lines(data: dict) -> list[str]:
@@ -1776,6 +1982,12 @@ def report(paths: list[str] | str, top: int = 25) -> str:
         )
     for lines in (_shared_lines(data), _sibling_lines(data)):
         out += [""] + lines if lines else []
+    if data["untraced"]:
+        out += ["", "== library calls seen but not traced, by total time"]
+        for row in data["untraced"]:
+            out.append(
+                f"  {row['seconds'] * 1e3:9.2f} ms  {row['calls']:5d} calls  {row['op']}"
+            )
     return "\n".join(out)
 
 
@@ -1962,7 +2174,7 @@ def cross_tests(calls) -> list[dict]:
             or (inputs and all(value.startswith("C:") for value in inputs))
         ):
             continue
-        base = call["op"], inputs
+        base = _operation(call), inputs
         arguments = call.get("arguments", ())
         exact = tuple((name, tuple(values)) for name, values in arguments)
         groups[base, None, exact or call["params"]].append((call, ()))
@@ -1970,7 +2182,7 @@ def cross_tests(calls) -> list[dict]:
             for (name, left, right), variant in _projections(arguments, edges):
                 groups[base, name, (left, right)].append((call, variant))
     rows = []
-    for ((op, _), argument, _), members in groups.items():
+    for (_, argument, _), members in groups.items():
         if len(members) < 2:
             continue
         scopes = collections.defaultdict(float)
@@ -1984,7 +2196,7 @@ def cross_tests(calls) -> list[dict]:
         seconds = sum(scopes.values())
         rows.append(
             {
-                "op": op,
+                "op": _label(call for call, _ in members),
                 "scopes": sorted(scopes),
                 "seconds": seconds,
                 "saving_s": 0.0 if argument else seconds - max(scopes.values()),

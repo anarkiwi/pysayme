@@ -2,8 +2,8 @@
 
 ``PYSAYME_ARRAYS=<facts>`` and ``-p pysayme.arrays`` watch each return of a project function
 on the main thread (``sys.monitoring`` ``PY_RETURN``; tests' own functions and generators
-are left out). An array of at least `MIN_BYTES`, returned bare (position -1) or as a tuple
-member (its index), is noted:
+are left out). An array of at least `MIN_BYTES`, returned bare (position -1), as a tuple
+member (its index) or inside a container (its path), is noted:
 
 - its bytes and dtype, and whether its dtype is one of the arrays the call was handed
   (``inherited``: then the width is the caller's, not the function's choice);
@@ -44,6 +44,7 @@ import collections
 import sys
 import threading
 import weakref
+from itertools import islice
 
 import numpy as np
 
@@ -181,67 +182,68 @@ def root_bytes(view) -> int:  # pylint: disable=too-many-return-statements
     return 0
 
 
-def views(value, where: str = "", depth: int = 0, out=None) -> list:
-    """``(where, array)`` of the arrays in a returned value that are views of another
-    buffer: the value itself (``""``), a member (``[i]``, ``[*]`` for a list's,
-    ``['key']``) or a field (``.name``), `DEPTH` levels down."""
-    out = [] if out is None else out
-    if isa(value, np.ndarray):
-        if value.base is not None and not value.dtype.hasobject:
-            out.append((where, value))
-        return out
-    if arraylike.is_tensor(value):
-        if _base(value) is not None:
-            out.append((where, value))
-        return out
-    if depth >= DEPTH or len(out) >= MEMBERS:
-        return out
+def _members(value, objects):
+    """Member positions and retention paths, bypassing project lookup hooks."""
     if isa(value, tuple):
-        members = [(f"{where}[{at}]", one) for at, one in enumerate(value[:MEMBERS])]
-    elif isa(value, list):  # its members are alike: one name for them all
-        members = [(f"{where}[*]", one) for one in value[:MEMBERS]]
-    elif type(value) is dict:  # pylint: disable=unidiomatic-typecheck
-        members = [
-            (f"{where}[{key!r}]", one)
-            for key, one in list(value.items())[:MEMBERS]
-            if type(key) in (str, int)  # pylint: disable=unidiomatic-typecheck
-        ]
-    elif isa(value, (str, bytes, int, float, complex)):
-        members = []
-    else:
-        fields = arraylike.fields(value) or {}
-        members = [(f"{where}.{k}", one) for k, one in list(fields.items())[:MEMBERS]]
-    for name, one in members:
-        views(one, name, depth + 1, out)
-    return out
+        for i, one in enumerate(tuple.__iter__(value)):
+            yield i, f"[{i}]", one
+    elif isa(value, list):
+        for i, one in enumerate(islice(list.__iter__(value), MEMBERS)):
+            yield f"[{i}]", "[*]", one
+    elif isa(value, dict):
+        for key, one in islice(dict.items(value), MEMBERS):
+            if type(key) in (str, int):  # pylint: disable=unidiomatic-typecheck
+                suffix = f"[{key!r}]"
+                yield suffix, suffix, one
+    elif not isa(value, (str, bytes, int, float, complex, type(None))):
+        record = arraylike.record_fields(value)
+        fields = arraylike.fields(value) if record is None and objects else record
+        for key, one in islice((fields or {}).items(), MEMBERS):
+            if type(key) is str:  # pylint: disable=unidiomatic-typecheck
+                yield None if record is None else f".{key}", f".{key}", one
+
+
+def _walk(value, objects=False, at=-1, where="", parents=()):
+    """Yield position, retention path and array. Ordinary object fields are views only."""
+    if arraylike.is_array(value):
+        yield at, where, value
+    elif len(parents) < DEPTH and id(value) not in parents:
+        parents = (*parents, id(value))
+        for index, suffix, one in _members(value, objects):
+            if at is None or index is None:
+                index = None
+            elif at != -1:
+                index = churn.position(at) + churn.position(index)
+            yield from _walk(one, objects, index, where + suffix, parents)
+
+
+def _view(array):
+    return _base(array) is not None and not (
+        isa(array, np.ndarray) and array.dtype.hasobject
+    )
+
+
+def views(value) -> list:
+    """Views in a returned value, grouping list members under one retention path."""
+    return [(where, one) for _, where, one in _walk(value, True) if _view(one)]
 
 
 def returned(value) -> list:
-    """``(position, array)`` of the arrays (`arraylike.is_array`: numpy's, tensors, any
-    array-API or DLPack array) a function returned: itself (-1), or the members of a
-    tuple."""
-    if arraylike.is_array(value):
-        return [(-1, value)]
-    if type(value) is tuple:  # pylint: disable=unidiomatic-typecheck
-        return [(at, one) for at, one in enumerate(value) if arraylike.is_array(one)]
-    return []
+    """Array outputs by position, with integer indexes for bare and tuple returns."""
+    return [(at, one) for at, _, one in _walk(value)]
+
+
+def arguments(frame, code):
+    """Array arguments, including those packed into containers or variadic arguments."""
+    f_locals = frame.f_locals
+    for name in naming.parameters(code, packed=True):
+        for _, one in returned(f_locals.get(name)):
+            yield one
 
 
 def handed(frame, code) -> set:
-    """The dtypes (as ``dtype.str``) of the arrays a returning frame was handed: its
-    arguments, and the arrays in a list, tuple or dict argument."""
-    seen = set()
-    f_locals = frame.f_locals
-    for name in naming.parameters(code, packed=True):
-        value = f_locals.get(name)
-        if type(value) is dict:  # pylint: disable=unidiomatic-typecheck
-            parts = value.values()
-        elif isa(value, (list, tuple)):
-            parts = value
-        else:
-            parts = (value,)
-        seen.update(arraylike.dtype(one) for one in parts if arraylike.is_array(one))
-    return seen
+    """Dtypes of the arrays a returning frame was handed."""
+    return {arraylike.dtype(one) for one in arguments(frame, code)}
 
 
 def equal(one: np.ndarray, other: np.ndarray) -> bool:
@@ -321,28 +323,36 @@ class Recorder:
         self.pending: dict = {}  # id(view) -> (weakref, (func, where))
         self.kernels: dict = {}  # (line, func, kernel) -> {test: calls}
         self.returns = 0
+        self.worker_returns = 0
+        self.lock = threading.Lock()
 
     def kernel(self, line: str, func: str, kernel: str) -> None:
         """A call of numba `kernel` at project `line`, in `func`."""
         got = self.kernels.setdefault((line, func, kernel), collections.Counter())
         got[self.scope] += 1
 
-    def add(self, func: str, value, given=frozenset(), kernels=()) -> None:
+    def add(self, func: str, value, given=frozenset(), kernels=(), frame=None) -> None:
         """Measure what one call of `func` returned; `given`: the dtypes it was handed;
         `kernels`: the numba kernels it called."""
         self.returns += 1
-        for at, array in returned(value):
-            if (arraylike.nbytes(array) or 0) >= self.floor:
-                key = self._array(func, at, array, given)
-                if key is not None:
-                    self.arrays[key]["kernels"].update(kernels)
-        found = views(value)
+        found = []
+        for at, where, array in _walk(value, True):
+            if _view(array):
+                found.append((where, array))
+            if at is None or (arraylike.nbytes(array) or 0) < self.floor:
+                continue
+            if frame is not None:
+                given = handed(frame, frame.f_code)
+                frame = None
+            key = self._array(func, at, array, given)
+            if key is not None:
+                self.arrays[key]["kernels"].update(kernels)
         if found:
             self._candidates(func, found)
         if self.returns % CHECK == 0:
             self.check()
 
-    def _array(self, func: str, at: int, array, given) -> tuple | None:
+    def _array(self, func: str, at: int | str, array, given) -> tuple | None:
         """One returned array: numpy's, or a tensor or array-API array, whose values are
         read through its `arraylike.host` view when its memory is on the CPU; the key of
         its profile, None if it is not measured (an object array)."""
@@ -421,7 +431,7 @@ class Recorder:
                 counts[0] += 1
                 counts[1] += repeated(array, axis)
 
-    def _replica(self, func: str, at: int, array, data: np.ndarray) -> None:
+    def _replica(self, func: str, at: int | str, array, data: np.ndarray) -> None:
         """Compare with the live returned arrays of its dtype and shape, newest first, by
         value now (`data`, its host view); one equal to it in other memory makes it a
         replica."""
@@ -508,8 +518,10 @@ class Recorder:
     def records(self) -> list[dict]:
         """The facts records, the retention candidates still alive checked first."""
         self.check()
-        out = [header(self.floor)]
-        for (func, at, dtype), got in sorted(self.arrays.items()):
+        out = [dict(header(self.floor), worker_returns=self.worker_returns)]
+        for (func, at, dtype), got in sorted(
+            self.arrays.items(), key=churn.output_item
+        ):
             skip = ("bytes", "tests", "devices", "values", "kernels")
             row = {
                 "kind": "array", "func": func, "index": at, "dtype": dtype,
@@ -527,7 +539,9 @@ class Recorder:
                 {"kind": "kernel", "line": line, "func": func, "kernel": kernel,
                  "calls": sum(tests.values()), "tests": churn.top_tests(tests)}
             )  # fmt: skip
-        for (func, at, held), (count, size) in sorted(self.replicas.items()):
+        for (func, at, held), (count, size) in sorted(
+            self.replicas.items(), key=churn.output_item
+        ):
             out.append(
                 {"kind": "replica", "func": func, "index": at, "held": held,
                  "count": count, "bytes": size}
@@ -586,16 +600,18 @@ class Watch(trace.Tool):
         func = self.names.watched(code)
         if not func:
             return sys.monitoring.DISABLE
-        if self.busy or _ident() != _MAIN:
+        if _ident() != _MAIN:
+            with self.facts.lock:
+                self.facts.worker_returns += 1
+            return None
+        if self.busy:
             return None
         self.busy = True
         try:
             frame = sys._getframe(1)  # pylint: disable=protected-access
-            given = handed(frame, code) if returned(value) else ()
             kernels = self.calling.pop(id(frame), ()) if self.calling else ()
-            del frame
             with trace.paused():  # a running trace records none of the measuring
-                self.facts.add(func, value, given, kernels)
+                self.facts.add(func, value, kernels=kernels, frame=frame)
         except Exception:  # pylint: disable=broad-exception-caught
             pass  # a watch is never the reason a test fails
         finally:

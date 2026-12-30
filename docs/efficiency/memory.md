@@ -40,7 +40,9 @@ imports run before tracing, so their allocations are outside the report.
 
 PySayMe includes live tracemalloc blocks whose recorded stack contains
 the target file or starts in Python's threading or thread pool module.
-It charges each block to the project frame nearest the allocation. When
+It groups retained bytes by the project frame nearest the allocation and its
+next project caller when available. Calls to a shared allocator from different
+lines therefore have separate growth histories and thresholds. When
 a worker stack has no project frame, PySayMe reports the allocation line
 itself, which can be in the standard library. The default depth is 16.
 Increase `--frames` to reach deeper callers, or use `--frames 1` for
@@ -323,8 +325,9 @@ reads them from their type (`pysayme.arraylike`). A project class may define
 backend asks an object for an attribute through its own lookup, nor calls `isinstance`,
 which asks for `__class__`:
 - whether a value is an array, a tuple, a dict or a scalar is read from `type(value)`;
-- an object's fields are its instance dictionary, read through `object.__getattribute__`,
-  and only when its type keeps it in CPython's own slot;
+- an object's fields come from its instance dictionary, read through
+  `object.__getattribute__` when its type keeps it in CPython's own slot. The arrays
+  and probes backends also read dataclass slots through their member descriptors;
 - a property, a descriptor with a Python `__get__`, and an attribute only
   `__getattr__` serves read as absent.
 
@@ -412,9 +415,18 @@ Limits:
 ### How the arrays backend measures
 
 `sys.monitoring` watches each return of a project function on the main thread. Tests'
-own functions and generators are left out. Arrays of at least 4 096 bytes
-(`--min-bytes`), returned bare (position -1) or as a member of a tuple (its index), are
-measured:
+own functions and generators are left out. The run header counts eligible returns on
+worker threads in `worker_returns`. When this count is positive, reports and verdicts
+show how many returns went unmeasured, even when there are no findings.
+
+The arrays and probes backends identify each output by `index`. A bare array has
+index `-1`, and a direct tuple member keeps its integer position. Other outputs have
+paths such as `['result'].data[0]`. Both backends follow tuples, the first 32 members
+of lists and dictionaries (string and integer keys), and the first 32 stored fields of
+dataclasses, including slotted ones. They follow up to three levels and skip cycles.
+
+The arrays backend measures the following for each array of at least 4 096 bytes
+(`--min-bytes`).
 - **`fits`** is the narrowest dtype that holds every value of every return exactly: a
   smaller integer type, or bool, for integers; `float32` for a `float64` that round-trips
   through it; the real part's type for a complex array with no imaginary part. A float is
@@ -429,8 +441,8 @@ measured:
   `min` and the greatest `max`, over the union of every process's counts. Facts written
   before `ranges` existed have neither field and load with no ranges.
 - **`inherited`** counts the returns whose dtype was one of the arrays the call was
-  handed (an argument, or a member of a list, tuple or dict argument). That width was the
-  caller's choice, not the function's.
+  handed, including arrays inside the same containers and variadic arguments.
+  The caller supplied that width.
 - **`constant`** counts the returns whose every element was equal. **`axes`** holds, per
   axis of an array of two or more dimensions, the returns at which the axis was longer than
   one and those at which every slice along it was equal: a broadcast made real.
@@ -493,7 +505,9 @@ every value project code returns, in order. A float is digested twice: in full, 
 `decisions` digest that keeps only its dtype and shape, so a change to floats alone shows
 apart from a change to an index, a count, a mask or a shape. The arrays of at least 64 kB
 (`--min-bytes`) that a project function returned, as its own memory, to a project caller
-are candidates. A test whose observed run failed, or skipped, is not probed. A tensor or
+are candidates. Each nested output is probed separately. Outputs that share storage
+with an array found in the arguments are excluded. A test whose observed run failed
+or skipped is not probed. A tensor or
 another library's array on the CPU is probed through an ndarray over its memory; one on a
 device is digested by its dtype, shape and device only, and never probed.
 
@@ -1021,6 +1035,7 @@ facts from the full test run. `churn report` prints findings as advice and exits
 
 | Key | Finding |
 |---|---|
+| `array:line -> dtype` | a measured `numpy.array` copy with the same resolved dtype and at least `memory-min-bytes` in total. Consider `numpy.asarray` if sharing storage is safe. Unknown and structured dtypes are excluded. |
 | `astype:line -> dtype` | a measured `ndarray.astype` copy with identical resolved source and destination dtypes, at least `memory-min-bytes` in total. Use `copy=False` only when aliasing is safe. Unknown and structured dtypes are excluded. |
 | `narrow:func[i] -> stored:narrowest` | a return held wider than every return's values need, when the width is proved the code's: a `complex128` exact as `complex64`; a complex array with no imaginary part in two or more tests; an integer array whose range is fixed, at `narrow-sizes` element counts or more; a float array of at most `alphabet-distinct` values, each recurring at least `alphabet-reuse` times in every return |
 | `replica:func -> earlier` | a return holding the values of a live array another function returned, in other memory |
