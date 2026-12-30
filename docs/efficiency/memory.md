@@ -223,6 +223,7 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   backend's tests under another interpreter ([What the GIL costs](#what-the-gil-costs)).
   `--sampler py-spy` samples the gil backend's threads from outside the test process
   ([The py-spy sampler](#the-py-spy-sampler)).
+  See [Interrupted collections](#interrupted-collections) for recovering completed tests.
 - **`churn report --reached-by NODEID`** runs the selected tests to [filter
   sites](../workflow.md#reports-for-selected-tests). Saved totals still cover the original run.
 - **`churn report`** applies the policy to facts files, merged. It prints the peak
@@ -781,6 +782,24 @@ written as a `tracemalloc` record.
 The line key is the memray backend's, so `Facts.copy_lines()` joins each line with the heap
 volume memray charged to it, when both were loaded.
 
+### Interrupted collections
+
+If pytest or an xdist worker dies during a test, `churn collect` exits 2 and names
+the interrupted test when available. A signal such as `SIGKILL` alone does not
+establish the cause. On Linux with cgroup v2, the collector reports an out-of-memory
+kill when the `oom_kill` counter in `memory.events` increases during the run.
+This counter covers the cgroup and may include other processes.
+
+Each pytest process records the active test and saves completed results in a
+temporary journal. If the collector survives, it recovers completed measurements
+to `--facts` and marks the run headers with `partial: true`. With `--append` and
+an existing file, it prints the path of a separate partial file. A run with no
+results produces no facts file. An interrupted repeat stops without computing noise.
+
+Use `churn report` to inspect partial facts. Collect again before running
+`churn diff`, `churn gate` or `churn verdicts`, which require complete runs.
+External py-spy sampling also requires a readable capture.
+
 ### Worker processes
 
 The `tracemalloc`, memray, `arrays`, `copies`, `process` and `gil` backends follow the
@@ -864,7 +883,9 @@ Probe verdicts are no measure: they are yes or no per test, not sizes.
 - `delta`: `b - a`, an absent value counting 0;
 - `ratio`: `b / a`, None without both values or with `a` 0;
 - `noise`: the larger spread either file recorded for it, None if neither measured noise;
-- `within_noise`: whether `|delta| <= noise`, None without an estimate.
+- `within_noise` indicates whether `|delta| <= noise`, or None without an estimate.
+- `baseline_max` gives the maximum of a varying baseline. When both sides vary,
+  `after_noise` gives the later run's spread separately.
 
 `churn collect --repeat N` writes the noise. A `noise_run` record says how many runs and
 measures there were. A `noise` record per measure that differed between runs gives its
@@ -903,11 +924,20 @@ test metric or function volume when available. Site totals span all tests.
 Site deltas include the owning `func` and recorded `tests` from the later run.
 Other backends still judge their own comparable measures, including GIL lines.
 
+The gate measures growth from the **highest observed baseline value**. For example,
+a peak five bytes above that maximum misses the default byte floor, even when the
+first baseline run used much less memory. The raw `delta` and `ratio` still compare
+the first runs. Regenerate older saved deltas with `churn diff` to include the
+baseline maximum. Without that field the gate uses the original noise check.
+
+Import-time `function ...:<module>` rows remain available in the diff. The gate
+skips them because a cold bytecode cache can add compilation work to imports.
+
 The gate applies these checks in `policy.regressions`.
 
 - Both runs contain the key and metric. Memray allocation sites are diagnostic only.
 - The measure grew (`delta > 0`).
-- Growth exceeds the measured noise, if available.
+- Growth above the baseline maximum exceeds the later run’s spread, if measured.
 - Growth meets `gate-ratio`. Growth from a measured zero meets any ratio.
 - Growth reaches at least `gate-min-bytes`, `gate-min-count` for a metric that counts
   (`calls`, `all_calls`, `allocations`, `count`, `minor_faults`, `major_faults`,

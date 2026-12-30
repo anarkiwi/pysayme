@@ -181,7 +181,9 @@ def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
     with `everything`): its value in each (None where absent), ``delta`` (``b - a``, an
     absent value counting 0), ``ratio`` (``b / a``, None without both or with ``a`` 0), and
     ``noise``, the larger available spread (None without repeat runs),
-    with ``within_noise`` (``|delta| <= noise``; None without a noise estimate)."""
+    with ``within_noise`` (``|delta| <= noise``; None without a noise estimate).
+    ``baseline_max`` gives the greatest baseline value for the gate.
+    ``after_noise`` gives the spread across repeats of the later run."""
     out = []
     sites = {_site_key(site): site for site in b.sites.values()}
     for (key, metric), group in sorted(_aligned((b, a)), key=lambda row: row[0]):
@@ -190,11 +192,14 @@ def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
         delta = (two or 0) - (one or 0)
         if not delta and not everything:
             continue
-        spreads = [
-            s for s in (_spread(a, (left, metric)), _spread(b, (right, metric)))
-            if s is not None
-        ]  # fmt: skip
-        row = delta_row(key, metric, one, two, max(spreads) if spreads else None)
+        after = _spread(b, (right, metric))
+        spreads = [s for s in (_spread(a, (left, metric)), after) if s is not None]
+        row = delta_row(key, metric, one, two, max(spreads, default=None))
+        maximum = a.noise.get((left, metric), {}).get("max")
+        if maximum is not None and one is not None:
+            row["baseline_max"] = max(one, maximum)
+            if after:
+                row["after_noise"] = after
         if two is not None and key in sites:
             site = sites[key]
             row.update(func=site["func"], tests=sorted(site["tests"].keys() - {"..."}))

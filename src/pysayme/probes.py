@@ -53,7 +53,7 @@ import numpy as np
 import pytest
 from _pytest.runner import runtestprotocol
 
-from . import arraylike, churn, naming, policy, trace
+from . import arraylike, churn, naming, policy, recovery, trace
 from .arraylike import isa
 from .arrays import arguments, returned
 
@@ -883,6 +883,7 @@ class Plugin:
 
     def __init__(self, path, min_bytes=MIN_BYTES):
         self.path = path
+        self.journal = recovery.Journal()
         self.prober = Prober(
             min_bytes,
             void_only=os.environ.get(VOID_ONLY) == "1",
@@ -895,7 +896,14 @@ class Plugin:
         self, item, nextitem
     ):  # pylint: disable=unused-argument
         self.count += 1
+        self.journal.begin(item.nodeid)
         self.prober.probe(item)
+
+    def pytest_runtest_logfinish(
+        self, nodeid, location
+    ):  # pylint: disable=unused-argument
+        if self.count:
+            self.journal.complete(self.prober)
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_handlecrashitem(self, crashitem):
@@ -906,7 +914,7 @@ class Plugin:
 
     def pytest_sessionfinish(self, session):  # pylint: disable=unused-argument
         if self.count or self.prober.rows:
-            churn.append(self.path, self.prober.records())
+            self.journal.publish(self.path, self.prober.records())
 
 
 def pytest_configure(config):

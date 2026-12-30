@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 from tqdm import tqdm
 
-from . import churn, gil, naming
+from . import churn, gil, naming, recovery
 
 #: The variable naming the run directory the plugin writes its spans to.
 ENV = "PYSAYME_GIL_PYSPY"
@@ -152,6 +152,7 @@ class Plugin:
     run directory's `SPANS`; a clock mark at the session's start and end."""
 
     def __init__(self, run: str, sample: float):
+        self.journal = recovery.Journal()
         self.path = os.path.join(run, SPANS)
         self.mark = max(MARK_INTERVALS * sample, MARK_MIN)
         self.failed = False
@@ -176,6 +177,7 @@ class Plugin:
     def pytest_runtest_protocol(
         self, item, nextitem
     ):  # pylint: disable=unused-argument
+        self.journal.begin(item.nodeid)
         self.failed = False
         enabled = gil.gil_enabled()
         start, cpu = time.monotonic(), time.process_time()
@@ -187,6 +189,7 @@ class Plugin:
                  "end": time.monotonic(), "cpu": time.process_time() - cpu,
                  "gil_enabled": enabled or gil.gil_enabled(), "failed": self.failed}
             )  # fmt: skip
+            self.journal.finish()
 
     def pytest_runtest_logreport(self, report):
         if report.failed:

@@ -29,6 +29,7 @@ compares two runs' facts measure by measure (`measures`), against the run-to-run
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import json
 import linecache
@@ -134,6 +135,7 @@ TIME_METRICS = frozenset(
 RATIO_FLOOR = 1 << 16
 
 
+@functools.cache
 def versions() -> dict:
     """The versions of Python and of the numeric libraries installed, read from their
     metadata: a process that is ending (a followed worker writing its facts) cannot
@@ -341,6 +343,7 @@ class Recorder:
         self.funcs: dict = {}
         self.totals: dict = {}
         self.seq = 0
+        self.updated = set()
 
     def _func(self, func: str) -> dict:
         got = self.funcs.get(func)
@@ -395,6 +398,7 @@ class Recorder:
     def later(self, func: str, given: int, excess: int) -> None:
         """Any call of `func`, over the floor or not: the first calls with an input no
         larger than `given` note the least excess a later call held."""
+        self.updated.add(func)
         total = self.totals.get(func)
         if total is None:
             total = self.totals[func] = [0, 0, 0]
@@ -406,6 +410,15 @@ class Recorder:
             for first in got["firsts"]:
                 if given >= first["given"] and excess < first["later"]:
                     first["later"] = excess
+
+    def checkpoint(self, touched):
+        recent = Recorder(self.floor)
+        for func in self.updated:
+            recent.totals[func] = self.totals[func]
+            if func in self.funcs:
+                recent.funcs[func] = self.funcs[func]
+        self.updated.clear()
+        return recent.records(touched)
 
     def records(self, touched=()) -> list[dict]:
         """The facts records: a ``run`` header, the functions' and calls', then
@@ -707,8 +720,17 @@ class Facts:
     def _noise(self, record: dict) -> None:
         key = (record["key"], record["metric"])
         held = self.noise.get(key)
-        if held is None or record["spread"] > held["spread"]:
-            self.noise[key] = record
+        if held is None:
+            self.noise[key] = dict(record)
+        else:
+            low = min(held["min"], record["min"])
+            high = max(held["max"], record["max"])
+            held.update(
+                min=low,
+                max=high,
+                spread=high - low,
+                runs=max(held["runs"], record["runs"]),
+            )
 
     def _noise_run(self, record: dict) -> None:
         self.noise_runs = max(self.noise_runs, record["runs"])

@@ -6,6 +6,7 @@ import argparse
 import collections
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from . import (
     advise,
     allocs,
     arrays,
+    cgroup,
     churn,
     copies,
     floor as xla,
@@ -34,6 +36,7 @@ from . import (
     process,
     pyspy,
     reached,
+    recovery,
     retention,
     semantic,
     sources,
@@ -498,31 +501,42 @@ def _churn_collect(a):
         )
     if os.path.exists(a.facts) and not a.append:
         os.remove(a.facts)
+    return _collect_runs(a, python, free, spy)
+
+
+def _collect_runs(a, python, free, spy):
+    """Publish the first run and only measure noise across completed runs."""
     repeat = max(a.repeat, 1)
     with tempfile.TemporaryDirectory() as tmp:
-        staged = repeat > 1 or (a.backend == "probes" and a.append)
-        paths = [a.facts] if not staged else [
-            os.path.join(tmp, f"run{at}.jsonl") for at in range(repeat)
-        ]  # fmt: skip
+        paths = [os.path.join(tmp, f"run{at}.jsonl") for at in range(repeat)]
         for path in paths:
             env, plugin = _backend(a, path)
             if a.python:
                 env = interpreter.environment(env, a.python, free)
+            env[recovery.DIRECTORY] = tmp
+            before = cgroup.oom_kills()
             if spy:
                 sample = float(env.get(gil.SAMPLE_ENV, gil.SAMPLE_MS)) / 1e3
                 done = pyspy.collect(spy, python, a.pytest_args, env, path, sample)
             else:
                 done = _pytest(plugin, a.pytest_args, env, python)
+            if recovery.interrupted(tmp, done.returncode, before, path):
+                recovery.preserve(
+                    path if os.path.exists(path) else paths[0], a.facts, a.append
+                )
+                return 2
             if a.backend == "probes" and not _valid_probes(done.returncode, path):
                 return 2
-        if staged:
-            runs = [churn.load(path) for path in paths]
-            with open(paths[0], encoding="utf-8") as first:
-                text = first.read()
-            with open(a.facts, "a", encoding="utf-8") as out:
-                out.write(text)
-            if repeat > 1:
-                churn.append(a.facts, churn.noise(runs))
+            if not os.path.exists(path) or not os.path.getsize(path):
+                print(
+                    f"pysayme: pytest exited {done.returncode}, no facts were written",
+                    file=sys.stderr,
+                )
+                return 2
+        with open(paths[0], "rb") as first, open(a.facts, "ab") as out:
+            shutil.copyfileobj(first, out)
+        if repeat > 1:
+            churn.append(a.facts, churn.noise([churn.load(path) for path in paths]))
     facts = churn.load(a.facts)
     print(
         f"pysayme: {a.facts}: {len(facts.headers)} processes, {len(facts.funcs)} "
@@ -536,11 +550,20 @@ def _churn_collect(a):
     return 0 if facts.headers else 2
 
 
+def _incomplete(facts, paths):
+    if any(header.get("partial") for header in facts.headers):
+        print("pysayme: incomplete collection in " + ", ".join(paths), file=sys.stderr)
+        return True
+    return False
+
+
 def _pair(paths):
     """The facts of the two files `paths`, or None, said on stderr, where one has none."""
     pair = tuple(churn.load(one) for one in paths)
     for path, facts in zip(paths, pair):
         if _probe_failed(facts):
+            return None
+        if _incomplete(facts, [path]):
             return None
         if not facts.headers:
             print(f"pysayme: no facts in {path}", file=sys.stderr)
@@ -644,13 +667,16 @@ def _show_regressions(rows, found):
 
     printed = set()
     for r in found:
-        grown = "from zero" if r["ratio"] is None else f"{r['ratio']:.2f}x"
+        baseline = shown(r["metric"], r.get("baseline_max", r["a"]))
+        if "baseline_max" in r:
+            baseline = "baseline max " + baseline
+        grown = "from zero" if r["gate_ratio"] is None else f"{r['gate_ratio']:.2f}x"
         noise = (
             "" if r["noise"] is None else f", noise {shown(r['metric'], r['noise'])}"
         )
         print(
-            f"  {r['key']} {r['metric']}: {shown(r['metric'], r['a'])} -> "
-            f"{shown(r['metric'], r['b'])} (+{shown(r['metric'], r['delta'])}, {grown}"
+            f"  {r['key']} {r['metric']}: {baseline} -> "
+            f"{shown(r['metric'], r['b'])} (+{shown(r['metric'], r['gate_delta'])}, {grown}"
             f"{noise}; limits {r['limit_ratio']:g}x and "
             f"{shown(r['metric'], r['limit_floor'])})"
         )
@@ -708,7 +734,7 @@ def _churn_verdicts(a):
     (`gate.check_facts`); exit 1 when they fail, 2 without arrays, copies or probes facts.
     """
     facts = _saved(a.facts)
-    if facts is None:
+    if facts is None or _incomplete(facts, a.facts):
         return 2
     if not policy.judged_keys(facts):
         print(
