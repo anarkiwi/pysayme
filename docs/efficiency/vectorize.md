@@ -466,8 +466,10 @@ output is not read. An unreadable profile exits 2.
 When a direct call runs once on every iteration of an unconditional outer
 loop, PySayMe divides its caller-specific count by the enclosing function's
 invocation count. This gives mean iterations per call. Short measured loops
-below `--min-trip` skip pool advice. Ambiguous sites, conditional paths,
-nested loops and conflicting counts keep the static estimate.
+below `--min-trip` skip pool advice. For a single invocation, a call in the
+loop body also establishes that execution passed an earlier guard. Calls
+inside nested loops cannot establish the outer count. Ambiguous sites,
+conditional calls and conflicting counts keep the static estimate.
 
 A function can also get advice without any loop. These scores use the
 measured seconds directly, with unit gain and no loop weighting.
@@ -476,10 +478,13 @@ measured seconds directly, with unit gain and no loop weighting.
   the function's cumulative time in direct calls. Rerun with the suggested
   `--include-dependency PATH` to analyze the profiled Python files there
   alongside your project, including those in a Git-ignored environment.
+  Relative profile paths use the config directory. Including a dependency
+  preserves masked-array and sliced-result findings in its callers.
 - `MASKED_ARRAY` identifies a majority spent in direct NumPy masked-array
   or `nan*` calls. Check NaN handling and masks before sharing a validity mask.
 - `SLICED_RESULT` identifies a timed external call with a single sliced use,
-  either directly or through one local assignment. Check the slice against
+  either directly or through one local assignment. Reading array metadata
+  such as `.shape` to locate a strip is allowed. Check the slice against
   the actual dimensions. Profiles record neither output shapes nor how
   much work a smaller output would save.
 
@@ -492,7 +497,9 @@ pysayme advise --profile out.prof --churn heap.jsonl
 
 The join uses project-relative paths and qualified function names. Inclusive
 bytes sum all recorded calls and their callees. They measure allocation
-volume, so adding caller and callee totals would double count. A match with
+volume, so adding caller and callee totals would double count. If Memray
+attributes more than half of that volume directly to one dependency file,
+the report includes its path and byte total across sites. A match with
 no other advice gets an `ALLOCATION` entry ranked by cumulative time.
 
 ### Flags

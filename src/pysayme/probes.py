@@ -275,6 +275,7 @@ class Watch(trace.Tool):
     def __init__(self, target=None, min_bytes=MIN_BYTES, scratch=None):
         self.scratch = scratch
         self.outputs = {}
+        self._write_names = {}
         self.site = None
         self.target = target
         self.min_bytes = min_bytes
@@ -351,6 +352,18 @@ class Watch(trace.Tool):
                 return None
         return digests
 
+    def _writer(self, code):
+        """Guard local tests and fixtures even when excluded from return profiling."""
+        path = code.co_filename
+        if path not in self._write_names:
+            rel = self.name(code)
+            if not rel and trace.project_file(path):
+                local = trace.relative(path, self.names.base)
+                if not local.startswith("../"):
+                    rel = local
+            self._write_names[path] = rel
+        return self._write_names[path]
+
     def audit(self, event, args):
         """Intercept Python file writes from project code in the disposable child."""
         if self.tool is None or event != "open":
@@ -362,7 +375,7 @@ class Watch(trace.Tool):
             return
         frame = sys._getframe(1)
         while frame:
-            if rel := self.name(frame.f_code):
+            if rel := self._writer(frame.f_code):
                 site = f"{rel}:{frame.f_lineno}"
                 if not self._temporary(path, site):
                     self._block(site)
@@ -427,7 +440,7 @@ class Watch(trace.Tool):
 
     def called(self, code, _offset, function, arg):
         """Block direct writes through handles opened before the test."""
-        if not (rel := self.name(code)):
+        if not (rel := self._writer(code)):
             return sys.monitoring.DISABLE
         if function is os.write:
             fd = arg

@@ -1157,7 +1157,7 @@ def trace_loops(
         items = _Advisor(sc, rel, qual, ctx, measured, fields.get(fn, ())).run()
         if measured and fn is not None:
             evidence = hotspots.Evidence(rel, qual, measured, ctx["edges"], cfg)
-            evidence.extend(items, fn, sc, getattr(profile, "volumes", {}))
+            evidence.extend(items, fn, sc, profile)
         out += items
     return out
 

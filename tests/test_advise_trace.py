@@ -147,7 +147,7 @@ def show(extra):
     assert [r["trip"] for r in records] == [advise.UNKNOWN_TRIP] * 2
 
 
-def _measured(tmp_path, body):
+def _measured(tmp_path, body, invocations=40):
     source = """
 def work(x):
     return sum(i for i in range(x))
@@ -157,7 +157,7 @@ def run(xs):
     source += body
     module = tmp_path / "audit.py"
     module.write_text(
-        source + "\nfor _ in range(40): run(range(4))\n", encoding="utf-8"
+        source + f"\nfor _ in range({invocations}): run(range(4))\n", encoding="utf-8"
     )
     path = tmp_path / "out.prof"
     launch([sys.executable, "-m", "cProfile", "-o", path, module], check=True)
@@ -194,3 +194,39 @@ def test_short_measured_loops_suppress_pool_advice(tmp_path):
 def test_non_unique_or_conditional_counts_are_not_trips(tmp_path, body):
     _, measured = _measured(tmp_path, body)
     assert all(r["trip"] == advise.UNKNOWN_TRIP for r in measured)
+
+
+def test_single_invocation_reaching_guarded_loop(tmp_path):
+    static, measured = _measured(
+        tmp_path,
+        """
+    if not xs:
+        return
+    for x in xs:
+        work(x)
+""",
+        invocations=1,
+    )
+    assert static[0]["findings"][0]["kind"] == "PARALLEL"
+    assert measured[0]["trip"] == 4
+    assert measured[0]["reason"] == "below minimum trip count"
+
+
+@pytest.mark.parametrize(
+    "witness, expected", [("", advise.UNKNOWN_TRIP), ("print(x)", 4)]
+)
+def test_nested_while_condition_cannot_count_outer_iterations(
+    tmp_path, witness, expected
+):
+    _, measured = _measured(
+        tmp_path,
+        f"""
+    for x in xs:
+        {witness}
+        while work(x):
+            x -= 1
+""",
+    )
+    outer, inner = measured
+    assert outer["trip"] == expected
+    assert inner["trip"] == advise.UNKNOWN_TRIP
