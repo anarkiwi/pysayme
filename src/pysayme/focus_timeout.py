@@ -9,6 +9,7 @@ import subprocess
 from . import naming
 
 STACK = "PYSAYME_PEAK_STACK"
+_PACKAGE = os.path.dirname(os.path.realpath(__file__)) + os.sep
 
 
 def arm(config, path):
@@ -39,9 +40,16 @@ def location(path):
             active = str(int(thread[1], 16)) == ident
         frame = re.match(r'  File "(.*)", line (\d+)', line)
         if active and frame:
-            place = names.line(frame[1], int(frame[2]))
+            filename = frame[1]
+            if os.path.isabs(filename):
+                filename = os.path.realpath(filename)
+                if filename.startswith(_PACKAGE):
+                    # Discard the sampler and any calls it made.
+                    top = None
+                    continue
+            place = names.line(filename, int(frame[2]))
             top = top or place
-            if names.project(frame[1]):
+            if names.project(filename):
                 return top if place == top else f"{top} (called from {place})"
     return top
 
