@@ -133,6 +133,8 @@ def test_survey_replays_saved_peak_without_focusing(tmp_path, monkeypatch, capsy
             [
                 "peak",
                 "--no-focus",
+                "--repeat",
+                "2",
                 "--facts",
                 path,
                 "--",
@@ -148,6 +150,7 @@ def test_survey_replays_saved_peak_without_focusing(tmp_path, monkeypatch, capsy
     assert cli.main(["churn", "report", path]) == 0
     report = capsys.readouterr().out
     assert report.count("process peak:") == 2
+    assert report.count("0/2 comparable surveys") == 2
     assert (
         "project.py:stage: held" in report
         and "also the peak of: project.py:outer" in report
@@ -173,3 +176,37 @@ def test_proc_access_failure_during_survey(monkeypatch, tmp_path):
         assert resident.end(None) == 50000
         assert resident.status is None
     resident.close()
+
+
+def test_repeat_surveys_show_range_and_preserve_first_ranking(
+    tmp_path, monkeypatch, capsys
+):
+    highs = iter([1567, 1344, 1100, None])
+
+    def survey(_plugin, _args, env):
+        rec = churn.Recorder(0)
+        high = next(highs)
+        if high:
+            _call(rec, "m:high", 84 << 20, 10 << 20, high << 20)
+        _call(rec, "m:next", 55 << 20, 10 << 20, 1222 << 20)
+        churn.append(env[peak.ENV], rec.records())
+        return type("Done", (), {"returncode": 0})
+
+    monkeypatch.setattr(cli, "_pytest", survey)
+    path = str(tmp_path / "survey")
+    assert cli.main(["peak", "--no-focus", "--repeat", "4", "--facts", path]) == 0
+    assert cli.main(["churn", "report", path]) == 0
+    report = capsys.readouterr().out
+    assert report.count("0 B to 345.0 MiB (3/4 comparable surveys)") == 2
+    facts = churn.load(path)
+    assert len(facts.calls) == 2
+    assert pipeline.plan(facts, policy.Policy())[1]["gaps"] == [345 << 20, 122 << 20, 0]
+
+
+def test_incomplete_repeats_are_not_estimates(monkeypatch, capsys):
+    monkeypatch.setattr(
+        cli, "_pytest", lambda *_args: type("Failed", (), {"returncode": 1})
+    )
+    assert cli.main(["peak", "--repeat", "0"]) == 2
+    assert cli.main(["peak", "--repeat", "2"]) == 2
+    assert "incomplete peak survey" in capsys.readouterr().err

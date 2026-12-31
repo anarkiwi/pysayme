@@ -25,10 +25,22 @@ how much fixing the peak function alone could save **if the other peak
 stays unchanged**. For example, peaks of 1567 and 1222 MiB leave at most
 345 MiB to save. The report omits this estimate without a second function.
 
+Use `pysayme peak --repeat 4 --facts survey.jsonl -- tests` to see the
+observed gap range across comparable surveys. The first survey sets the
+focus target. A different winning function in a comparable survey contributes
+a zero gap. The range describes these runs and cannot predict future savings.
+
 If the main thread waits on a lock or join, focus samples worker stacks
 near a traced peak. Counts group workers by their innermost project function.
 They show concurrent activity and cannot establish which thread allocated
 each byte.
+
+Workers can also trigger live snapshots while the main thread is busy or
+waiting. Each worker has its own geometrically increasing threshold, so a
+second worker can capture a new high before the first worker's next threshold.
+For allocations whose traceback includes an observed worker function,
+focus counts growth over the same traceback at entry and shows the project
+allocation line. Background worker activity can overlap the focused call.
 
 ## Preloading dependencies
 
@@ -54,9 +66,10 @@ rounding. The remainder alone cannot tell you how much a change will save.
 
 - Focus takes snapshots at geometrically spaced increases in traced memory.
   A temporary allocation may be gone by the next snapshot. Focus keeps
-  allocations whose traceback includes the target and accounts for at least
-  64 KiB in total. It groups these by site and shows the six largest groups.
-- A live allocation counts at its full size. Freeing memory that was present
+  allocations whose traceback includes the target or a sampled worker
+  and accounts for at least 64 KiB in total. It groups these by site and
+  shows the six largest groups.
+- A live allocation on the focused stack counts at its full size. Freeing memory present
   at entry reduces net growth. If the subtotal exceeds that growth, the
   report flags the difference.
 - Each C call's peak measures growth from that call's own entry and can

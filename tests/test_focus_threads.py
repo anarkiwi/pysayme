@@ -59,6 +59,8 @@ def test_focus_reports_project_workers_during_main_thread_wait(here):
     assert line.startswith("proj.py:")
     assert size >= 2 << 20
     assert counts == {"proj.py:grow": 2}
+    site = f"proj.py:{here.grow.__code__.co_firstlineno + 2}"
+    assert sum(size for place, _, size in best["live"] if place == site) >= 2 << 20
     report = "\n".join(peak._focus_lines(best))
     assert "2 worker threads observed near peak: proj.py:grow (2)" in report
     assert "peak inside lock.acquire" not in report
@@ -99,4 +101,33 @@ def test_frame_access_can_be_unavailable(monkeypatch):
         raise RuntimeError("frame audit denied")
 
     monkeypatch.setattr(sys, "_current_frames", denied)
-    assert not focus_threads._workers(peak.naming.Names())
+    assert not focus_threads.workers(peak.naming.Names())
+
+
+def test_worker_snapshot_thresholds_grow_per_thread(monkeypatch):
+    focus = peak.Focus("proj.py:dispatch")
+    focus.active = True
+    taken = []
+    monkeypatch.setattr(peak, "_traced", lambda: (current, current))
+    monkeypatch.setattr(
+        peak.tracemalloc, "take_snapshot", lambda: taken.append(current)
+    )
+    for count in range(1, 11):
+        current = count * peak.BLOCK
+        focus._worker()
+    assert taken == [n * peak.BLOCK for n in (1, 2, 4, 8)]
+    monkeypatch.setattr(peak, "_ident", lambda: -1)
+    focus._worker()
+    assert taken[-1] == 10 * peak.BLOCK
+
+
+def test_worker_snapshot_deducts_older_allocations(here):
+    frame = peak.tracemalloc.Frame((here.grow.__code__.co_filename, 6))
+    old = SimpleNamespace(size=512, traceback=(frame,))
+    new = SimpleNamespace(size=768, traceback=(frame,))
+    before = SimpleNamespace(statistics=lambda _: [old])
+    after = SimpleNamespace(statistics=lambda _: [new])
+    result = focus_threads.allocations(
+        after, before, {here.grow.__code__}, 128, lambda _: False
+    )
+    assert list(result) == [([frame], 256)]

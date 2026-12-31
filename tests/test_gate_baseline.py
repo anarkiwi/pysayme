@@ -116,3 +116,12 @@ def test_noise_ranges_merge_and_candidate_spread_remains_separate():
         assert rows[0]["noise"] == 100
         assert rows[0]["after_noise"] == spread
         assert bool(policy.regressions(rows, rules)) == fails
+
+
+def test_peak_failure_warns_about_unobserved_thread_overlap(tmp_path, capsys):
+    saved = tmp_path / "delta"
+    row = churn.delta_row("test test_work", "peak", 16 << 20, 24 << 20, 0)
+    saved.write_text(json.dumps(row) + "\n")
+    assert main(["churn", "gate", "--deltas", str(saved)]) == 1
+    err = capsys.readouterr().err
+    assert "threaded tests" in err and "churn collect --repeat" in err

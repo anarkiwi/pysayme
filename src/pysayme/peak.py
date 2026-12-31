@@ -376,6 +376,8 @@ class Focus(guard.Traced):
         self.outer = self.inner = None
         self.scope = "-"
         self.array_cache: dict = {}
+        self.sampling = threading.Lock()
+        self.active = False
         self._reset()
 
     @property
@@ -387,6 +389,9 @@ class Focus(guard.Traced):
     def _reset(self):
         self.entry = self.high = self.next = self.peak = 0
         self.checkpoint_at = BLOCK
+        self.worker_codes = set()
+        self.worker_next = {}
+        self.before = None
         self.snapshot = None
         self.calls: list = []  # [entry, inner peak, filename, line, nested peak, wait]
         self.c_peaks: dict = {}
@@ -457,7 +462,10 @@ class Focus(guard.Traced):
         self.code = code
         self.key = key
         self.valid = _is_tracing()
+        if _traced()[0] >= self.min_bytes:
+            self.before = tracemalloc.take_snapshot()
         self.entry, _ = _traced()
+        self.active = True
         self.guard.reset()
         self.rss_sampled = not runtime.reset_peak()
         status = runtime.status()
@@ -476,8 +484,11 @@ class Focus(guard.Traced):
 
     def _finish_segment(self):
         sys.monitoring.set_events(self.inner, 0)
+        with self.sampling:
+            self.active = False
         self.peak = max(self.peak, _traced()[1])
         self._close()
+        self.before = None
 
     def returned(self, code, _offset, _value, frame=None):
         if code.co_name in naming.COMPILERS and self.compiler is not None:
@@ -533,10 +544,28 @@ class Focus(guard.Traced):
             )  # fmt: skip
             self.checkpoint_at = self.entry + 2 * excess
         if current >= self.next:
-            self.snapshot = None
-            self.snapshot = tracemalloc.take_snapshot()
-            self.high = _traced()[0]
-            self.next = self.high + max(BLOCK, self.high - self.entry)
+            with self.sampling:
+                if current >= self.next:
+                    self._snapshot()
+
+    def _snapshot(self):
+        focus_threads.workers(self.names, self.worker_codes)
+        self.snapshot = None
+        self.snapshot = tracemalloc.take_snapshot()
+        self.high = _traced()[0]
+        self.next = self.high + max(BLOCK, self.high - self.entry)
+
+    def _worker(self):
+        memory = _traced()
+        if wait := self.wait:
+            wait.observe(memory, min(BLOCK, self.min_bytes))
+        ident = _ident()
+        floor = max(self.high + BLOCK, self.worker_next.get(ident, 0))
+        if memory[0] >= floor:
+            with self.sampling:
+                if self.active and _traced()[0] >= self.high + BLOCK:
+                    self._snapshot()
+                    self.worker_next[ident] = self.next
 
     def _array_facts(self, array):
         ident = id(array)
@@ -657,8 +686,7 @@ class Focus(guard.Traced):
 
     def called(self, _code, _offset, function, _arg):
         if _ident() != _MAIN:
-            if wait := self.wait:
-                wait.observe()
+            self._worker()
             return None
         self._watch()
         if _python(function):
@@ -679,8 +707,7 @@ class Focus(guard.Traced):
 
     def c_returned(self, _code, _offset, function, _arg):
         if _ident() != _MAIN:
-            if wait := self.wait:
-                wait.observe()
+            self._worker()
             return None
         if not self.calls or _python(function):
             return None
@@ -723,8 +750,8 @@ class Focus(guard.Traced):
     def any_returned(self, _code, _offset, _value):
         if _ident() == _MAIN:
             self._watch()
-        elif wait := self.wait:
-            wait.observe()
+        else:
+            self._worker()
 
     def _inside(self, frame) -> bool:
         code = self.code
@@ -759,12 +786,13 @@ class Focus(guard.Traced):
         live: dict = {}
         keys: dict = {}
         if self.snapshot is not None:
-            for stat in self.snapshot.statistics("traceback"):
-                if stat.size < self.min_bytes:
-                    continue
-                frames = list(stat.traceback)  # oldest first
-                if not any(self._inside(f) for f in frames):
-                    continue  # held from before the call
+            for frames, size in focus_threads.allocations(
+                self.snapshot,
+                self.before,
+                self.worker_codes,
+                self.min_bytes,
+                self._inside,
+            ):
                 if frames[-1].filename == tracemalloc.__file__:
                     continue  # the snapshot's own
                 mine = [f for f in frames if self.names.project(f.filename)]
@@ -776,7 +804,7 @@ class Focus(guard.Traced):
                     if self.names.project(deep.filename)
                     else self.names.line(deep.filename, deep.lineno)
                 )
-                live[(place, within)] = live.get((place, within), 0) + stat.size
+                live[(place, within)] = live.get((place, within), 0) + size
                 keys.setdefault(place, self.names.key(own.filename, own.lineno))
         self.pools[self.key] = {
             "func": self.func,
@@ -935,17 +963,7 @@ def report(row: dict, focus: dict | None) -> list[str]:
         "over the floor; this one in "
         f"{row['test']})"
     ]
-    if row.get("process_peak"):
-        high = row["rss_peak"]
-        out.append(
-            f"    process peak: {memory_size(high)} resident during this survey call"
-        )
-        if row.get("next_peak"):
-            name, following = row["next_peak"]
-            out.append(
-                f"    fixing this function alone can save at most {memory_size(high - following)} "
-                f"if the next peak stays unchanged ({name}, {memory_size(following)})"
-            )
+    out.extend(pipeline.resident_lines(row))
     if row.get("once"):
         out.append(
             f"    left out: {trace.plural(row['once'], 'one-time cost')} "

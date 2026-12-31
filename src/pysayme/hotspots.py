@@ -9,8 +9,15 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import NamedTuple
 
-from . import churn
-from .vecexpr import _assigned_name, _own, _text
+from . import churn, dataflow
+from .vecexpr import _assigned_name, _text
+
+DEFAULT_MIN_SCORE = 10.0
+MIN_SLICE_SECONDS = (10 ** (DEFAULT_MIN_SCORE / 10) - 1) / 1000
+_TUPLE_RESULTS = frozenset(
+    "shape broadcast_shapes nonzero unravel_index histogram histogram2d histogramdd "
+    "tril_indices triu_indices modf frexp lstsq eig eigh slogdet svd qr".split()
+)
 
 
 class Advice(NamedTuple):
@@ -43,6 +50,7 @@ class Profile:
         self.volumes = {}
         self.sources = {}
         self.included = set()
+        self.locations = {}
         for key, (_, calls, own, total, callers) in stats.items():
             row = (*key, total, own, calls)
             self.rows.append(row)
@@ -77,6 +85,44 @@ class Profile:
                 n, t = result.get(key, (0, 0))
                 result[key] = (n + count, t + seconds)
         return result
+
+    def bind(self, key, location):
+        """Associate the pstats definition with its project path and qualified name."""
+        for row in self._matches(*key):
+            self.locations[row[:3]] = location
+
+    def collapse(self, items):
+        """Hide inclusive wrapper allocations only when a deeper finding is visible."""
+        allocations = {(i.path, i.qualname) for i in items if i.kind == "ALLOCATION"}
+        if not allocations:
+            return items
+        dominant = defaultdict(set)
+        for row in self.rows:
+            caller = self.locations.get(row[:3])
+            if caller is None:
+                continue
+            for key, (_, time) in self._out.get(row[:3], {}).items():
+                child = self.locations.get(key)
+                if child and child != caller and time > row[3] / 2:
+                    dominant[caller].add(child)
+        parents = defaultdict(list)
+        for caller, children in dominant.items():
+            if len(children) == 1:
+                parents[next(iter(children))].append(caller)
+        visible = {(i.path, i.qualname) for i in items}
+        pending = list(parents.keys() - dominant.keys())
+        hidden = set()
+        while pending:
+            child = pending.pop()
+            for caller in parents.get(child, ()):
+                if child in visible or child in hidden:
+                    hidden.add(caller)
+                pending.append(caller)
+        return [
+            i
+            for i in items
+            if i.kind != "ALLOCATION" or (i.path, i.qualname) not in hidden
+        ]
 
     def include(self, root, files, cfg):
         """Include only profiled Python files under an explicitly requested dependency."""
@@ -155,19 +201,25 @@ def profile_trips(scope, edges, calls):
     """Mean iterations per invocation from calls dominating every loop backedge."""
     if not edges or not calls or not scope.iterations():
         return {}
-    graph = scope.graph()
-    if not graph.complete:
-        return {}
     counts = _edge_counts(scope, edges)
     if not counts:
         return {}
+    graph = scope.graph()
+    if graph.complete:
+        flow = scope.flow()
+    else:
+        if graph.unsupported - {"FunctionDef", "AsyncFunctionDef"}:
+            return {}
+        graph = scope.graph(True)
+        if not graph.complete:
+            return {}
+        flow = dataflow.analyze(graph)
     nested = {
         b
         for loop in graph.loops.values()
         if loop.parent and not graph.loops[loop.parent].parent
         for b in loop.blocks
     }
-    flow = scope.flow()
     trips = {}
     for node, loop in graph.loops.items():
         if loop.parent or (calls > 1 and not flow.dominates(loop.header, graph.exit)):
@@ -202,12 +254,14 @@ def _dependency(source, roots):
     return None if any(source.is_relative_to(root) for root in roots) else source
 
 
-def _limited(index):
+def _limited(index, axis=False):
     """An axis selected by index, finite window or subsampling."""
     if isinstance(index, ast.Tuple):
-        return any(_limited(i) for i in index.elts)
+        return any(_limited(i, True) for i in index.elts)
     if isinstance(index, ast.Constant):
-        return isinstance(index.value, int) and not isinstance(index.value, bool)
+        return (
+            axis and isinstance(index.value, int) and not isinstance(index.value, bool)
+        )
     if not isinstance(index, ast.Slice):
         return False
     if isinstance(index.step, ast.Constant) and isinstance(index.step.value, int):
@@ -230,41 +284,120 @@ def _metadata(parent):
     )
 
 
-def _windows(fn, scope):
-    """Match one call site to a sole sliced use, directly or via a local."""
+def _uses(fn, scope):
+    """Single reads of unambiguous local bindings, excluding metadata."""
     parents = {
         child: node for node in ast.walk(fn) for child in ast.iter_child_nodes(node)
     }
-    names = defaultdict(list)
+    reads = {}
+    own = set(scope.nodes())
     for node, parent in parents.items():
-        if isinstance(node, ast.Name) and not _metadata(parent):
-            names[node.id].append(node)
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and not _metadata(parent)
+        ):
+            reads[node.id] = (
+                node
+                if node in own and node.id not in reads and scope.single(node.id)
+                else None
+            )
+    return parents, reads
+
+
+def _crop(value, parent):
+    return (
+        isinstance(parent, ast.Subscript)
+        and parent.value is value
+        and isinstance(parent.ctx, ast.Load)
+        and _limited(parent.slice)
+    )
+
+
+def crop_helpers(scopes):
+    """Sole cropped arguments of same-file helpers keyed by position and name."""
+    helpers = {}
+    definitions = Counter(qual for qual, _, _ in scopes)
+    for qual, fn, scope in scopes:
+        if (
+            definitions[qual] != 1
+            or not isinstance(fn, ast.FunctionDef)
+            or fn.decorator_list
+        ):
+            continue
+        if not any(isinstance(n, ast.Subscript) for n in scope.nodes()):
+            continue
+        parents, reads = _uses(fn, scope)
+        args = fn.args
+        positions = args.posonlyargs + args.args
+        cropped = {}
+        for i, param in enumerate(positions + args.kwonlyargs):
+            read = reads.get(param.arg)
+            if read and _crop(read, parents[read]):
+                if i < len(positions):
+                    cropped[i] = parents[read]
+                if i >= len(args.posonlyargs):
+                    cropped[param.arg] = parents[read]
+        if cropped:
+            helpers[qual] = cropped
+    return helpers
+
+
+def _helper_crop(value, parents, helpers, scope, qual):
+    """Resolve a direct argument to one helper, without following arbitrary dispatch."""
+    arg = parents[value]
+    call = parents[arg] if isinstance(arg, ast.keyword) else arg
+    if not isinstance(call, ast.Call) or any(
+        isinstance(a, ast.Starred) for a in call.args
+    ):
+        return None
+    func = call.func
+    if isinstance(func, ast.Name):
+        if scope.binds[func.id] and not scope.single(func.id):
+            return None
+        name = f"{qual}.{func.id}" if scope.binds[func.id] else func.id
+        offset = 0
+    elif (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "self"
+    ):
+        name = f"{qual.rpartition('.')[0]}.{func.attr}"
+        offset = 1
+    else:
+        return None
+    if isinstance(arg, ast.keyword):
+        key = arg.arg
+    elif value in call.args:
+        key = call.args.index(value) + offset
+    else:
+        return None
+    return helpers.get(name, {}).get(key)
+
+
+def _windows(fn, scope, helpers, qual):
+    """Group cropped sites by callee since cProfile times the entire edge."""
+    parents, reads = _uses(fn, scope)
     calls = defaultdict(list)
-    for node in _own(fn.body):
+    for node in scope.nodes():
         if isinstance(node, ast.Call):
             full = scope.res(node.func) or ast.unparse(node.func)
             calls[full.split(".")[-1]].append(node)
     for name, sites in calls.items():
-        if len(sites) != 1:
-            continue
-        call = sites[0]
-        parent = parents[call]
-        value = call
-        if local := _assigned_name(parent):
-            uses = names[local]
-            if len(uses) != 2 or not scope.single(local):
-                continue
-            value = uses[1] if uses[0] is parent.targets[0] else uses[0]
-            if value.lineno < parent.lineno:
-                continue
+        crops = []
+        for call in sites:
+            value = call
+            if local := _assigned_name(parents[call]):
+                value = reads.get(local)
+                if value is None or value.lineno < call.lineno:
+                    continue
             parent = parents[value]
-        if (
-            isinstance(parent, ast.Subscript)
-            and parent.value is value
-            and isinstance(parent.ctx, ast.Load)
-            and _limited(parent.slice)
-        ):
-            yield name, call, parent
+            if _crop(value, parent):
+                crops.append((call, parent))
+            elif window := _helper_crop(value, parents, helpers, scope, qual):
+                crops.append((call, window))
+        if crops:
+            yield name, crops, len(sites)
 
 
 class Evidence:  # pylint: disable=too-few-public-methods
@@ -276,9 +409,13 @@ class Evidence:  # pylint: disable=too-few-public-methods
         self.external = defaultdict(list)
         self.deps = Counter()
         self.masked = 0.0
-        roots = [cfg.base / root for root in cfg.roots]
+        roots = [Path(os.path.abspath(cfg.base / root)) for root in cfg.roots]
         for (path, _, name), (_, seconds) in edges.items():
-            dep = _dependency(cfg.base / path, roots) if path.endswith(".py") else None
+            dep = (
+                _dependency(Path(os.path.abspath(cfg.base / path)), roots)
+                if path.endswith(".py")
+                else None
+            )
             if dep and seconds:
                 self.external[name].append((dep, seconds))
                 self.deps[dep] += seconds
@@ -308,11 +445,16 @@ class Evidence:  # pylint: disable=too-few-public-methods
             ),
         )
 
-    def extend(self, items, fn, scope, profile):
+    def extend(self, items, fn, scope, profile, helpers):
         """Add non-loop findings and annotate all measured advice with heap traffic."""
         for dep, seconds in self.deps.most_common(1):
-            if seconds > self.total / 2 and not any(
-                dep.is_relative_to(root) for root in getattr(profile, "included", ())
+            if (
+                dep.name not in {"numpy", "numba"}
+                and seconds > self.total / 2
+                and not any(
+                    dep.is_relative_to(root)
+                    for root in getattr(profile, "included", ())
+                )
             ):
                 items.append(
                     self._item(
@@ -334,18 +476,28 @@ class Evidence:  # pylint: disable=too-few-public-methods
                 )
             )
         if self.external:
-            for name, call, window in _windows(fn, scope):
-                if len(matches := self.external.get(name, ())) == 1:
-                    dep, seconds = matches[0]
-                    items.append(
-                        self._item(
-                            call,
-                            "SLICED_RESULT",
-                            seconds,
-                            f"{dep.name}.{name}, only used through {_text(window)}",
-                            "if equivalent, compute only the requested region for small slices",
-                        )
+            for name, crops, sites in _windows(fn, scope, helpers, self.qual):
+                matches = self.external.get(name, ())
+                if len(matches) != 1:
+                    continue
+                dep, seconds = matches[0]
+                if seconds < MIN_SLICE_SECONDS or (
+                    dep.name in {"numpy", "scipy"} and name in _TUPLE_RESULTS
+                ):
+                    continue
+                call, window = crops[0]
+                detail = f"{dep.name}.{name}"
+                if sites > 1:
+                    detail += f" across {sites} call sites ({len(crops)} cropped)"
+                items.append(
+                    self._item(
+                        call,
+                        "SLICED_RESULT",
+                        seconds,
+                        f"{detail}, window {_text(window)} at line {window.lineno}",
+                        "if equivalent, compute only the requested region for small slices",
                     )
+                )
         key = f"{self.rel}:{self.qual}"
         volume = getattr(profile, "volumes", {}).get(key)
         if volume is not None:

@@ -495,6 +495,7 @@ class Facts:
         self.headers: list = []
         self.funcs: dict = {}
         self.calls: list = []
+        self.surveys: list = []
         self.touched: list = []
         self.totals: dict = {}
         self.sites: dict = {}
@@ -539,7 +540,7 @@ class Facts:
             "probe_skip": self.skipped.append, "process": self._process,
             "copy": self._copy, "noise": self._noise, "noise_run": self._noise_run,
             "kernel": self._kernel, "gil": self._gil, "gil_site": self._gil_site,
-            "gil_wait_site": self._gil_wait_site,
+            "gil_wait_site": self._gil_wait_site, "resident_survey": self.surveys.append,
         }.get(record.get("kind"))  # fmt: skip
         if handle is not None:  # a kind a later schema adds is skipped
             handle(record)

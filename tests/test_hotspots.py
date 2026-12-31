@@ -43,9 +43,9 @@ def test_numpy_dominates_without_a_loop(tmp_path):
             ("~", "<built-in method builtins.len>", 0.1),
         ],
     )
-    assert {i.kind for i in items} == {"DEPENDENCY", "MASKED_ARRAY"}
+    assert {i.kind for i in items} == {"MASKED_ARRAY"}
     assert all("0.75s" in i.why and "of 1s" in i.why for i in items)
-    assert NUMPY in items[0].action and "validity mask" in items[1].action
+    assert "validity mask" in items[0].action
 
 
 @pytest.mark.parametrize(
@@ -72,7 +72,6 @@ def test_only_a_window(tmp_path, body):
         "return rotate(x)[:-1]",
         "img = rotate(x)\nreturn img, img[:3]",
         "global img\nimg = rotate(x)\nreturn img[:3]",
-        "return rotate(x)[:3], rotate(x)",
         "return rotate(x)[...]",
         "return rotate(x)[mask]",
     ],
@@ -227,3 +226,56 @@ def test_including_numpy_preserves_masked_call_evidence(tmp_path, capsys):
     assert cli.main([*args, "--include-dependency", str(package)]) == 0
     result = capsys.readouterr().out
     assert "MASKED_ARRAY" in result and "DEPENDENCY" not in result
+
+
+def test_external_project_root_and_wrapper_ranking(tmp_path):
+    base = tmp_path / "tool"
+    base.mkdir()
+    root = tmp_path / "lib/core"
+    root.mkdir(parents=True)
+    config = base / "pyproject.toml"
+    config.write_text('[tool.pysayme]\nroots = ["../lib/core"]\n')
+    path = root / "work.py"
+    path.write_text(
+        "def main(x): return middle(x)\ndef middle(x): return work(x)\n"
+        "def work(x): return nanmean(x)\ndef other(x): return slow(x)\n"
+    )
+    outer, middle, work, other = [
+        (str(path), i, name)
+        for i, name in enumerate(("main", "middle", "work", "other"), 1)
+    ]
+    stats = {
+        outer: (1, 1, 0, 1, {}),
+        middle: (1, 1, 0, 1, {outer: (1, 1, 0, 1)}),
+        work: (1, 1, 0.1, 1, {middle: (1, 1, 0.1, 1)}),
+        (NUMPY + "/lib/_nanfunctions_impl.py", 20, "nanmean"): (
+            1,
+            1,
+            0.9,
+            0.9,
+            {work: (1, 1, 0.9, 0.9)},
+        ),
+        other: (1, 1, 0.1, 10, {}),
+        (ROTATE, 20, "slow"): (1, 1, 9.9, 9.9, {other: (1, 1, 9.9, 9.9)}),
+    }
+    output = tmp_path / "out.prof"
+    output.write_bytes(marshal.dumps(stats))
+    prof = advise.Profile(output)
+    rel = "../lib/core/work.py"
+    prof.volumes = {f"{rel}:{name}": 10000000 for name in ("main", "middle", "work")}
+    items = advise.advise([(path, rel, "")], load_config(config), profile=prof)
+    assert [(i.qualname, i.kind) for i in items] == [
+        ("work", "MASKED_ARRAY"),
+        ("other", "DEPENDENCY"),
+    ]
+    assert "10.0 MB" in items[0].why
+    wrappers = advise.advise(
+        [(path, rel, "")], load_config(config), profile=prof, kinds=("ALLOCATION",)
+    )
+    assert [item.qualname for item in wrappers] == ["middle"]
+
+
+def test_numba_is_not_an_include_suggestion(tmp_path):
+    assert not _run(
+        tmp_path, "return jit(x)", [("/venv/site-packages/numba/core.py", "jit", 0.9)]
+    )
