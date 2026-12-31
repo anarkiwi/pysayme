@@ -279,3 +279,58 @@ def test_numba_is_not_an_include_suggestion(tmp_path):
     assert not _run(
         tmp_path, "return jit(x)", [("/venv/site-packages/numba/core.py", "jit", 0.9)]
     )
+
+
+def test_cli_combines_project_profiles(tmp_path, capsys):
+    config = tmp_path / "pyproject.toml"
+    config.write_text('[tool.pysayme]\nroots = ["a", "b"]\n')
+    args = ["advise", "--config", str(config)]
+    for name in ("a", "b"):
+        folder = tmp_path / name
+        folder.mkdir()
+        _, path = _profile(
+            folder, "def f(x): return nanmean(x)", [(NUMPY + "/lib.py", "nanmean", 0.8)]
+        )
+        args.extend(["--profile", str(path)])
+    assert cli.main(args) == 0
+    text = capsys.readouterr().out
+    assert "a/work.py:1" in text and "b/work.py:1" in text
+    assert text.count("measured 0.8s") == 2
+
+
+def test_allocation_names_top_site_across_records(tmp_path, capsys):
+    config, output = _profile(tmp_path, "def f(x): return x", [])
+    path = tmp_path / "churn"
+    churn.append(
+        path,
+        [
+            {"kind": "volume", "func": "work.py:f", "inclusive": 10_000_000},
+            *[
+                {
+                    "kind": "site",
+                    "func": "work.py:f",
+                    "line": f"work.py:{line}",
+                    "within": dependency,
+                    "volume": size,
+                }
+                for line, dependency, size in [
+                    (5, "", 3_000_000),
+                    (2, "lib.py:15", 2_000_000),
+                    (2, "lib.py:15", 2_000_000),
+                ]
+            ],
+        ],
+    )
+    args = [
+        "advise",
+        "--config",
+        str(config),
+        "--profile",
+        str(output),
+        "--churn",
+        str(path),
+    ]
+    assert cli.main(args) == 0
+    text = capsys.readouterr().out
+    assert "work.py:2 via lib.py:15 (4.0 MB)" in text
+    assert "10.0 MB allocated" in text and "work.py:5" not in text

@@ -146,7 +146,7 @@ def _sized(cfg, funcs):
     return [f for f, _ in keep], [t for _, t in keep]
 
 
-def scan(cfg):
+def scan(cfg, groups=None):
     """(report, owners, kinds): report(cfg), {top-level module: canonical
     distribution} of the distributions indexed, and the LABELS kind of each key."""
     jobs = cfg.jobs or runtime.cpu_total()
@@ -166,7 +166,8 @@ def scan(cfg):
     owners = {t: canonicalize_name(n) for n, ts in tops.items() for t in ts}
     lib_funcs, lib_consts = sources.publish(idx)
     files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
-    proj_funcs, proj_consts, facts = sources.index_project(
+    index = groups.index if groups else sources.index_project
+    proj_funcs, proj_consts, facts = index(
         files, **{**kw, "min_shingles": min(ts, kw["min_shingles"])}
     )
     proj_funcs, marks = _sized(cfg, proj_funcs)
@@ -184,6 +185,7 @@ def scan(cfg):
         _scope(cfg, proj_funcs, lib_funcs, allowed),
         (marks, (tc, ti, tm)),
         sources.renames(idx),
+        min_shared=cfg.min_shingles,
     )
     if cfg.self_join:
         matches += find_self(
@@ -204,6 +206,8 @@ def scan(cfg):
             if cfg.includes(m.project.path, m.project.qualname)
             or (m.local and cfg.includes(m.library.path, m.library.qualname))
         ]
+    if groups:
+        groups.copies.update((m.key(), m) for m in matches if m.kind == "copy")
     out = {m.key(): str(m) for m in matches}
     kinds = {m.key(): "local" if m.local else "library" for m in matches}
     consts = find_constants(

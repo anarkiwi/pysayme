@@ -1,7 +1,7 @@
 """The arrays backend (docs/efficiency/memory.md): what project functions return.
 
 ``PYSAYME_ARRAYS=<facts>`` and ``-p pysayme.arrays`` watch each return of a project function
-on the main thread (``sys.monitoring`` ``PY_RETURN``; tests' own functions and generators
+on every Python thread (``sys.monitoring`` ``PY_RETURN``; tests' own functions and generators
 are left out). An array of at least `MIN_BYTES`, returned bare (position -1), as a tuple
 member (its index) or inside a container (its path), is noted:
 
@@ -72,8 +72,6 @@ SIZES = 32
 SAMPLE = 1024
 #: Integer dtypes tried, narrowest first.
 _INTS = (np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32)
-_MAIN = naming.MAIN
-_ident = threading.get_ident
 EXACTNESS = churn.exactness(
     {
         "dtype": "exact",
@@ -323,9 +321,8 @@ class Recorder:
         self.pending: dict = {}  # id(view) -> (weakref, (func, where))
         self.kernels: dict = {}  # (line, func, kernel) -> {test: calls}
         self.returns = 0
-        self.worker_returns = 0
         self.updated = collections.defaultdict(set)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
     def kernel(self, line: str, func: str, kernel: str) -> None:
         """A call of numba `kernel` at project `line`, in `func`."""
@@ -524,7 +521,7 @@ class Recorder:
     def records(self) -> list[dict]:
         """The facts records, the retention candidates still alive checked first."""
         self.check()
-        out = [dict(header(self.floor), worker_returns=self.worker_returns)]
+        out = [header(self.floor)]
         for (func, at, dtype), got in sorted(
             self.arrays.items(), key=churn.output_item
         ):
@@ -561,13 +558,12 @@ class Recorder:
 
 
 class Watch(trace.Tool):
-    """``PY_RETURN`` of project functions, on the main thread, into a `Recorder`."""
+    """Project returns and kernel calls across threads share one recorder."""
 
     def __init__(self, floor: int = MIN_BYTES):
         self.names = naming.Names()
         self.facts = Recorder(floor)
         self.tool = None
-        self.busy = False
         self.calling: dict = {}  # id(frame) -> the kernels it called, until it returns
 
     def called(self, code, _offset, function, _arg0):
@@ -580,13 +576,11 @@ class Watch(trace.Tool):
         func = self.names.function(code)
         if not func:
             return sys.monitoring.DISABLE
-        if self.busy or _ident() != _MAIN:
-            return None
         frame = sys._getframe(1)  # pylint: disable=protected-access
-        self.calling.setdefault(id(frame), set()).add(kernel)
-        self.facts.kernel(
-            self.names.key(code.co_filename, frame.f_lineno), func, kernel
-        )
+        line = self.names.key(code.co_filename, frame.f_lineno)
+        with self.facts.lock:
+            self.calling.setdefault(id(frame), set()).add(kernel)
+            self.facts.kernel(line, func, kernel)
         return None
 
     def kernel(self, function) -> str | None:
@@ -606,22 +600,13 @@ class Watch(trace.Tool):
         func = self.names.watched(code)
         if not func:
             return sys.monitoring.DISABLE
-        if _ident() != _MAIN:
-            with self.facts.lock:
-                self.facts.worker_returns += 1
-            return None
-        if self.busy:
-            return None
-        self.busy = True
         try:
             frame = sys._getframe(1)  # pylint: disable=protected-access
-            kernels = self.calling.pop(id(frame), ()) if self.calling else ()
-            with trace.paused():  # a running trace records none of the measuring
+            with self.facts.lock, trace.quiet_thread():
+                kernels = self.calling.pop(id(frame), ())
                 self.facts.add(func, value, kernels=kernels, frame=frame)
         except Exception:  # pylint: disable=broad-exception-caught
             pass  # a watch is never the reason a test fails
-        finally:
-            self.busy = False
         return None
 
     def start(self) -> bool:
@@ -635,11 +620,11 @@ class Watch(trace.Tool):
     def begin(self, test: str) -> None:
         """Before a test: the retention candidates the last left are checked, and what
         is returned from now on is `test`'s."""
-        if self.facts.pending:
-            with trace.paused():
+        with self.facts.lock, trace.quiet_thread():
+            if self.facts.pending:
                 self.facts.check()
-        self.facts.scope = test
-        self.calling.clear()
+            self.facts.scope = test
+            self.calling.clear()
 
     def renew(self, test: str) -> None:
         """In a worker: what the parent held is dropped (`backend.follow`)."""
@@ -649,18 +634,18 @@ class Watch(trace.Tool):
 
     def checkpoint(self):
         """Snapshot changed profiles without checking pending views twice."""
-        recent = Recorder(self.facts.floor)
-        recent.worker_returns = self.facts.worker_returns
-        for name, keys in self.facts.updated.items():
-            profiles = getattr(self.facts, name)
-            setattr(recent, name, {key: profiles[key] for key in keys})
-        self.facts.updated.clear()
-        return recent.records()
+        with self.facts.lock:
+            recent = Recorder(self.facts.floor)
+            for name, keys in self.facts.updated.items():
+                profiles = getattr(self.facts, name)
+                setattr(recent, name, {key: profiles[key] for key in keys})
+            self.facts.updated.clear()
+            return recent.records()
 
     def records(self) -> list[dict]:
         """The facts, the retention candidates still alive checked first; a running
         trace records none of the work."""
-        with trace.paused():
+        with self.facts.lock, trace.quiet_thread():
             return self.facts.records()
 
 

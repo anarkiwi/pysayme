@@ -142,11 +142,19 @@ pdb and coverage can still register.
 Findings with one key are folded across tests. Each line names the shared function, the
 op, the innermost functions that made the repeated calls when they differ from it, the
 repeated calls, the tests, the repeated time (also as a share of all traced time;
-information only), up to three call paths and the key:
+information only), the largest measured result, up to three call paths and the key:
 
 ```
-src/app/pipeline.py:run repeats numpy:convolve on identical input (made in src/app/dsp.py:smooth): 3 repeated calls in 2 tests (12.3 ms, 4.1% of traced time; information only) via src/app/dsp.py:8<src/app/pipeline.py:12<tests/test_run.py:5 | ... [repeat:src/app/pipeline.py:run -> numpy:convolve]
+src/app/pipeline.py:run repeats numpy:convolve on identical input (made in src/app/dsp.py:smooth): 3 repeated calls in 2 tests (12.3 ms, 4.1% of traced time; information only), largest result holds 8.0 MiB via src/app/dsp.py:8<src/app/pipeline.py:12<tests/test_run.py:5 | ... [repeat:src/app/pipeline.py:run -> numpy:convolve]
 ```
+
+Reusing a result can extend the lifetime of its buffers. The trace records
+`result_bytes` for the distinct backing buffers of NumPy arrays and byte
+buffers returned directly or in tuples, lists and dictionaries. Two views
+of one array count its whole buffer once. A group reports the largest
+single result across calls. Some inputs may already hold that memory, so
+the figure cannot predict a change in peak usage. It excludes Python object
+overhead and unrecognized storage. Older traces omit the measurement.
 
 The shared function is where to compute once and reuse the result, or cache it. A
 deliberate repeat goes in `[tool.pysayme.allow]` with a reason, as other keys do:

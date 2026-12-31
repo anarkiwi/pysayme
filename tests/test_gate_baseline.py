@@ -208,3 +208,29 @@ def test_baseline_retry_uses_repeats_and_keeps_other_failures(tmp_path, capsys):
     assert "test other peak" in out and "test_work volume" in out
     churn.append(retry, [header | {"partial": True}])
     assert main(args) == 2
+
+
+def test_several_baseline_confirmations(tmp_path, capsys):
+    header = churn.run_header("memray", 0, {}, {}, ["peak"])
+    paths = [str(tmp_path / name) for name in ("before", "after", "one", "two")]
+    for path, sizes in zip(
+        paths, ((16, 16, 16), (24, 24, 32), (16, 24, 24), (24, 16, 24))
+    ):
+        churn.append(
+            path,
+            [
+                header,
+                *(
+                    _peak(size << 20) | {"test": name}
+                    for name, size in zip(("first", "second", "regression"), sizes)
+                ),
+            ],
+        )
+    args = ["churn", "gate", *paths[:2]]
+    for path in paths[2:]:
+        args.extend(["--confirm-baseline", path])
+    assert main(args) == 1
+    result = capsys.readouterr()
+    assert "test regression peak" in result.out
+    assert "test first" not in result.out and "test second" not in result.out
+    assert "1 regressions" in result.err

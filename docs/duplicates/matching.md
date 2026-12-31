@@ -8,6 +8,28 @@ expressions. [README.md](README.md) maps the modes; [behaviour.md](behaviour.md)
 covers behavioural fingerprinting and [validation.md](validation.md) results on real
 projects.
 
+## Grouping copies in a monorepo
+
+Run `pysayme check --group` to rank connected groups of visible copy pairs
+by estimated repeated lines. Use `--all` to include allowlisted pairs.
+The gate still judges individual pairs and uses the same allowlist keys.
+Inlined functions, constants and other findings keep their individual lines.
+
+Each group counts the source spans of its project functions, keeping one
+longest implementation unless a dependency supplies the original. Connected
+copies can differ from each other. Review them before consolidating.
+Project names come from the nearest nested directory with a `pyproject.toml`,
+falling back to the first directory under the scan base. For each project
+pair, a group contributes the shorter of the two longest spans, or the local
+span for a dependency. Copies within one project count all spans except the
+longest. Pair totals can overlap across projects.
+
+Each project location shows how many other scanned files statically import
+its module. Absolute imports match dotted path suffixes, including possible
+matches under different source roots. Relative imports resolve from the
+importing directory. A module with no static importers may still be an entry
+point, loaded dynamically or imported from outside the scan.
+
 ## Dependency scope
 
 When `dists` and `requirements` are unset, the distributions indexed are the
@@ -201,6 +223,11 @@ Only public definitions are reported unless `private = true`.
 Two relations are reported:
 
 - **copy**: the Jaccard similarity of the two shingle sets is at least `copy` (0.45).
+  For library candidates the shared shingles must cover at least as many
+  project tokens as `min-shingles` adjacent windows. With the defaults this
+  is 15 tokens. The matcher takes the first occurrence of each distinct
+  shared shingle and counts overlapping tokens once. Callee checks still
+  apply to the resulting candidates.
 - **inlined**: at least `inlined` (0.70) of a library function's shingles occur in a
   project function, and the library function has at least `min-inlined` (30) shingles.
 

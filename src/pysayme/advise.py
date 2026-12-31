@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import ast
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from . import callfacts, hotspots, vectorize
 from .controlflow import FlowScope
@@ -40,7 +40,6 @@ from .passes import LOOPS, PassManager, analysis, function_index
 from .vecexpr import (
     ARRAY,
     ARRAYISH,
-    PROVED,
     _array,
     _assigned_name,
     _dotted,
@@ -352,9 +351,10 @@ class _Advisor:
 
     @analysis
     def _proved(self):
-        return {
-            f.line: f for f in self.sc.findings(self.rel, self.qual) if f.tier == PROVED
-        }
+        """Index proved rewrites by the loop that produced each finding."""
+        proved = {}
+        vectorize._Finder(self.sc, self.rel, self.qual).run(proved=proved)
+        return proved
 
     # -- names --------------------------------------------------------------------
     def containers(self):
@@ -577,7 +577,7 @@ class _Advisor:
             self.trace[node]["cost"] = cost
         if any(self.marked.get(id(c)) for c in chain):
             return "outer loop advised"
-        found = self._proved().get(node.lineno)
+        found = self._proved().get(node)
         if found:
             self.marked[id(node)] = "VECTORIZE"
             self.add(
@@ -727,6 +727,21 @@ class _Advisor:
             else node.id in self.listish
         )
 
+    def _membership(self, stmt, sequence, trip, why, source=None):
+        """Charge one comparison per lookup unless a literal supplies a length."""
+        site = self.sc.origins().get(sequence)
+        if isinstance(site, ast.List) and not any(
+            isinstance(item, ast.Starred) for item in site.elts
+        ):
+            length = len(site.elts)
+        else:
+            length = 0
+        if length:
+            why += f"; initial length {length}"
+        else:
+            why += "; unknown length, scored as one comparison per lookup"
+        self.add(stmt, "MEMBERSHIP", trip * (length or 1), why, source=source)
+
     def pattern(self, n, s, stored, chain_trip, seen, bound=()):
         """Advice on node `n` of statement `s`, inside loops that store `stored`."""
         if isinstance(n, ast.Compare):
@@ -742,10 +757,10 @@ class _Advisor:
                 ):
                     continue
                 seen.add(("m", name))
-                self.add(
+                self._membership(
                     s,
-                    "MEMBERSHIP",
-                    chain_trip * UNKNOWN_TRIP,
+                    right,
+                    chain_trip,
                     f"`{_text(n, 60)}` scans list `{name}` on each of ~{chain_trip} iterations",
                     source=_text(n),
                 )
@@ -763,10 +778,10 @@ class _Advisor:
                 and ("m", name) not in seen
             ):
                 seen.add(("m", name))
-                self.add(
+                self._membership(
                     s,
-                    "MEMBERSHIP",
-                    chain_trip * UNKNOWN_TRIP,
+                    n.func.value,
+                    chain_trip,
                     f"`{name}.{attr}(...)` is linear, on each of ~{chain_trip} iterations",
                 )
             elif (
@@ -1166,6 +1181,12 @@ def trace_loops(
     return out
 
 
+def _auxiliary(path, cfg):
+    """Match test and script patterns relative to nested project roots."""
+    parts = path.split("/")
+    return any(cfg.wide("/".join(parts[i:])) for i in range(len(parts)))
+
+
 def advise(
     files,
     cfg,
@@ -1174,6 +1195,7 @@ def advise(
     kinds=(),
     profile=None,
     keep_unprofiled=False,
+    per_kind=None,
 ):
     """The `top` advice items of `files` scoring at least `min_score`, best first. With a
     `profile` (a `Profile`), scores come from measured time and functions that never ran
@@ -1200,7 +1222,26 @@ def advise(
     ]
     if profile and hasattr(profile, "locations"):
         found = profile.collapse(found)
+    auxiliary = set()
+    if profile is None:
+        auxiliary = {path for path in {a.path for a in found} if _auxiliary(path, cfg)}
+        if per_kind is None and len(kinds) != 1:
+            per_kind = (top + 1) // 2
     found.sort(
-        key=lambda a: (a.kind in {"DEPENDENCY", "ALLOCATION"}, -a.score, a.path, a.line)
+        key=lambda a: (
+            a.path in auxiliary,
+            a.kind in {"DEPENDENCY", "ALLOCATION"},
+            -a.score,
+            a.path,
+            a.line,
+        )
     )
+    if per_kind:
+        counts = Counter()
+        limited = []
+        for item in found:
+            if counts[item.kind] < per_kind:
+                limited.append(item)
+                counts[item.kind] += 1
+        found = limited
     return found[:top] if top else found

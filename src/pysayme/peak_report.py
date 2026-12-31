@@ -1,18 +1,9 @@
 """Render peak focus measurements."""
 
-from .trace import plural
+from .trace import memory_size, plural
 
 RSS_ABSENT = "absent"
 IMPORT = "<frozen importlib."
-
-
-def memory_size(n: int) -> str:
-    """Format a peak measurement in binary units."""
-    if abs(n) >= 1 << 20:
-        return f"{n / (1 << 20):.1f} MiB"
-    if abs(n) >= 1 << 10:
-        return f"{n / (1 << 10):.1f} KiB"
-    return f"{n} B"
 
 
 def _focus_notes(focus):

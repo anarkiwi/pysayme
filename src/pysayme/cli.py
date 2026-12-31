@@ -28,6 +28,7 @@ from . import (
     focus_timeout,
     gate,
     gil,
+    grouping,
     hotspots,
     interpreter,
     memory_args,
@@ -82,6 +83,11 @@ def parser():
     org.arguments(sub)
     c = sub.add_parser("check", help="report duplicates; exit 1 if any are new")
     _common(c)
+    c.add_argument(
+        "--group",
+        action="store_true",
+        help="group copies by repeated lines and show module import evidence",
+    )
     c.add_argument("--copy", type=float, help="Jaccard threshold for a copy")
     c.add_argument("--inlined", type=float, help="containment threshold for inlining")
     c.add_argument("--private", action="store_true", default=None)
@@ -126,6 +132,11 @@ def parser():
     _common(d)
     d.add_argument("--top", type=int, default=20, help="items to show (0: all)")
     d.add_argument(
+        "--per-kind",
+        type=int,
+        help="limit each kind (default: half the static top list, 0: unlimited)",
+    )
+    d.add_argument(
         "--min-score",
         type=float,
         default=hotspots.DEFAULT_MIN_SCORE,
@@ -134,7 +145,8 @@ def parser():
     d.add_argument("--kind", nargs="+", help="only these kinds, e.g. PARALLEL JIT")
     d.add_argument(
         "--profile",
-        help="pstats file (python -m cProfile -o out.prof ...): rank by measured time",
+        action="append",
+        help="pstats file (python -m cProfile -o out.prof ...), repeat to combine runs",
     )
     d.add_argument(
         "--include-dependency",
@@ -178,7 +190,7 @@ def _advise(a):
     prof = None
     if a.profile:
         try:
-            prof = advise.Profile(a.profile)
+            prof = advise.Profile(*a.profile)
         except (OSError, EOFError, TypeError, ValueError) as err:
             print(f"pysayme: cannot read profile {a.profile}: {err}", file=sys.stderr)
             return 2
@@ -197,8 +209,18 @@ def _advise(a):
         except (KeyError, TypeError, ValueError, OSError) as err:
             print(f"pysayme: {err}", file=sys.stderr)
             return 2
+    if a.per_kind is not None and a.per_kind < 0:
+        print("pysayme: --per-kind must be nonnegative", file=sys.stderr)
+        return 2
     found = advise.advise(
-        files, cfg, a.top, a.min_score, tuple(a.kind or ()), prof, a.include_unprofiled
+        files,
+        cfg,
+        a.top,
+        a.min_score,
+        tuple(a.kind or ()),
+        prof,
+        a.include_unprofiled,
+        a.per_kind,
     )
     if found:
         basis = (
@@ -677,9 +699,10 @@ def _confirm_peaks(args, pair, peaks, rules):
     """Check each requested retry against the opposite side of the original pair."""
     before, after = pair
     cleared = set()
-    for baseline, path in ((True, args.confirm_baseline), (False, args.confirm_peaks)):
-        if not path:
-            continue
+    retries = [(True, path) for path in args.confirm_baseline or ()]
+    if args.confirm_peaks:
+        retries.append((False, args.confirm_peaks))
+    for baseline, path in retries:
         repeat = churn.load(
             path,
             include=lambda r: r.get("kind") in {"run", "test", "noise_run"}
@@ -707,7 +730,7 @@ def _confirm_peaks(args, pair, peaks, rules):
                 r["key"] for r in policy.regressions(checks, rules)
             )
             reason = "peak increase did not recur"
-        for key in sorted(passed):
+        for key in sorted(passed - cleared):
             print(f"pysayme: {key} {reason} in {path}", file=sys.stderr)
         cleared.update(passed)
     return cleared
@@ -901,7 +924,8 @@ def _failures(data):
 def _check(a, cfg):
     """``pysayme check``: the static gate, and with --trace or trace = true the
     traced run's; exit 1 if either fails, 2 if the traced run cannot be judged."""
-    result = gate.check(cfg)
+    groups = grouping.Groups(cfg.base) if a.group else None
+    result = gate.check(cfg, *gate.scan(cfg, groups))
     run = None
     if a.trace or cfg.trace:
         run = traced(cfg)
@@ -909,7 +933,10 @@ def _check(a, cfg):
             return 2
     results = [result] + ([run["result"]] if run else [])
     for res in results:
-        for line in sorted((res.found if a.all else res.new).values()):
+        visible = res.found if a.all else res.new
+        if groups and res is result:
+            visible = groups.report(visible)
+        for line in sorted(visible.values()):
             print(line)
     if run and run["result"].new:
         print("\n" + gate.TRACE_HOW)

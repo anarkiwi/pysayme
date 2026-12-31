@@ -660,3 +660,12 @@ def test_a_pair_the_callees_disqualify_still_makes_its_function_ambiguous():
     assert not match.find([p], [lib, twin], copy=cut)
     (only,) = match.find([p], [lib, twin], copy=cut, ambiguous=True)
     assert only.library is twin and only.rivals == 2
+
+
+def test_short_library_copy_requires_shared_content():
+    project = funcs([np.arange(12)], "project")
+    library = funcs([np.arange(4, 16)], "library")
+    assert not match.find(project, library)
+    (candidate,) = match.find(project, library, min_shared=8)
+    assert candidate.score == 0.5
+    assert match.find(project, funcs([np.arange(12)], "library"))

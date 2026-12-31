@@ -397,7 +397,7 @@ class _Finder:
             Finding(self.rel, node.lineno, self.qual, idiom, target, src, after, tier)
         )
 
-    def run(self, trace=None):
+    def run(self, trace=None, proved=None):
         nodes = self.sc.nodes()
         done = set()
         for n in nodes:
@@ -418,6 +418,11 @@ class _Finder:
                 f, reason = self.loop(n, done)
                 if f:
                     self.add(n, *f)
+            if proved is not None:
+                for item in self.out[start:]:
+                    if item.tier == PROVED:
+                        proved[n] = item
+                        break
             if trace is not None:
                 emitted = self.out[start:]
                 trace[n] = {

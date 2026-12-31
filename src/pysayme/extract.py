@@ -81,6 +81,8 @@ class Func(_Located):
     #: occur, the name of a call to a known callee (_callee_sites).
     callees: dict | None = field(default=None, repr=False, compare=False)
 
+    positions: tuple | None = field(default=None, repr=False, compare=False)
+
     @property
     def name(self):
         return short_name(self.qualname)
@@ -473,7 +475,10 @@ def _functions(tree, display, module, min_shingles, k, detail, package):
             continue
         t = _tokens(node, aliases)
         run = _shingle_run(t.out, k)
-        sh = np.unique(run)
+        if detail:
+            sh, positions = np.unique(run, return_index=True)
+        else:
+            sh = np.unique(run)
         if len(sh) >= min_shingles:
             q = f"{module}:{name}" if module else name
             free = zlib.crc32("\0".join(sorted(loads - mine)).encode())
@@ -485,6 +490,7 @@ def _functions(tree, display, module, min_shingles, k, detail, package):
             }
             f.callees = _callee_sites(run, t.named, visible, k)
             if detail:
+                f.positions = k, positions
                 f.calls = _call_shingles(run, t.calls, k)
             yield f
 

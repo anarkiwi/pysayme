@@ -112,7 +112,7 @@ def test_a_repeat_fails_the_run_naming_its_key(proj):
             "*= pysayme trace =*",
             "pkg/dsp.py:pipeline repeats numpy:convolve on identical input (made in "
             "pkg/dsp.py:smooth): 1 repeated call in 1 test (* ms, *% of traced time; "
-            "information only) via *",
+            "information only), largest result holds 8.1 KiB via *",
             "*the shared function is where to*",
         ]
     )
@@ -319,7 +319,7 @@ def test_many_small_repeats_are_a_notice_and_never_fail(proj):
         [
             "== many repeats: at least 100 repeated calls on input under "
             "trace-min-bytes (information only)",
-            f"     149  {TINY_KEY}  (* ms, *% of traced time)",
+            f"     149  {TINY_KEY}  (* ms, *% of traced time), largest result holds 72 B",
         ]
     )
 
