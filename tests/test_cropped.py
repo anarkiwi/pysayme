@@ -83,3 +83,43 @@ def test_prefix_window_with_dynamic_stop(tmp_path, stop):
 def test_full_axis_divided_by_one(tmp_path):
     body = "b = rotate(x)\nreturn b[:, :b.shape[1]//1]"
     assert not _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "a = a[:, :n]; return a",
+        "a = np.asarray(a); return a[:, :n]",
+        "b = a; return b[:, :n]",
+        "a = a; return a[:, :n]",
+    ],
+)
+def test_crop_through_local_binding(tmp_path, lines):
+    body = f"import numpy as np\ndef crop(a, n): {lines}\nreturn crop(rotate(x), 4)"
+    (item,) = _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+    assert item.kind == "SLICED_RESULT"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "a = other; return a[:, :n]",
+        "a = transform(a); return a[:, :n]",
+        "consume(a); a = a[:, :n]; return a",
+        "a = a if flag else other; return a[:, :n]",
+    ],
+)
+def test_crop_needs_original_data(tmp_path, lines):
+    body = f"def crop(a, n): {lines}\nreturn crop(rotate(x), 4)"
+    assert not _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+
+
+def test_cheap_slice_in_long_profile(tmp_path):
+    source = "def f(x): return np.sum(x, axis=0)[:3]"
+    config, path = _profile(tmp_path, source, [(NUMPY + "/lib.py", "sum", 0.02)])
+    files = [(tmp_path / "work.py", "work.py", "")]
+    profile = advise.Profile(path)
+    cfg = load_config(config)
+    assert not advise.advise(files, cfg, profile=profile)
+    (item,) = advise.advise(files, cfg, profile=profile, min_score=0)
+    assert item.kind == "SLICED_RESULT" and "0.39% of profile" in item.why

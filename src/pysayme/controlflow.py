@@ -88,8 +88,8 @@ class FlowScope(veclive.Bindings):
         )
 
     @analysis
-    def graph(self, bind_defs=False):
-        return _Builder(self.iterations(), bind_defs).build(self.body, self.parameters)
+    def graph(self, profile=False):
+        return _Builder(self.iterations(), profile).build(self.body, self.parameters)
 
     @analysis
     def flow(self):
@@ -132,8 +132,8 @@ def _plain_definition(node):
 class _Builder:
     """Allocate blocks for each structured region in a contiguous interval."""
 
-    def __init__(self, iterations, bind_defs):
-        self.bind_defs = bind_defs
+    def __init__(self, iterations, profile):
+        self.profile = profile
         self.iterations = iterations
         self.blocks, self.edges = [], []
         self.starts, self.regions = {}, {}
@@ -201,6 +201,13 @@ class _Builder:
         match stmt:
             case ast.For() | ast.While():
                 return self.loop(stmt, after, active)
+            case ast.With() if self.profile:
+                after = self.suite(stmt.body, after, active)
+                for item in reversed(stmt.items):
+                    if item.optional_vars:
+                        after = self.store(item.optional_vars, after)
+                    after = self.expr(item.context_expr, after)
+                return after
             case ast.If():
                 yes = self.suite(stmt.body, after, active)
                 no = self.suite(stmt.orelse, after, active)
@@ -232,7 +239,7 @@ class _Builder:
                 return self.expr(stmt.value, self.add(stmt, "expr", after))
             case (
                 ast.FunctionDef() | ast.AsyncFunctionDef()
-            ) if self.bind_defs and _plain_definition(stmt):
+            ) if self.profile and _plain_definition(stmt):
                 return self.add(stmt, "bind", after, writes=(stmt.name,))
             case ast.Pass():
                 return self.add(stmt, "pass", after)

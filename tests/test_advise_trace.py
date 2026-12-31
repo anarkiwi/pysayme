@@ -245,3 +245,58 @@ def test_nested_defaults_can_share_the_counted_call(tmp_path):
 """,
     )
     assert measured[0]["trip"] == advise.UNKNOWN_TRIP
+
+
+def test_nested_counts_use_immediate_parent_total(tmp_path):
+    _, measured = _measured(
+        tmp_path,
+        """
+    for x in xs[:2]:
+        print(x)
+        for y in range(len(xs) + 1):
+            work(y)
+            for z in xs[:y]:
+                abs(z)
+""",
+    )
+    assert [r["trip"] for r in measured] == [2, 5, 2]
+    assert all(r["reason"] == "below minimum trip count" for r in measured)
+
+
+def test_conditional_inner_loop_has_unknown_entries(tmp_path):
+    _, measured = _measured(
+        tmp_path,
+        """
+    for x in xs:
+        print(x)
+        if x:
+            for y in xs: work(y)
+""",
+    )
+    assert [r["trip"] for r in measured] == [4, advise.UNKNOWN_TRIP]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    with nullcontext(xs) as values:\n        for x in values: work(x)",
+        "    for x in xs:\n        with nullcontext(x) as value: work(value)",
+    ],
+)
+def test_profile_trips_through_with(tmp_path, body):
+    _, measured = _measured(tmp_path, "    from contextlib import nullcontext\n" + body)
+    assert measured[0]["trip"] == 4
+    assert measured[0]["reason"] == "below minimum trip count"
+
+
+def test_with_does_not_make_a_conditional_call_unconditional(tmp_path):
+    _, measured = _measured(
+        tmp_path,
+        """
+    from contextlib import nullcontext
+    for x in xs:
+        with nullcontext():
+            if x: work(x)
+""",
+    )
+    assert measured[0]["trip"] == advise.UNKNOWN_TRIP
