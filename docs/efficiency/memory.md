@@ -428,10 +428,11 @@ Limits:
 
 ### How the arrays backend measures
 
-`sys.monitoring` watches each return of a project function on the main thread. Tests'
-own functions and generators are left out. The run header counts eligible returns on
-worker threads in `worker_returns`. When this count is positive, reports and verdicts
-show how many returns went unmeasured, even when there are no findings.
+`sys.monitoring` watches project functions on the main thread and Python worker
+threads. Tests' own functions and generators are left out. Threads in a process
+share array profiles, kernel counts and the set of live arrays used to identify
+replicas. Measurements run one at a time and are charged to the current test.
+Reports still show the number of unmeasured worker returns in older facts.
 
 The arrays and probes backends identify each output by `index`. A bare array has
 index `-1`, and a direct tuple member keeps its integer position. Other outputs have
@@ -838,8 +839,8 @@ Limits:
 - Every spawned Python interpreter imports pysayme and its backend first, which adds
   their import time to each. A worker whose interpreter cannot import pysayme runs
   unmeasured.
-- The arrays, copies and survey watches see the worker's main thread only, as in the test
-  process. A worker's GIL heartbeat runs for the worker's life, not per test.
+- The arrays backend watches all Python threads in each worker. The copies and survey
+  watches see the worker's main thread only. A worker's GIL heartbeat runs for its lifetime.
 - memray prints `Invalid record type` for a forked child's capture cut off by the end of
   the test; what was read is kept.
 
@@ -944,7 +945,12 @@ pysayme churn gate a.jsonl b.jsonl --confirm-baseline baseline-retry.jsonl
 
 The gate clears a failing test peak when the additional baseline reaches
 or exceeds the candidate peak. It includes the maximum across saved repeats.
-A lower retry peak leaves the original verdict intact.
+Supply `--confirm-baseline` once per additional baseline file. A peak
+clears if any retry reaches it. Each file must include all failing tests.
+
+```sh
+pysayme churn gate a.jsonl b.jsonl --confirm-baseline retry1.jsonl --confirm-baseline retry2.jsonl
+```
 
 To check whether the candidate peak recurs, collect on the **candidate revision**.
 

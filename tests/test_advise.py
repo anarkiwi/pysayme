@@ -892,3 +892,65 @@ def test_vectorize_counts_untyped_inputs_without_gating(tmp_path, capsys, import
     )
     assert main(["vectorize", "--config", str(tmp_path / "pyproject.toml")]) == 0
     assert "skipped 5" in capsys.readouterr().out
+
+
+def test_growth_rewrite_takes_precedence_over_counter_jit():
+    source = """
+    def grow(n):
+        values = np.zeros(0)
+        count = 0
+        for i in range(n):
+            values = np.append(values, i)
+            count += i
+        return values, count
+    """
+    (item,) = run(source)
+    assert item.kind == "VECTORIZE"
+    assert "GROW" in item.why and "concatenate" in item.action
+
+
+@pytest.mark.parametrize("expr", ["x in seen", "seen.count(x)"])
+def test_membership_weights_known_literal_size(expr):
+    source = f"""
+    def find(keys, seen: list):
+        INITIAL
+        for x in keys:
+            {expr}
+    """
+    (unknown,) = run(source.replace("INITIAL", "pass"))
+    (small,) = run(source.replace("INITIAL", "seen = [1, 2, 3]"))
+    (large,) = run(source.replace("INITIAL", f"seen = {list(range(50))}"))
+    assert unknown.score < small.score < 10 < large.score
+    assert "unknown length" in unknown.why and "initial length 3" in small.why
+
+
+def test_static_priority_and_per_kind_limit(tmp_path):
+    paths = ["p/tests/helpers.py", "q/scripts/load_test_runner.py", "src/app.py"]
+    files = []
+    for i, rel in enumerate(paths):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            HEAD + textwrap.dedent(CASES["PAIRWISE"] if i < 2 else CASES["STRCAT"])
+        )
+        files.append((path, rel, ""))
+    cfg = Config(vectorize_exclude=[])
+    items = advise.advise(files, cfg, top=0, min_score=0)
+    assert [item.kind for item in items] == ["STRCAT", "PAIRWISE", "PAIRWISE"]
+    assert items[0].score < items[1].score
+    limited = advise.advise(files, cfg, top=0, min_score=0, per_kind=1)
+    assert limited == items[:2]
+
+
+def test_cli_static_kind_cap_and_override(project, capsys):
+    for index in range(4):
+        path = project / "src" / f"more{index}.py"
+        path.write_text(HEAD + textwrap.dedent(CASES["PAIRWISE"]))
+    args = ["advise", "--config", str(project / "pyproject.toml"), "--top", "4"]
+    assert main(args) == 0
+    report = capsys.readouterr().out
+    assert report.count("PAIRWISE") == 2 and "STRCAT" in report
+    for option in (["--per-kind", "0"], ["--kind", "PAIRWISE"]):
+        assert main(args + option) == 0
+        assert capsys.readouterr().out.count("PAIRWISE") == 4
+    assert main(args + ["--per-kind", "-1"]) == 2

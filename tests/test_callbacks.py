@@ -331,9 +331,9 @@ def test_the_arrays_watch_measures_what_a_project_function_returned(here, x):
     other = threading.Thread(target=here.counted, args=(watch, x))
     other.start()
     other.join()
-    watch.busy = True
-    here.counted(watch, x)
-    assert watch.facts.returns == 1
+    (combined,) = [r for r in watch.records() if r["kind"] == "array"]
+    assert combined["calls"] == 2
+    assert combined["tests"] == {"t::counted": 2 * x.size * 8}
 
 
 def test_the_arrays_watch_notes_a_numba_kernel_at_the_line_that_called_it(

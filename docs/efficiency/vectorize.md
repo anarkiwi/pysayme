@@ -417,6 +417,11 @@ in another function, is not seen. Under `--profile` both kinds score on cumulati
 Without `--profile`, `advise` ranks code by static estimates. A loop formatting a
 small dictionary can score highly when the size is unknown. The CLI identifies
 the ranking method on stderr and writes ranked findings to stdout.
+Static results put paths matching `test-paths` (including scripts and tools
+under nested projects) after application code. By default each kind gets at
+most half the requested results, rounded up. This limit is off for
+`--top 0`, a single selected kind, or measured rankings. Set `--per-kind`
+to override it.
 
 Cost is a static proxy:
 - trip count: a literal list, tuple, set or dictionary's length, a literal `range`'s, 1 000 for an
@@ -428,7 +433,9 @@ Cost is a static proxy:
 - a loop costs its trip count times its head and body; nested loops multiply, and a
   comprehension costs its element times its iterable's trip count.
 
-The algorithmic kinds cost the enclosing loops' trip counts times 100. Each kind has a
+The algorithmic kinds cost the enclosing loops' trip counts times 100,
+except that `MEMBERSHIP` uses the initial length of a nonempty list literal.
+With unknown length it charges one comparison per lookup. Each kind has a
 gain: how much of the cost a refactor could remove (`VECTORIZE` 3, `JIT` 2, `SERIAL` 0.3,
 `PARALLEL`, `CONCURRENT`, `GIL_THREADS` and `NOGIL_MISSING` 1, `MEMBERSHIP` and
 `PAIRWISE` 4, `LIST_HEAD` and `REPEATED` 2, `STRCAT` 1). The score is
@@ -446,6 +453,10 @@ that it has taken. The ranking says where to look first; a profiler confirms it.
 python -m cProfile -o out.prof -m pytest tests/test_hot_path.py
 pysayme advise --profile out.prof
 ```
+
+Repeat `--profile` to combine runs from several projects. Times, call counts
+and caller edges are summed for matching definitions. Include all project
+roots in the scan and use distinct source paths for each project.
 
 For a root outside the config directory, use the same checkout that produced
 the profile. PySayMe matches its absolute source filenames and displays paths
@@ -520,15 +531,18 @@ volume, so adding caller and callee totals would double count. If Memray
 attributes more than half of that volume directly to one dependency file,
 the report includes its path and byte total across sites. A match with
 no other advice gets an `ALLOCATION` entry ranked by cumulative time.
+When site records are available, the entry names the largest allocation
+site and its volume, grouped by project line and dependency line.
 
 ### Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--top N` | `20` | items shown; 0 for all |
+| `--per-kind N` | half the static top list | maximum per kind, 0 for unlimited |
 | `--min-score S` | `10.0` | score floor |
 | `--kind K ...` | all | only these kinds, e.g. `PARALLEL JIT` |
-| `--profile PATH` | | rank by a cProfile pstats file's measured time |
+| `--profile PATH` | | rank by cProfile pstats times (repeatable) |
 | `--churn PATH` | | attach Memray volume from saved churn facts |
 | `--include-dependency PATH` | | scan profiled files in this dependency (repeatable) |
 | `--include-unprofiled` | off | with `--profile`, also list functions it never saw run |

@@ -33,8 +33,9 @@ def _gate(verbs):
     )
     t.add_argument(
         "--confirm-baseline",
+        action="append",
         metavar="FACTS",
-        help="clear failing test peaks reached in a separate baseline Memray run",
+        help="clear failing test peaks reached in additional baseline Memray runs (repeatable)",
     )
     t.add_argument(
         "--confirm-peaks",

@@ -253,17 +253,36 @@ def test_nested_returns_keep_distinct_paths_and_tuple_indexes(tmp_path):
     assert [path for path, _ in arrays.returned(cycle)] == ["[1].data"]
 
 
-def test_clean_report_counts_unmeasured_worker_returns(here, tmp_path, capsys):
+def test_worker_and_main_returns_share_profiles_and_replicas(here, tmp_path, capsys):
     watch = arrays.Watch()
     assert watch.start()
     try:
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            assert len(list(workers.map(here.labels, [1024] * 8))) == 8
+        watch.begin("test_worker")
+        first = here.labels(1024)
+        with trace.Trace() as traced, ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(here.labels, [1024] * 8))
+            np.unique(first)
+        assert [call.op for call in traced.calls] == ["numpy:unique"]
+        assert all(np.array_equal(out, first) for out in results)
+        (profile,) = [row for row in watch.checkpoint() if row["kind"] == "array"]
+        assert profile["calls"] == 9
     finally:
         watch.stop()
     out = tmp_path / "worker.jsonl"
     churn.append(out, watch.records())
-    assert not churn.load(out).returned()
+    profiles = churn.load(out).returned()
+    assert len(profiles) == 1
+    profile = profiles[0]
+    assert profile["tests"] == {"test_worker": 9 * first.nbytes}
+    assert profile["replicas"] == {"proj.py:labels": 8}
+    assert profile["fits"] == "|u1"
+    assert main(["churn", "report", str(out)]) == 0
+    assert "skipped" not in capsys.readouterr().out
+
+
+def test_older_facts_warn_about_unmeasured_worker_returns(tmp_path, capsys):
+    out = tmp_path / "legacy.jsonl"
+    churn.append(out, [dict(arrays.header(), worker_returns=8)])
     assert main(["churn", "report", str(out)]) == 0
     assert "skipped 8 project returns on worker threads" in capsys.readouterr().out
 

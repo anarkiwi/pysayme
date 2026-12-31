@@ -392,9 +392,46 @@ class Call:
     exact: bool = False
     arguments: tuple = ()
     fft_dtype: str = ""
+    result_bytes: int | None = None
 
 
 # -- keying ---------------------------------------------------------------------------------
+
+
+# Read NumPy storage without calling a subclass's attribute hooks.
+_ARRAY_BASE = vars(np.ndarray)["base"].__get__
+_ARRAY_BYTES = vars(np.ndarray)["nbytes"].__get__
+
+
+def _result_bytes(result) -> int | None:
+    """Distinct backing buffers held by a result, without keeping the objects alive."""
+    pending = [result]
+    seen = set()
+    size = 0
+    while pending:
+        value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        kind = type(value)
+        if issubclass(kind, np.ndarray):
+            base = _ARRAY_BASE(value)
+            if base is None:
+                size += _ARRAY_BYTES(value)
+            else:
+                pending.append(base)
+        elif kind is memoryview:
+            with contextlib.suppress(ValueError):
+                pending.append(value.obj)
+        elif kind is bytes or kind is bytearray:
+            size += len(value)
+        elif issubclass(kind, tuple):
+            pending.extend(tuple.__iter__(value))
+        elif kind is list:
+            pending.extend(value)
+        elif kind is dict:
+            pending.extend(value.values())
+    return size or None
 
 
 class _Unkeyable(Exception):
@@ -1026,6 +1063,7 @@ class Trace:
                     if op in _FFT and isinstance(result, np.ndarray)
                     else ""
                 ),
+                _result_bytes(result),
             )
             with self._lock:
                 self.calls.append(call)
@@ -1285,6 +1323,11 @@ def _quiet(trace, on: bool = True):
     finally:
         if trace:
             trace._local.depth = held
+
+
+def quiet_thread():
+    """Suppress tracing of measurements only on the calling thread."""
+    return _quiet(_top())
 
 
 def _loaded(name: str) -> None:
@@ -1553,6 +1596,25 @@ def _groups(calls: list[dict]) -> tuple[dict, dict]:
     return same, near
 
 
+def memory_size(n: int) -> str:
+    """Format a byte count in binary units."""
+    if abs(n) >= 1 << 20:
+        return f"{n / (1 << 20):.1f} MiB"
+    if abs(n) >= 1 << 10:
+        return f"{n / (1 << 10):.1f} KiB"
+    return f"{n} B"
+
+
+def _largest_result(calls):
+    """The most buffer memory retained by any single observed result."""
+    return max((call.get("result_bytes") or 0 for call in calls), default=0) or None
+
+
+def _retained(row):
+    size = row.get("result_bytes")
+    return f", largest result holds {memory_size(size)}" if size else ""
+
+
 def analyse(calls: list[dict]) -> tuple[list[dict], list[dict]]:
     """`(duplicates, siblings)` of a run's calls, each ranked by the time a merge saves."""
     same, near = _groups(calls)
@@ -1572,6 +1634,7 @@ def analyse(calls: list[dict]) -> tuple[list[dict], list[dict]]:
                     "processes": len({c["pid"] for c in group}),
                     "tags": sorted({c.get("tag", "") for c in group} - {""}),
                     "saving_s": sum(c["seconds"] for c in rest),
+                    "result_bytes": _largest_result(group),
                     "bytes": group[0]["nbytes"],
                 }
             )
@@ -1607,6 +1670,7 @@ def merge_scopes(rows: list[dict]) -> list[dict]:
         got["scopes"].add(row["scope"])
         got["tags"].update(row["tags"])
         got["saving_s"] += row["saving_s"]
+        got["result_bytes"] = _largest_result((got, row))
         got["extra"] += row["calls"] - 1
     return sorted(folded.values(), key=lambda d: d["saving_s"], reverse=True)
 
@@ -1709,6 +1773,7 @@ def _repeats(calls: list[dict]) -> list[dict]:
                     "op": op,
                     "scope": scope,
                     "nbytes": one["nbytes"],
+                    "result_bytes": _largest_result((original, one)),
                     "seconds": one["seconds"],
                     "paths": (original["site"], one["site"]),
                 }
@@ -1737,6 +1802,7 @@ def _fold(repeats: list[dict]) -> dict:
         row["scopes"].add(one["scope"])
         row["paths"].update(one["paths"])
         row["seconds"] += one["seconds"]
+        row["result_bytes"] = _largest_result((row, one))
     return rows
 
 
@@ -1747,7 +1813,7 @@ def _message(key: str, row: dict, total: float) -> str:
         f"{row['shared']} repeats {row['op']} on identical input{by}: "
         f"{plural(row['calls'], 'repeated call')} in "
         f"{plural(len(row['scopes']), 'test')} ({_share(row['seconds'], total)}; "
-        f"information only) via {' | '.join(sorted(row['paths'])[:3])} [{key}]"
+        f"information only){_retained(row)} via {' | '.join(sorted(row['paths'])[:3])} [{key}]"
     )
 
 
@@ -1837,7 +1903,7 @@ def _many_lines(rows: dict, total: float) -> list[str]:
         "trace-min-bytes (information only)"
     ]
     return out + [
-        f"  {row['calls']:6d}  {key}  ({_share(row['seconds'], total)})"
+        f"  {row['calls']:6d}  {key}  ({_share(row['seconds'], total)}){_retained(row)}"
         for key, row in many[:NOTICE_ROWS]
     ]
 
@@ -1935,7 +2001,7 @@ def _shared_lines(data: dict) -> list[str]:
         out.append(
             f"  {_share(row['saving_s'], data['traced_s'])}  "
             f"{row['op']}({row['params'][:50]})  by {', '.join(row['tags'])}"
-            f"\n      via {' | '.join(row['paths'])}"
+            f"{_retained(row)}\n      via {' | '.join(row['paths'])}"
         )
     return out
 
@@ -1973,7 +2039,7 @@ def report(paths: list[str] | str, top: int = 25) -> str:
         out.append(
             f"  {_share(row['saving_s'], data['traced_s'])}  {row['extra']:5d} repeats"
             f" in {len(row['scopes']):3d} runs  {row['op']}({row['params'][:60]})"
-            f"\n      via {' | '.join(row['paths'])}"
+            f"{_retained(row)}\n      via {' | '.join(row['paths'])}"
         )
     for lines in (_shared_lines(data), _sibling_lines(data)):
         out += [""] + lines if lines else []
@@ -2201,6 +2267,9 @@ def cross_tests(calls) -> list[dict]:
                 "variants": sorted(",".join(v) for v in variants),
                 "sites": sorted({c["site"] for c, _ in members}),
                 "nbytes": members[0][0]["nbytes"],
+                "result_bytes": (
+                    None if argument else _largest_result(c for c, _ in members)
+                ),
             }
         )
     return sorted(rows, key=lambda row: (-row["seconds"], row["op"], row["scopes"]))
@@ -2232,7 +2301,7 @@ def main(argv=None) -> int:
                 )
                 print(
                     f"{row['seconds']*1000:.2f} ms total  {row['op']}  "
-                    f"{kind}  {', '.join(row['scopes'])}"
+                    f"{kind}{_retained(row)}  {', '.join(row['scopes'])}"
                 )
     elif args.json:
         print(json.dumps(analysis(args.trace, args.top), indent=2))

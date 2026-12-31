@@ -43,8 +43,8 @@ class Advice(NamedTuple):
 class Profile:
     """Index cProfile records by definition and outgoing caller edge."""
 
-    def __init__(self, path):
-        profile = pstats.Stats(str(path))
+    def __init__(self, path, *others):
+        profile = pstats.Stats(str(path), *map(str, others))
         self.duration = profile.total_tt
         stats = profile.stats  # pylint: disable=no-member
         self.rows = []
@@ -52,6 +52,7 @@ class Profile:
         self._out = defaultdict(dict)
         self.volumes = {}
         self.sources = {}
+        self.sites = {}
         self.included = set()
         self.locations = {}
         for key, (_, calls, own, total, callers) in stats.items():
@@ -148,19 +149,29 @@ class Profile:
         """Join inclusive heap volume by the project's qualified function key."""
         totals = Counter()
         within = defaultdict(Counter)
+        sites = defaultdict(Counter)
         for row in churn.read_records(path):
             if row.get("kind") == "volume":
                 totals[row["func"]] += row["inclusive"]
-            elif row.get("kind") == "site" and row.get("func") and row.get("within"):
-                source = row["within"].rpartition(":")[0]
-                within[row["func"]][source] += row["volume"]
+            elif row.get("kind") == "site" and row.get("func"):
+                func = row["func"]
+                line, dependency = row.get("line"), row.get("within")
+                if line or dependency:
+                    sites[func][line, dependency] += row["volume"]
+                if dependency:
+                    source = dependency.rpartition(":")[0]
+                    within[func][source] += row["volume"]
         if not totals:
             raise ValueError("no Memray volume records")
         self.volumes = {}
         self.sources = {}
+        self.sites = {}
         for func, size in totals.items():
             key = func.replace(".<locals>.", ".")
             self.volumes[key] = size
+            for (line, dependency), amount in sites[func].most_common(1):
+                location = " via ".join(filter(None, (line, dependency)))
+                self.sites[key] = location, amount
             for source, amount in within[func].most_common(1):
                 if source and 2 * amount > size:
                     self.sources[key] = (source, amount)
@@ -520,6 +531,13 @@ def _windows(fn, scope, helpers, qual):
             yield name, crops, len(sites)
 
 
+def _allocation_action(profile, key):
+    if key in profile.sites:
+        location, amount = profile.sites[key]
+        return f"inspect top allocation site {location} ({churn.mb(amount)})"
+    return "inspect callees in the Memray churn report (no direct site recorded)"
+
+
 class Evidence:  # pylint: disable=too-few-public-methods
     """Profile time attributable to direct dependencies of one project function."""
 
@@ -631,7 +649,7 @@ class Evidence:  # pylint: disable=too-few-public-methods
                         "ALLOCATION",
                         self.total,
                         self.qual,
-                        "inspect allocation sites in the Memray churn report",
+                        _allocation_action(profile, key),
                     )
                 )
             detail = f"{churn.mb(volume)} allocated (inclusive)"

@@ -173,14 +173,17 @@ def _indexed(tree, entry, min_shingles, k, detail):
     )
 
 
-def project_file(entry, min_shingles=12, k=extract.K, detail=True):
+def project_file(entry, min_shingles=12, k=extract.K, detail=True, inspect_tree=None):
     """index_file() of a project's file and, from the same parse, extract.facts() of
     it: (functions, constants, [Module], facts), the facts None when it does not
     parse."""
     tree = extract.parse(entry[0])
     if tree is None:
         return [], [], [], None
-    return (*_indexed(tree, entry, min_shingles, k, detail), extract.facts(tree))
+    facts = extract.facts(tree)
+    if inspect_tree:
+        facts = facts, inspect_tree(tree)
+    return (*_indexed(tree, entry, min_shingles, k, detail), facts)
 
 
 def _star(args):
@@ -229,11 +232,12 @@ def index_files(
     return _concat(index_each(entries, desc, jobs, min_shingles, k, progress, detail))
 
 
-def index_project(entries, **kw):
+def index_project(entries, inspect_tree=None, **kw):
     """(functions, constants, facts) of a project's `entries`, each file parsed once:
     the functions with their detail, and extract.facts() of each entry in order, None
     where it does not parse. `kw` as index_each's."""
-    each = index_each(entries, "project", detail=True, one=project_file, **kw)
+    one = functools.partial(project_file, inspect_tree=inspect_tree)
+    each = index_each(entries, "project", detail=True, one=one, **kw)
     funcs, consts, _ = _concat(r[:3] for r in each)
     return funcs, consts, [r[3] for r in each]
 

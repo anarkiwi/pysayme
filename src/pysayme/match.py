@@ -132,7 +132,19 @@ def _qualify(shared, ps, ls, mine, base, own):
     return is_copy | is_inl, is_inl, np.where(is_inl, inl, jac)
 
 
-def _join(project, library, copy, inlined, min_inlined, jobs=1, tests=None):
+def _covers(project, library, minimum):
+    """Count the token union of one occurrence per shared shingle."""
+    if project.positions is None:
+        return False
+    width, positions = project.positions
+    shared = np.isin(project.shingles, library.shingles, assume_unique=True)
+    starts = np.sort(positions[shared])
+    return bool(starts.size and 1 + np.minimum(np.diff(starts), width).sum() >= minimum)
+
+
+def _join(
+    project, library, copy, inlined, min_inlined, jobs=1, tests=None, min_shared=0
+):
     """(project index, library index, inlined?, score) of every qualifying pair.
 
     Candidates share a token in both prefixes (Jaccard) or in the library prefix
@@ -174,6 +186,9 @@ def _join(project, library, copy, inlined, min_inlined, jobs=1, tests=None):
         shared = _overlap(p, lib, pi, li)
         mine = tp[pi] & tl[li]
         ok, is_inl, score = _qualify(shared, psize[pi], lsize[li], mine, base, own)
+        if min_shared:
+            for n in np.flatnonzero(ok & ~is_inl & (shared < min_shared)):
+                ok[n] = _covers(project[pi[n]], library[li[n]], min_shared)
         return pi[ok], li[ok], is_inl[ok], score[ok]
 
     bounds = _balanced(psize, 4 * max(1, jobs))
@@ -306,10 +321,12 @@ def find(
     scope=None,
     tests=None,
     renames=(),
+    min_shared=12,
 ):
     """Best library match of each project Func that has one, best score first.
 
-    *copy*: shingle-set Jaccard >= `copy`. *inlined*: a share >= `inlined` of a
+    *copy*: shingle-set Jaccard >= `copy` with at least the token coverage of
+    `min_shared` consecutive shingles. *inlined*: a share >= `inlined` of a
     library function's shingles (it having >= `min_inlined`) is in the project one.
     Shingles a pair shares only by calling different things (clashes, with
     `renames` as identity takes them) are not counted as shared.
@@ -326,7 +343,7 @@ def find(
     if tests is not None:
         marked = (marks, np.ones(len(library), bool), own)
     pi, li, is_inl, score = _join(
-        project, library, copy, inlined, min_inlined, jobs, marked
+        project, library, copy, inlined, min_inlined, jobs, marked, min_shared
     )
     keep = _in_scope(pi, li, scope)
     pairs = _take(keep, pi, li, is_inl, score)

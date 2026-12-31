@@ -97,6 +97,45 @@ def test_a_primitive_run_twice_on_the_same_bytes_is_a_duplicate():
     assert duplicates_of(trace) == {("numpy:convolve", 2)}
 
 
+def test_retained_result_counts_backing_buffers_once_per_call(project, tmp_path):
+    def windows(values):
+        base = values.copy()
+        return base[:2], {"other": [base[-2:], values.copy()]}
+
+    project.named("windows").windows = windows
+    with tr.Trace() as trace:
+        for n in (2048, 1024):
+            trace.scope = str(n)
+            values = np.arange(n, dtype=np.float32)
+            for tag in ("a", "b"):
+                trace.tag = tag
+                project.windows(values)
+    path = str(tmp_path / "trace")
+    trace.dump(path)
+    calls = tr.read(path)
+    assert [call["result_bytes"] for call in calls] == [16384, 16384, 8192, 8192]
+    assert calls[0]["nbytes"] == 8192
+    data = tr.analysis([path])
+    for section in ("duplicates", "shared"):
+        assert data[section][0]["result_bytes"] == 16384
+    assert tr.report(path).count("largest result holds 16.0 KiB") == 2
+    found, _ = tr.findings(calls, tests=True)
+    assert "largest result holds 16.0 KiB" in next(iter(found.values()))
+
+
+def test_retained_buffer_traversal_tolerates_cycles_and_memoryviews(project):
+    def outputs(values):
+        buf = bytearray(values.nbytes)
+        views = [np.frombuffer(buf, dtype=np.uint8), memoryview(buf)[1:]]
+        views.append(views)
+        return views
+
+    project.named("outputs").outputs = outputs
+    with tr.Trace() as trace:
+        project.outputs(np.arange(256, dtype=np.uint8))
+    assert trace.calls[0].result_bytes == 256
+
+
 def test_the_same_input_under_other_parameters_is_a_sibling_not_a_duplicate():
     x = signal(1)
     with tr.Trace() as trace:
