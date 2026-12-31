@@ -267,12 +267,21 @@ def _limited(index, axis=False):
     if isinstance(index.step, ast.Constant) and isinstance(index.step.value, int):
         if index.step.value > 1:
             return True
-    if isinstance(index.upper, ast.Subscript) and _metadata(index.upper.value):
-        return False
-    return isinstance(index.upper, ast.Constant) or (
-        index.lower is not None
-        and index.upper is not None
-        and not isinstance(index.upper, ast.UnaryOp)
+    match index.upper:
+        case ast.Subscript(value=value) if _metadata(value):
+            return False
+        case ast.BinOp(op=ast.FloorDiv(), right=ast.Constant(value=int() as divisor)):
+            fraction = divisor > 1
+        case _:
+            fraction = False
+    return (
+        fraction
+        or isinstance(index.upper, (ast.Constant, ast.Name))
+        or (
+            index.lower is not None
+            and index.upper is not None
+            and not isinstance(index.upper, ast.UnaryOp)
+        )
     )
 
 

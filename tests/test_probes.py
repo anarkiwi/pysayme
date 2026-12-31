@@ -522,7 +522,10 @@ def test_no_fork_while_threads_run_and_skips_are_not_failures(tmp_path, capsys):
         assert path == "tests/test_proj.py"
         assert expected in lines[int(number) - 1]
     assert main(["churn", "report", str(tmp_path / "f.jsonl")]) == 0
-    assert f"file_write at {why['test_b_writes']['site']}" in capsys.readouterr().out
+    assert (
+        f"file_write at {why['test_b_writes']['site']} -> 'result'"
+        in capsys.readouterr().out
+    )
     assert not (tmp_path / "counterfactual").exists()
     assert why["test_b_writes"]["why"] == "file_write"
     assert len((tmp_path / "result").read_text().splitlines()) == 1
@@ -973,6 +976,7 @@ def test_excluded_tests_still_guard_writes_and_compare_temporary_files(tmp_path)
             "test": "tests/test_io.py::test_external",
             "why": "file_write",
             "site": "tests/test_io.py:5",
+            "destination": "external",
         }
     ]
     assert [(row["func"], row["void"]) for row in facts.probes] == [

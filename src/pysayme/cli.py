@@ -21,6 +21,7 @@ from . import (
     arrays,
     cgroup,
     churn,
+    churn_report,
     copies,
     floor as xla,
     focus_timeout,
@@ -49,7 +50,6 @@ from . import (
 from .config import load_config
 
 COMMANDS = ("check", "org", "rank", "vectorize", "advise", "peak", "churn", "retention")
-NO_NOISE = " (no noise estimate: churn collect --repeat 2 makes one)"
 
 
 def _common(p):
@@ -623,7 +623,7 @@ def _churn_diff(a):
     known = any(r["noise"] is not None for r in rows)
     print(
         f"pysayme: {len(changed)} measures changed"
-        + (f", {quiet} of them within run-to-run noise" if known else NO_NOISE),
+        + (f", {quiet} of them within run-to-run noise" if known else churn_report.NO_NOISE),
         file=sys.stderr,
     )  # fmt: skip
     return 0
@@ -636,6 +636,9 @@ def _churn_gate(a):
         gate_ratio=a.ratio, gate_min_bytes=a.min_bytes, gate_min_count=a.min_count,
         gate_min_seconds=a.min_seconds,
     )  # fmt: skip
+    if a.confirm_peaks and a.deltas:
+        print("pysayme: --confirm-peaks requires two facts files", file=sys.stderr)
+        return 2
     if a.deltas and not a.facts:
         with open(a.deltas, encoding="utf-8") as f:
             rows = [json.loads(line) for line in f if line.strip()]
@@ -647,84 +650,42 @@ def _churn_gate(a):
     else:
         print("pysayme: churn gate takes two facts files or --deltas", file=sys.stderr)
         return 2
-    return _show_regressions(rows, policy.regressions(rows, rules))
+    found = policy.regressions(rows, rules)
+    if a.confirm_peaks:
+        return _confirm_peaks(rows, found, rules, pair[0], a.confirm_peaks)
+    return churn_report.regressions(rows, found)
 
 
-def _related_sites(rows, found):
-    """Largest site increases for each failing function or test and metric."""
-    wanted = {(r["key"], r["metric"]) for r in found}
-    sites = {}
-    for row in rows:
-        if (
-            not row["key"].startswith("site ")
-            or row["delta"] <= 0
-            or row["within_noise"]
-        ):
-            continue
-        metric = row["metric"]
-        owners = [("test " + test, metric) for test in row.get("tests", ())]
-        if metric == "volume" and row.get("func"):
-            owners.extend(
-                ("function " + row["func"], m)
-                for m in ("self_volume", "inclusive_volume")
-            )
-        for owner in owners:
-            if owner in wanted and (
-                owner not in sites or row["delta"] > sites[owner]["delta"]
-            ):
-                sites[owner] = row
-    return sites
-
-
-def _show_regressions(rows, found):
-    sites = _related_sites(rows, found) if found else {}
-
-    def shown(metric, n):
-        if n is None:
-            return "-"
-        if metric in churn.COUNT_METRICS:
-            return str(n)
-        return notes.ms(n) if metric in churn.TIME_METRICS else notes.size(n)
-
-    printed = set()
-    for r in found:
-        baseline = shown(r["metric"], r.get("baseline_max", r["a"]))
-        if "baseline_max" in r:
-            baseline = "baseline max " + baseline
-        grown = "from zero" if r["gate_ratio"] is None else f"{r['gate_ratio']:.2f}x"
-        noise = (
-            "" if r["noise"] is None else f", noise {shown(r['metric'], r['noise'])}"
-        )
+def _confirm_peaks(rows, found, rules, baseline, path):
+    """Require a second measured failure for each failing Memray test peak."""
+    peaks = {
+        r["key"]
+        for r in found
+        if r["metric"] == "peak" and r["key"].startswith("test ")
+    }
+    if not peaks:
+        return churn_report.regressions(rows, found)
+    repeat = churn.load(path)
+    if _incomplete(repeat, [path]):
+        return 2
+    checks = [
+        r
+        for r in churn.diff(baseline, repeat, everything=True)
+        if r["metric"] == "peak" and r["key"] in peaks and r["b"] is not None
+    ]
+    missing = peaks.difference(r["key"] for r in checks)
+    if missing or "memray" not in repeat.backends():
         print(
-            f"  {r['key']} {r['metric']}: {baseline} -> "
-            f"{shown(r['metric'], r['b'])} (+{shown(r['metric'], r['gate_delta'])}, {grown}"
-            f"{noise}; limits {r['limit_ratio']:g}x and "
-            f"{shown(r['metric'], r['limit_floor'])})"
-        )
-        site = sites.get((r["key"], r["metric"]))
-        if site and (site["key"], site["metric"]) not in printed:
-            printed.add((site["key"], site["metric"]))
-            change = "new, " if site["a"] is None else "+"
-            print(
-                f"    related {site['key']} {site['metric']} "
-                f"({change}{shown(site['metric'], site['delta'])} across tests)"
-            )
-    if any(r["metric"] == "peak" and r["key"].startswith("test ") for r in found):
-        print(
-            "pysayme: for threaded tests, overlapping allocations can vary even with zero "
-            "observed noise. Recollect both revisions with more churn collect --repeat runs "
-            "before treating a peak increase as reproducible.",
+            f"pysayme: missing Memray confirmation for {', '.join(sorted(missing or peaks))}",
             file=sys.stderr,
         )
-    known = any(r["noise"] is not None for r in rows)
-    new = sum(r["a"] is None for r in rows)
-    print(
-        f"pysayme: {len(found)} regressions among {len(rows)} deltas"
-        + (f" ({new} new measures, details in churn diff)" if new else "")
-        + ("" if known else NO_NOISE),
-        file=sys.stderr,
+        return 2
+    cleared = peaks.difference(r["key"] for r in policy.regressions(checks, rules))
+    for key in sorted(cleared):
+        print(f"pysayme: {key} peak increase did not recur in {path}", file=sys.stderr)
+    return churn_report.regressions(
+        rows, [r for r in found if r["metric"] != "peak" or r["key"] not in cleared]
     )
-    return 1 if found else 0
 
 
 def _saved(paths, include=None):

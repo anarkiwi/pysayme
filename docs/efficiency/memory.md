@@ -927,7 +927,19 @@ Keep test IDs stable so there is a baseline to compare.
 When a test peak fails the gate, check for overlapping allocations in
 worker threads. A baseline with zero observed spread can still miss an
 overlap. Increase `churn collect --repeat N` on both revisions and compare
-the new facts. The gate judges saved measurements and never reruns tests.
+the new facts. Alternatively, collect just the failing tests again on the
+candidate revision with the same Memray settings.
+
+```sh
+pysayme churn collect --backend memray --facts retry.jsonl -- tests/test_work.py::test_threads
+pysayme churn gate a.jsonl b.jsonl --confirm-peaks retry.jsonl
+```
+
+With `--confirm-peaks`, a failing test peak must exceed the same policy
+limits against the original baseline in both candidate runs. The gate
+lists peaks that did not recur. Other metrics retain their original verdicts.
+A missing or untracked failing test or incomplete retry returns exit 2.
+Use this option with two facts files. The gate never executes tests itself.
 
 Allocation sites help explain failures. Python can charge an arena mapping to
 different import lines across runs, moving both `mapped` and `outlived` bytes.

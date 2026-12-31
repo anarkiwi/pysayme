@@ -80,6 +80,11 @@ def _churn(sub, backends):
         help="fail (exit 1) on shared measures that grew past policy limits between two "
         "facts files, outside run-to-run noise (Memray sites explain failures)",
     )
+    t.add_argument(
+        "--confirm-peaks",
+        metavar="FACTS",
+        help="require failing test peaks to recur in a separate candidate Memray run",
+    )
     t.add_argument("--policy", help="a TOML file of policy settings")
     t.add_argument(
         "--ratio", type=float, help=f"least growth ratio (default {policy.GATE_RATIO})"
@@ -124,6 +129,11 @@ def _churn(sub, backends):
         "converting calls left held, and their dtypes, by project line; gil: the "
         "time each test's threads waited on a call that held the GIL, and queued "
         "behind it, by line",
+    )
+    g.add_argument(
+        "--probe-warmup",
+        action="store_true",
+        help="run each ordinary test first to populate caches before fresh guarded replays",
     )
     g.add_argument(
         "--probe-budget",
@@ -285,7 +295,9 @@ def arguments(sub, backends):
 def probe_options(a):
     """Validate replay options before replacing any facts."""
     budget = a.probe_budget
-    requested = a.void_only or a.probe_jobs is not None or budget is not None
+    requested = (
+        a.probe_warmup or a.void_only or a.probe_jobs is not None or budget is not None
+    )
     invalid_time = budget is not None and (not math.isfinite(budget) or budget <= 0)
     if (
         invalid_time
@@ -293,7 +305,7 @@ def probe_options(a):
         or (requested and a.backend != "probes")
     ):
         print(
-            "pysayme: --void-only, --probe-jobs and --probe-budget require "
+            "pysayme: --void-only, --probe-warmup, --probe-jobs and --probe-budget require "
             "--backend probes. The job count and seconds must be positive and finite.",
             file=sys.stderr,
         )
@@ -305,6 +317,8 @@ def probe_environment(a, env):
     """Pass replay limits to pytest and its workers."""
     if a.probe_jobs is not None:
         env[probes.JOBS] = str(a.probe_jobs)
+    if getattr(a, "probe_warmup", False):
+        env[probes.WARMUP] = "1"
     if a.void_only:
         env[probes.VOID_ONLY] = "1"
     if getattr(a, "probe_budget", None) is not None:

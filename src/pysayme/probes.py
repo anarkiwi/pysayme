@@ -1,7 +1,7 @@
 """The probes backend (docs/efficiency/memory.md): what changing a returned array
 changes downstream.
 
-``PYSAYME_PROBES=<facts>`` and ``-p pysayme.probes`` run each test first in isolated children:
+``PYSAYME_PROBES=<facts>`` and ``-p pysayme.probes`` run each test in isolated children:
 once to observe it and once more for each counterfactual. The array a project function
 returned to a project caller is changed in place as it returns, and every value project
 code returns afterwards is digested, with the test's outcome:
@@ -61,6 +61,7 @@ ENV = "PYSAYME_PROBES"
 BACKEND = "probes"
 VOID_ONLY = ENV + "_VOID_ONLY"
 JOBS = ENV + "_JOBS"
+WARMUP = ENV + "_WARMUP"
 #: Smallest array, in bytes, probed.
 MIN_BYTES = policy.PROBES_MIN_BYTES
 #: Arrays probed in one test (the largest first), and tests each array is probed in.
@@ -274,6 +275,7 @@ class Watch(trace.Tool):
         self.outputs = {}
         self._write_names = {}
         self.site = None
+        self.destination = None
         self.target = target
         self.min_bytes = min_bytes
         self.prints: list = []
@@ -326,8 +328,10 @@ class Watch(trace.Tool):
             return path.is_relative_to(self.scratch)
         return self._temporary(path, site)
 
-    def _block(self, site):
-        self.site = self.site or site
+    def _block(self, site, path):
+        if self.site is None:
+            self.site = site
+            self.destination = os.fsdecode(path)
         self.skip = "file_write"
         raise PermissionError("file output during a PySayMe probe")
 
@@ -337,7 +341,7 @@ class Watch(trace.Tool):
         for path, site in self.outputs.items():
             try:
                 if path.resolve() != path or not stat.S_ISREG(path.stat().st_mode):
-                    self.site = self.site or site
+                    self.site, self.destination = site, str(path)
                     return None
                 with path.open("rb") as stream:
                     key = str(path.relative_to(self.scratch))
@@ -345,7 +349,7 @@ class Watch(trace.Tool):
             except FileNotFoundError:
                 continue
             except OSError:
-                self.site = self.site or site
+                self.site, self.destination = site, str(path)
                 return None
         return digests
 
@@ -375,7 +379,7 @@ class Watch(trace.Tool):
             if rel := self._writer(frame.f_code):
                 site = f"{rel}:{frame.f_lineno}"
                 if not self._temporary(path, site):
-                    self._block(site)
+                    self._block(site, path)
                 return
             frame = frame.f_back
 
@@ -456,7 +460,11 @@ class Watch(trace.Tool):
         if isinstance(fd, int) and fd > 2:
             site = f"{rel}:{sys._getframe(1).f_lineno}"
             if not self._private_fd(fd, site):
-                self._block(site)
+                try:
+                    destination = os.readlink(f"/proc/self/fd/{fd}")
+                except OSError:
+                    destination = f"fd {fd}"
+                self._block(site, destination)
         return None
 
     def start(self) -> bool:
@@ -539,6 +547,7 @@ def _observe(item, target, min_bytes, nextitem, directory):
             "skip": watch.skip,
             "files": watch.files(),
             "site": watch.site,
+            "destination": watch.destination,
             "outcome": [(r.when, r.outcome) for r in reports],
             "passed": all(r.outcome == "passed" for r in reports),
             "prints": watch.prints,
@@ -551,15 +560,18 @@ def _observe(item, target, min_bytes, nextitem, directory):
 class _Inconclusive(Exception):
     """A replay could not produce a verdict."""
 
-    def __init__(self, reason, site=None):
+    def __init__(self, reason, site=None, destination=None):
         super().__init__(reason)
         self.site = site
+        self.destination = destination
 
     def record(self, item, **target):
         """A skipped test or array, with the first blocked write when known."""
         row = {"kind": "probe_skip", "test": item.nodeid, "why": str(self), **target}
         if self.site:
             row["site"] = self.site
+        if self.destination is not None:
+            row["destination"] = self.destination
         return row
 
 
@@ -593,6 +605,7 @@ def _fresh(item, target, min_bytes, directory, deadline=None):
     root = config.rootpath
     output = Path(directory, "run.json")
     env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["TMPDIR"] = str(directory / "work")
     for key in (
         ENV,
@@ -650,6 +663,8 @@ def _fork(item, target, min_bytes, directory, deadline=None):
             os.close(out)
             signal.alarm(probe_time.TIMEOUT)
             single_threaded()
+            sys.dont_write_bytecode = True
+            os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
             with os.fdopen(write, "wb") as stream:
                 stream.write(_observe(item, target, min_bytes, item, directory))
         except BaseException:  # pylint: disable=broad-exception-caught
@@ -677,9 +692,11 @@ def run(item, target=None, min_bytes=MIN_BYTES, *, fresh=False, budget=None):
     except (ValueError, KeyError, TypeError):
         return None
     if result["skip"]:
-        raise _Inconclusive(result["skip"], result.get("site"))
+        raise _Inconclusive(
+            result["skip"], result.get("site"), result.get("destination")
+        )
     if result.get("files", {}) is None:
-        raise _Inconclusive("file_write", result.get("site"))
+        raise _Inconclusive("file_write", result.get("site"), result.get("destination"))
     return result
 
 
@@ -763,6 +780,7 @@ class Prober:
         void_only=False,
         jobs=1,
         budget=None,
+        fresh=False,
     ):
         self.void_only = void_only
         self.min_bytes = min_bytes
@@ -771,7 +789,7 @@ class Prober:
         self.rows: list = []
         self.jobs = jobs
         self.budget = probe_time.Budget(budget)
-        self.run = partial(run, fresh=jobs > 1, budget=self.budget)
+        self.run = partial(run, fresh=fresh or jobs > 1, budget=self.budget)
 
     def _run(self, item, target=None):
         if self.budget.expired():
@@ -923,33 +941,33 @@ class Prober:
 
 
 class Plugin:
-    """Probes each test before it runs as usual; the facts appended to `path` at the
-    session's end."""
+    """Run guarded probes before or after the ordinary test."""
 
     def __init__(self, path, min_bytes=MIN_BYTES):
         self.path = path
         self.journal = recovery.Journal()
+        self.warmup = os.environ.get(WARMUP) == "1"
         self.prober = Prober(
             min_bytes,
+            fresh=self.warmup,
             void_only=os.environ.get(VOID_ONLY) == "1",
             jobs=int(os.environ.get(JOBS, "1")),
             budget=float(os.environ.get(probe_time.BUDGET, "0")) or None,
         )
         self.count = 0
 
-    @pytest.hookimpl(tryfirst=True)
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_protocol(
         self, item, nextitem
     ):  # pylint: disable=unused-argument
         self.count += 1
         self.journal.begin(item.nodeid)
-        self.prober.probe(item)
-
-    def pytest_runtest_logfinish(
-        self, nodeid, location
-    ):  # pylint: disable=unused-argument
-        if self.count:
-            self.journal.complete(self.prober)
+        if not self.warmup:
+            self.prober.probe(item)
+        yield
+        if self.warmup:
+            self.prober.probe(item)
+        self.journal.complete(self.prober)
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_handlecrashitem(self, crashitem):

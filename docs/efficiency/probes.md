@@ -10,6 +10,12 @@ pysayme churn report probes.jsonl
 The ordinary test still runs once. Observations and [array changes](memory.md#how-the-probes-backend-changes-arrays)
 each run in a disposable child with a 120 second timeout.
 
+Replays disable Python bytecode writes. If a library builds a persistent
+cache on first import, add `--probe-warmup` before `--`. This runs the
+ordinary test first, so it can populate that cache. Each guarded replay
+then starts in a fresh interpreter. The ordinary test still runs only once
+and its time is excluded from the probe budget.
+
 For an unused-array check, add `--void-only` before `--`. This keeps the
 whole-array checks and skips half-array and precision replays. The facts
 header lists only `void` as measured.
@@ -89,7 +95,8 @@ An array-specific skip names its `func` and `index`.
   the outcome, return sequences or temporary outputs.
 - `file_write` means a replay had unreadable outputs or attempted a blocked
   write. The report names the closest project line for the blocked write,
-  such as `file_write at src/save.py:42`. The fact stores it in `site`.
+  such as `file_write at src/save.py:42 -> 'report.csv'`. The fact stores the
+  line in `site` and the path or descriptor in `destination` when known.
   PySayMe blocks audited opens for writing outside the private directory
   and direct writes to unrecognized file handles or descriptors above 2.
   These checks also cover local tests and fixtures excluded from profiling.
