@@ -71,3 +71,15 @@ def crop(*, image):
 )
 def test_unresolved_crops(tmp_path, body):
     assert not _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+
+
+@pytest.mark.parametrize("stop", ["b.shape[1]//50", "x.shape[1]//50", "n"])
+def test_prefix_window_with_dynamic_stop(tmp_path, stop):
+    body = f"n = 3\nb = rotate(x)\nreturn b[:, :{stop}]"
+    (item,) = _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+    assert item.kind == "SLICED_RESULT" and "window b[" in item.why
+
+
+def test_full_axis_divided_by_one(tmp_path):
+    body = "b = rotate(x)\nreturn b[:, :b.shape[1]//1]"
+    assert not _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])

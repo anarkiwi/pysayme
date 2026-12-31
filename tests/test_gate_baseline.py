@@ -125,3 +125,32 @@ def test_peak_failure_warns_about_unobserved_thread_overlap(tmp_path, capsys):
     assert main(["churn", "gate", "--deltas", str(saved)]) == 1
     err = capsys.readouterr().err
     assert "threaded tests" in err and "churn collect --repeat" in err
+
+
+@pytest.mark.parametrize("size,status", [(16, 0), (17, 0), (24, 1), (None, 2)])
+def test_confirm_test_peak(tmp_path, capsys, size, status):
+    header = churn.run_header("memray", 0, {}, {}, ["peak"])
+    before, after, repeat = [
+        str(tmp_path / name) for name in ("before", "after", "repeat")
+    ]
+    for path, value in ((before, 16), (after, 24), (repeat, size)):
+        churn.append(
+            path, [header, _peak((value or 16) << 20) | {"tracked": value is not None}]
+        )
+    args = ["churn", "gate", before, after, "--confirm-peaks", repeat]
+    assert main(args) == status
+    if not status:
+        assert "test_work peak increase did not recur" in capsys.readouterr().err
+
+
+def test_peak_confirmation_preserves_volume_failure(tmp_path, capsys):
+    header = churn.run_header("memray", 0, {}, {}, ["peak", "volume"])
+    paths = [str(tmp_path / name) for name in ("before", "after", "repeat")]
+    for path, value in zip(paths, (16, 24, 16)):
+        churn.append(path, [header, _peak(value << 20) | {"volume": value << 20}])
+    assert main(["churn", "gate", *paths[:2], "--confirm-peaks", paths[2]]) == 1
+    output = capsys.readouterr().out
+    assert "test_work volume" in output and "test_work peak" not in output
+    assert (
+        main(["churn", "gate", "--deltas", paths[0], "--confirm-peaks", paths[2]]) == 2
+    )

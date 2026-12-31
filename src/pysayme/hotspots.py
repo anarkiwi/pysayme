@@ -254,6 +254,14 @@ def _dependency(source, roots):
     return None if any(source.is_relative_to(root) for root in roots) else source
 
 
+def _above_one(node):
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, int)
+        and node.value > 1
+    )
+
+
 def _limited(index, axis=False):
     """An axis selected by index, finite window or subsampling."""
     if isinstance(index, ast.Tuple):
@@ -264,15 +272,23 @@ def _limited(index, axis=False):
         )
     if not isinstance(index, ast.Slice):
         return False
-    if isinstance(index.step, ast.Constant) and isinstance(index.step.value, int):
-        if index.step.value > 1:
-            return True
+    if _above_one(index.step):
+        return True
     if isinstance(index.upper, ast.Subscript) and _metadata(index.upper.value):
         return False
-    return isinstance(index.upper, ast.Constant) or (
-        index.lower is not None
-        and index.upper is not None
-        and not isinstance(index.upper, ast.UnaryOp)
+    fraction = (
+        isinstance(index.upper, ast.BinOp)
+        and isinstance(index.upper.op, ast.FloorDiv)
+        and _above_one(index.upper.right)
+    )
+    return (
+        fraction
+        or isinstance(index.upper, (ast.Constant, ast.Name))
+        or (
+            index.lower is not None
+            and index.upper is not None
+            and not isinstance(index.upper, ast.UnaryOp)
+        )
     )
 
 

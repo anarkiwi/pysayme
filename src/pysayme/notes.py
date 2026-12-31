@@ -206,7 +206,8 @@ def _probe_notes(facts, rules):
         for r in found["skipped"][:LISTED]:
             target = f" {r['func']}{churn.position(r['index'])}" if "func" in r else ""
             site = f" at {r['site']}" if r.get("site") else ""
-            print(f"  {r['test']}{target}: {r['why']}{site}")
+            destination = f" -> {r['destination']!r}" if "destination" in r else ""
+            print(f"  {r['test']}{target}: {r['why']}{site}{destination}")
 
 
 def size(n):
