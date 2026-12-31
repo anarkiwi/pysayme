@@ -176,6 +176,29 @@ def _spread(facts: Facts, key) -> float | None:
     return 0 if facts.noise_runs else None
 
 
+def _measured_delta(a, b, key, metric, left, right, one, two):
+    after = _spread(b, (right, metric))
+    spreads = [s for s in (_spread(a, (left, metric)), after) if s is not None]
+    row = delta_row(key, metric, one, two, max(spreads, default=None))
+    maximum = a.noise.get((left, metric), {}).get("max")
+    if maximum is not None and one is not None:
+        row["baseline_max"] = max(one, maximum)
+        if after:
+            row["after_noise"] = after
+    return row
+
+
+def test_peaks(a: Facts, b: Facts, keys):
+    """Compare selected tracked tests without aligning unrelated allocation sites."""
+    for key in keys:
+        test = key.removeprefix("test ")
+        left, right = a.tests.get(test, {}), b.tests.get(test, {})
+        if left.get("tracked") and right.get("tracked"):
+            one, two = number(left.get("peak")), number(right.get("peak"))
+            if one is not None and two is not None:
+                yield _measured_delta(a, b, key, "peak", key, key, one, two)
+
+
 def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
     """``delta`` records, one per measure that differs between `a` and `b` (every measure
     with `everything`): its value in each (None where absent), ``delta`` (``b - a``, an
@@ -192,14 +215,7 @@ def diff(a: Facts, b: Facts, everything: bool = False) -> list[dict]:
         delta = (two or 0) - (one or 0)
         if not delta and not everything:
             continue
-        after = _spread(b, (right, metric))
-        spreads = [s for s in (_spread(a, (left, metric)), after) if s is not None]
-        row = delta_row(key, metric, one, two, max(spreads, default=None))
-        maximum = a.noise.get((left, metric), {}).get("max")
-        if maximum is not None and one is not None:
-            row["baseline_max"] = max(one, maximum)
-            if after:
-                row["after_noise"] = after
+        row = _measured_delta(a, b, key, metric, left, right, one, two)
         if two is not None and key in sites:
             site = sites[key]
             row.update(func=site["func"], tests=sorted(site["tests"].keys() - {"..."}))

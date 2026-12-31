@@ -276,6 +276,7 @@ class Watch(trace.Tool):
         self._write_names = {}
         self.site = None
         self.destination = None
+        self.import_write = False
         self.target = target
         self.min_bytes = min_bytes
         self.prints: list = []
@@ -332,6 +333,12 @@ class Watch(trace.Tool):
         if self.site is None:
             self.site = site
             self.destination = os.fsdecode(path)
+            frame = sys._getframe(1)
+            while frame and frame.f_code is not _observe.__code__:
+                if frame.f_globals.get("__name__") == "importlib._bootstrap":
+                    self.import_write = True
+                    break
+                frame = frame.f_back
         self.skip = "file_write"
         raise PermissionError("file output during a PySayMe probe")
 
@@ -548,6 +555,7 @@ def _observe(item, target, min_bytes, nextitem, directory):
             "files": watch.files(),
             "site": watch.site,
             "destination": watch.destination,
+            "import_write": watch.import_write,
             "outcome": [(r.when, r.outcome) for r in reports],
             "passed": all(r.outcome == "passed" for r in reports),
             "prints": watch.prints,
@@ -560,19 +568,16 @@ def _observe(item, target, min_bytes, nextitem, directory):
 class _Inconclusive(Exception):
     """A replay could not produce a verdict."""
 
-    def __init__(self, reason, site=None, destination=None):
+    def __init__(self, reason, **details):
         super().__init__(reason)
-        self.site = site
-        self.destination = destination
+        self.details = details
 
     def record(self, item, **target):
         """A skipped test or array, with the first blocked write when known."""
-        row = {"kind": "probe_skip", "test": item.nodeid, "why": str(self), **target}
-        if self.site:
-            row["site"] = self.site
-        if self.destination is not None:
-            row["destination"] = self.destination
-        return row
+        return {
+            "kind": "probe_skip", "test": item.nodeid, "why": str(self),
+            **self.details, **target,
+        }  # fmt: skip
 
 
 class _Died(_Inconclusive):
@@ -691,12 +696,12 @@ def run(item, target=None, min_bytes=MIN_BYTES, *, fresh=False, budget=None):
         result["candidates"] = {tuple(k): v for k, v in result["candidates"]}
     except (ValueError, KeyError, TypeError):
         return None
-    if result["skip"]:
-        raise _Inconclusive(
-            result["skip"], result.get("site"), result.get("destination")
-        )
-    if result.get("files", {}) is None:
-        raise _Inconclusive("file_write", result.get("site"), result.get("destination"))
+    if result["skip"] or result.get("files", {}) is None:
+        fields = ("site", "destination")
+        details = {k: result[k] for k in fields if result.get(k) is not None}
+        if result.get("import_write"):
+            details.update(import_write=True, warmup=os.environ.get(WARMUP) == "1")
+        raise _Inconclusive(result["skip"] or "file_write", **details)
     return result
 
 

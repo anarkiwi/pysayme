@@ -123,3 +123,52 @@ def test_cheap_slice_in_long_profile(tmp_path):
     assert not advise.advise(files, cfg, profile=profile)
     (item,) = advise.advise(files, cfg, profile=profile, min_score=0)
     assert item.kind == "SLICED_RESULT" and "0.39% of profile" in item.why
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "b = rotate(x)\nn = b.shape[1]\nreturn b[:, :n]",
+        "def crop(b): n = b.shape[1]; return b[:, :n]\nreturn crop(rotate(x))",
+    ],
+)
+def test_full_axis_via_local_stop(tmp_path, body):
+    assert not _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+
+
+@pytest.mark.parametrize("bound", ["b.shape[1] // 2", "calculate_width()"])
+def test_partial_axis_via_local_stop(tmp_path, bound):
+    body = f"b = rotate(x)\nn = {bound}\nreturn b[:, :n]"
+    (item,) = _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+    assert item.kind == "SLICED_RESULT"
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "b = np.rot90(rotate(x, 2))\nreturn b[:, :30]",
+        "a = rotate(x, 2)\nreturn np.rot90(a, 1)[:, :30]",
+        "a = rotate(x, 2)\nb = np.rot90(a)\nreturn b[:, :30]",
+        "b = rotate(x, 2)\nb = np.rot90(b)\nreturn b[:, :30]",
+        "def crop(b): return (1.0 * b)[:, :30]\nreturn crop(rotate(x, 2))",
+        "def crop(b): b = b * 1.0; return b[:, :30]\nreturn crop(rotate(x, 2))",
+    ],
+)
+def test_window_through_elementwise_transform(tmp_path, lines):
+    body = "import numpy as np\n" + lines
+    (item,) = _run(tmp_path, body, [(ROTATE, "rotate", 0.4)])
+    assert item.kind == "SLICED_RESULT" and "rotate(x, 2)" in item.source
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        "b = rotate(x)\nreturn np.rot90(b)[:, :30], b",
+        "b = np.rot90(\n    b\n)\nreturn rotate(x)",
+        "return np.rot90(x, rotate(x))[:, :30]",
+        "def crop(b): b = b @ x; return b[:, :30]\nreturn crop(rotate(x))",
+        "def crop(b): b = b * x; return b[:, :30]\nreturn crop(rotate(x))",
+    ],
+)
+def test_transform_needs_one_unambiguous_input(tmp_path, lines):
+    assert not _run(tmp_path, "import numpy as np\n" + lines, [(ROTATE, "rotate", 0.4)])

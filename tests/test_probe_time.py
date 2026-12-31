@@ -21,10 +21,12 @@ def test_probe_estimate_uses_fills_axes_and_parallelism(capsys, monkeypatch):
     selected = [("x", {"dtype": "<f8", "ndim": 2}), ("y", {"dtype": "|b1", "ndim": 1})]
     budget.estimate(item, selected, 2, False, 4, 3)
     out = capsys.readouterr().err
-    assert "estimated 28.0s for up to 25 more replays" in out
+    assert "estimated upper limit 28.0s for up to 25 more replays" in out
     assert "78.00s budget left" in out
     budget.estimate(item, selected, 2, True, 4, 3)
-    assert "estimated 8.0s for up to 6 more replays" in capsys.readouterr().err
+    assert (
+        "estimated upper limit 8.0s for up to 6 more replays" in capsys.readouterr().err
+    )
 
 
 def test_deadline_keeps_completed_arrays_and_excludes_ordinary_test_time(monkeypatch):
@@ -147,6 +149,6 @@ def test_estimate_updates_with_observed_array_cost(capsys, monkeypatch):
     prober.run = observe
     prober.probe(SimpleNamespace(nodeid="t"))
     out = capsys.readouterr().err
-    assert "estimated 60.0s for up to 6 more replays" in out
+    assert "estimated upper limit 60.0s for up to 6 more replays" in out
     assert "1/2 arrays processed in 8.00s, estimated 2.0s remaining" in out
     assert "2/2 arrays processed in 10.00s, estimated 0.0s remaining" in out

@@ -32,8 +32,9 @@ simultaneous runs can safely share the project and any external resources.
 ## Estimating and limiting probe time
 
 After the first observation, PySayMe prints the test name, number of selected
-arrays and an estimate before the baseline rerun and changed runs. It uses
-the measured observation time, eligible fills, halves, rounding checks and
+arrays and an estimated upper limit for the full replay schedule before
+retries. This assumes every scheduled replay runs at the observed speed.
+It accounts for eligible fills, half-array checks, rounding checks and
 `--probe-jobs` concurrency. After each array it updates the time remaining
 using the elapsed time for processed arrays, weighted by their planned
 batches of replays. This excludes baseline observations. Early decisions
@@ -99,6 +100,9 @@ An array-specific skip names its `func` and `index`.
   write. The report names the closest project line for the blocked write,
   such as `file_write at src/save.py:42 -> 'report.csv'`. The fact stores the
   line in `site` and the path or descriptor in `destination` when known.
+  A blocked write during import sets `import_write` and records whether
+  warm-up ran in `warmup`. The report suggests `--probe-warmup` unless
+  it was already enabled.
   PySayMe blocks audited opens for writing outside the private directory
   and direct writes to unrecognized file handles or descriptors above 2.
   These checks also cover local tests and fixtures excluded from profiling.
