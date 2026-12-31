@@ -7,7 +7,7 @@ Every run below uses the default thresholds.
 [anarkiwi/gravity-inversion](https://github.com/anarkiwi/gravity-inversion) is checked
 with these settings:
 - dependencies: `jennings`, `pysidtracker`, `deity-informant`, `vagrant-moses` and
-  `c_clearly`;
+  `c-clearly`;
 - roots: `tools`, `tunes` and `tests`.
 
 ### Ground truth: before #83 (`b7a4038^`, with #83's pins)
