@@ -207,7 +207,10 @@ def _probe_notes(facts, rules):
             target = f" {r['func']}{churn.position(r['index'])}" if "func" in r else ""
             site = f" at {r['site']}" if r.get("site") else ""
             destination = f" -> {r['destination']!r}" if "destination" in r else ""
-            print(f"  {r['test']}{target}: {r['why']}{site}{destination}")
+            hint = ""
+            if r.get("import_write") and not r.get("warmup"):
+                hint = " (try --probe-warmup)"
+            print(f"  {r['test']}{target}: {r['why']}{site}{destination}{hint}")
 
 
 def size(n):

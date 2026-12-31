@@ -50,7 +50,7 @@ class Budget:
         arrays = "array" if len(chosen) == 1 else "arrays"
         message = (
             f"pysayme: {item.nodeid}: {len(chosen)} {arrays}, first observation {elapsed:.2f}s, "
-            f"estimated {(1 + waves) * elapsed:.1f}s for up to {runs} more replays "
+            f"estimated upper limit {(1 + waves) * elapsed:.1f}s for up to {runs} more replays "
             f"before retries ({jobs} concurrent)"
         )
         self._report(item, message)

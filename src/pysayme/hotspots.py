@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import churn, dataflow
+from .passes import analysis
 from .vecexpr import _assigned_name, _text
 
 DEFAULT_MIN_SCORE = 10.0
@@ -271,10 +272,10 @@ def _dependency(source, roots):
     return None if any(source.is_relative_to(root) for root in roots) else source
 
 
-def _limited(index, axis=False):
+def _limited(index, scope, axis=False):
     """An axis selected by index, finite window or subsampling."""
     if isinstance(index, ast.Tuple):
-        return any(_limited(i, True) for i in index.elts)
+        return any(_limited(i, scope, True) for i in index.elts)
     if isinstance(index, ast.Constant):
         return (
             axis and isinstance(index.value, int) and not isinstance(index.value, bool)
@@ -284,7 +285,16 @@ def _limited(index, axis=False):
     if isinstance(index.step, ast.Constant) and isinstance(index.step.value, int):
         if index.step.value > 1:
             return True
-    match index.upper:
+    upper = index.upper
+    if (
+        isinstance(upper, ast.Name)
+        and scope.single(upper.id)
+        and scope.values.get(upper.id)
+    ):
+        bound = scope.values[upper.id][0]
+        if not isinstance(bound, ast.Call):
+            upper = bound
+    match upper:
         case ast.Subscript(value=value) if _metadata(value):
             return False
         case ast.BinOp(op=ast.FloorDiv(), right=ast.Constant(value=int() as divisor)):
@@ -293,11 +303,11 @@ def _limited(index, axis=False):
             fraction = False
     return (
         fraction
-        or isinstance(index.upper, (ast.Constant, ast.Name))
+        or isinstance(upper, (ast.Constant, ast.Name))
         or (
             index.lower is not None
-            and index.upper is not None
-            and not isinstance(index.upper, ast.UnaryOp)
+            and upper is not None
+            and not isinstance(upper, ast.UnaryOp)
         )
     )
 
@@ -331,25 +341,56 @@ def _uses(fn, scope):
     return parents, reads
 
 
-def _crop(value, parent):
+def _crop(value, parent, scope):
     return (
         isinstance(parent, ast.Subscript)
         and parent.value is value
         and isinstance(parent.ctx, ast.Load)
-        and _limited(parent.slice)
+        and _limited(parent.slice, scope)
     )
 
 
-def _rebound_crop(name, scope, parents):
+def _transformed(value, parents, scope):
+    """Follow array views and arithmetic with a scalar literal."""
+    while True:
+        parent = parents[value]
+        if isinstance(parent, ast.Call) and parent.args and parent.args[0] is value:
+            if scope.res(parent.func) in {
+                "numpy.asarray",
+                "numpy.asanyarray",
+                "numpy.rot90",
+            }:
+                value = parent
+                continue
+        if isinstance(parent, ast.BinOp) and isinstance(
+            parent.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
+        ):
+            other = parent.right if parent.left is value else parent.left
+            if isinstance(other, ast.Constant) and isinstance(
+                other.value, (int, float, complex)
+            ):
+                value = parent
+                continue
+        return value
+
+
+@analysis
+def _write_sites(scope):
+    return {
+        block.node: i for i, block in enumerate(scope.graph().blocks) if block.writes
+    }
+
+
+def _rebound_crop(name, scope, parents, start=None):
     """Follow the incoming argument through unambiguous local view assignments."""
     graph = scope.graph()
     if not graph.complete or name in scope.shared:
         return None
     flow = scope.flow()
-    writes = {block.node: i for i, block in enumerate(graph.blocks) if block.writes}
-    definition = graph.entry
+    writes = _write_sites(scope)
+    definition = graph.entry if start is None else writes.get(start)
     visited = set()
-    while definition not in visited:
+    while definition is not None and definition not in visited:
         visited.add(definition)
         uses = [
             i
@@ -358,21 +399,13 @@ def _rebound_crop(name, scope, parents):
         ]
         if len(uses) != 1 or flow.reaching(uses[0], name) != {definition}:
             break
-        read = graph.blocks[uses[0]].node
+        read = _transformed(graph.blocks[uses[0]].node, parents, scope)
         parent = parents[read]
-        if _crop(read, parent):
+        if _crop(read, parent, scope):
             return parent
-        if (
-            isinstance(parent, ast.Call)
-            and parent.args == [read]
-            and scope.res(parent.func) in {"numpy.asarray", "numpy.asanyarray"}
-        ):
-            parent = parents[parent]
         if not (target := _assigned_name(parent)) or target in scope.shared:
             break
         definition = writes.get(parent.targets[0])
-        if definition is None:
-            break
         name = target
     return None
 
@@ -396,7 +429,11 @@ def crop_helpers(scopes):
         cropped = {}
         for i, param in enumerate(positions + args.kwonlyargs):
             read = reads.get(param.arg)
-            window = parents[read] if read and _crop(read, parents[read]) else None
+            if read:
+                read = _transformed(read, parents, scope)
+            window = (
+                parents[read] if read and _crop(read, parents[read], scope) else None
+            )
             if window is None and (
                 scope.binds[param.arg] > 1
                 or read
@@ -445,6 +482,27 @@ def _helper_crop(value, parents, helpers, scope, qual):
     return helpers.get(name, {}).get(key)
 
 
+def _window(call, parents, reads, helpers, scope, qual):
+    value = _transformed(call, parents, scope)
+    while local := _assigned_name(parents[value]):
+        read = reads.get(local)
+        if read is None:
+            if scope.binds[local] > 1:
+                return _rebound_crop(local, scope, parents, parents[value].targets[0])
+            return None
+        assignment = parents[value]
+        if (read.lineno, read.col_offset) < (
+            assignment.end_lineno,
+            assignment.end_col_offset,
+        ):
+            return None
+        value = _transformed(read, parents, scope)
+    parent = parents[value]
+    if _crop(value, parent, scope):
+        return parent
+    return _helper_crop(value, parents, helpers, scope, qual)
+
+
 def _windows(fn, scope, helpers, qual):
     """Group cropped sites by callee since cProfile times the entire edge."""
     parents, reads = _uses(fn, scope)
@@ -456,15 +514,7 @@ def _windows(fn, scope, helpers, qual):
     for name, sites in calls.items():
         crops = []
         for call in sites:
-            value = call
-            if local := _assigned_name(parents[call]):
-                value = reads.get(local)
-                if value is None or value.lineno < call.lineno:
-                    continue
-            parent = parents[value]
-            if _crop(value, parent):
-                crops.append((call, parent))
-            elif window := _helper_crop(value, parents, helpers, scope, qual):
+            if window := _window(call, parents, reads, helpers, scope, qual):
                 crops.append((call, window))
         if crops:
             yield name, crops, len(sites)

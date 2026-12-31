@@ -22,6 +22,7 @@ from . import (
     cgroup,
     churn,
     churn_report,
+    compare,
     copies,
     floor as xla,
     focus_timeout,
@@ -641,8 +642,8 @@ def _churn_gate(a):
         gate_ratio=a.ratio, gate_min_bytes=a.min_bytes, gate_min_count=a.min_count,
         gate_min_seconds=a.min_seconds,
     )  # fmt: skip
-    if a.confirm_peaks and a.deltas:
-        print("pysayme: --confirm-peaks requires two facts files", file=sys.stderr)
+    if (a.confirm_peaks or a.confirm_baseline) and a.deltas:
+        print("pysayme: peak confirmation requires two facts files", file=sys.stderr)
         return 2
     if a.deltas and not a.facts:
         with open(a.deltas, encoding="utf-8") as f:
@@ -656,41 +657,60 @@ def _churn_gate(a):
         print("pysayme: churn gate takes two facts files or --deltas", file=sys.stderr)
         return 2
     found = policy.regressions(rows, rules)
-    if a.confirm_peaks:
-        return _confirm_peaks(rows, found, rules, pair[0], a.confirm_peaks)
+    if a.confirm_baseline or a.confirm_peaks:
+        peaks = {
+            r["key"]
+            for r in found
+            if r["metric"] == "peak" and r["key"].startswith("test ")
+        }
+        if peaks:
+            cleared = _confirm_peaks(a, pair, peaks, rules)
+            if cleared is None:
+                return 2
+            found = [
+                r for r in found if r["metric"] != "peak" or r["key"] not in cleared
+            ]
     return churn_report.regressions(rows, found)
 
 
-def _confirm_peaks(rows, found, rules, baseline, path):
-    """Require a second measured failure for each failing Memray test peak."""
-    peaks = {
-        r["key"]
-        for r in found
-        if r["metric"] == "peak" and r["key"].startswith("test ")
-    }
-    if not peaks:
-        return churn_report.regressions(rows, found)
-    repeat = churn.load(path)
-    if _incomplete(repeat, [path]):
-        return 2
-    checks = [
-        r
-        for r in churn.diff(baseline, repeat, everything=True)
-        if r["metric"] == "peak" and r["key"] in peaks and r["b"] is not None
-    ]
-    missing = peaks.difference(r["key"] for r in checks)
-    if missing or "memray" not in repeat.backends():
-        print(
-            f"pysayme: missing Memray confirmation for {', '.join(sorted(missing or peaks))}",
-            file=sys.stderr,
+def _confirm_peaks(args, pair, peaks, rules):
+    """Check each requested retry against the opposite side of the original pair."""
+    before, after = pair
+    cleared = set()
+    for baseline, path in ((True, args.confirm_baseline), (False, args.confirm_peaks)):
+        if not path:
+            continue
+        repeat = churn.load(
+            path,
+            include=lambda r: r.get("kind") in {"run", "test", "noise_run"}
+            or (r.get("kind") == "noise" and r.get("metric") == "peak"),
         )
-        return 2
-    cleared = peaks.difference(r["key"] for r in policy.regressions(checks, rules))
-    for key in sorted(cleared):
-        print(f"pysayme: {key} peak increase did not recur in {path}", file=sys.stderr)
-    return churn_report.regressions(
-        rows, [r for r in found if r["metric"] != "peak" or r["key"] not in cleared]
-    )
+        if _incomplete(repeat, [path]):
+            return None
+        left, right = (repeat, after) if baseline else (before, repeat)
+        checks = list(compare.test_peaks(left, right, peaks))
+        missing = peaks.difference(r["key"] for r in checks)
+        if missing or "memray" not in repeat.backends():
+            print(
+                f"pysayme: missing Memray confirmation in {path} for "
+                + ", ".join(sorted(missing or peaks)),
+                file=sys.stderr,
+            )
+            return None
+        if baseline:
+            passed = {
+                r["key"] for r in checks if r.get("baseline_max", r["a"]) >= r["b"]
+            }
+            reason = "peak reached by baseline"
+        else:
+            passed = peaks.difference(
+                r["key"] for r in policy.regressions(checks, rules)
+            )
+            reason = "peak increase did not recur"
+        for key in sorted(passed):
+            print(f"pysayme: {key} {reason} in {path}", file=sys.stderr)
+        cleared.update(passed)
+    return cleared
 
 
 def _saved(paths, include=None):

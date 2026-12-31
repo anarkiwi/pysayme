@@ -154,3 +154,57 @@ def test_peak_confirmation_preserves_volume_failure(tmp_path, capsys):
     assert (
         main(["churn", "gate", "--deltas", paths[0], "--confirm-peaks", paths[2]]) == 2
     )
+
+
+@pytest.mark.parametrize("size,status", [(16, 1), (23, 1), (24, 0), (26, 0)])
+def test_baseline_retry_must_reach_candidate(tmp_path, capsys, size, status):
+    header = churn.run_header("memray", 0, {}, {}, ["peak"])
+    paths = [
+        str(tmp_path / name)
+        for name in ("base", "candidate", "baseline-retry", "candidate-retry")
+    ]
+    for path, value in zip(paths, (16, 24, size, 24)):
+        churn.append(path, [header, _peak(value << 20)])
+    args = ["churn", "gate", *paths[:2], "--confirm-baseline", paths[2]]
+    assert main(args) == status
+    assert main([*args, "--confirm-peaks", paths[3]]) == status
+    assert ("peak reached by baseline" in capsys.readouterr().err) == (status == 0)
+
+
+def test_baseline_retry_uses_repeats_and_keeps_other_failures(tmp_path, capsys):
+    header = churn.run_header("memray", 0, {}, {}, ["peak", "volume"])
+    before, after, retry = [str(tmp_path / name) for name in ("a", "b", "retry")]
+    for path, value in ((before, 16), (after, 24)):
+        churn.append(
+            path,
+            [
+                header,
+                _peak(value << 20) | {"volume": value << 20},
+                _peak(value << 20) | {"test": "other"},
+            ],
+        )
+    args = ["churn", "gate", before, after, "--confirm-baseline", retry]
+    churn.append(retry, [header, _peak(16 << 20)])
+    assert main(args) == 2
+    assert "test other" in capsys.readouterr().err
+    churn.append(
+        retry,
+        [
+            _peak(16 << 20) | {"test": "other"},
+            {
+                "kind": "noise",
+                "key": "test test_work",
+                "metric": "peak",
+                "runs": 2,
+                "min": 16 << 20,
+                "max": 24 << 20,
+                "spread": 8 << 20,
+            },
+        ],
+    )
+    assert main(args) == 1
+    out = capsys.readouterr().out
+    assert "test_work peak" not in out
+    assert "test other peak" in out and "test_work volume" in out
+    churn.append(retry, [header | {"partial": True}])
+    assert main(args) == 2

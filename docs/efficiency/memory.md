@@ -933,8 +933,20 @@ before using their peaks as a baseline.
 When a test peak fails the gate, check for overlapping allocations in
 worker threads. A baseline with zero observed spread can still miss an
 overlap. Increase `churn collect --repeat N` on both revisions and compare
-the new facts. Alternatively, collect just the failing tests again on the
-candidate revision with the same Memray settings.
+the new facts. Alternatively, collect just the failing tests again with
+the same Memray settings. If the original baseline may have missed an
+overlap, run the collection command on the **baseline revision**.
+
+```sh
+pysayme churn collect --backend memray --facts baseline-retry.jsonl -- tests/test_work.py::test_threads
+pysayme churn gate a.jsonl b.jsonl --confirm-baseline baseline-retry.jsonl
+```
+
+The gate clears a failing test peak when the additional baseline reaches
+or exceeds the candidate peak. It includes the maximum across saved repeats.
+A lower retry peak leaves the original verdict intact.
+
+To check whether the candidate peak recurs, collect on the **candidate revision**.
 
 ```sh
 pysayme churn collect --backend memray --facts retry.jsonl -- tests/test_work.py::test_threads
@@ -943,9 +955,11 @@ pysayme churn gate a.jsonl b.jsonl --confirm-peaks retry.jsonl
 
 With `--confirm-peaks`, a failing test peak must exceed the same policy
 limits against the original baseline in both candidate runs. The gate
-lists peaks that did not recur. Other metrics retain their original verdicts.
-A missing or untracked failing test or incomplete retry returns exit 2.
-Use this option with two facts files. The gate never executes tests itself.
+lists peaks that did not recur. You can supply both confirmation options.
+Either check can clear a peak. Other metrics retain their original verdicts.
+Each retry must cover every originally failing peak. A missing or untracked
+failing test or incomplete retry returns exit 2.
+Use these options with two facts files. The gate never executes tests itself.
 
 Allocation sites help explain failures. Python can charge an arena mapping to
 different import lines across runs, moving both `mapped` and `outlived` bytes.

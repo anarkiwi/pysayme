@@ -25,6 +25,47 @@ def _ranking(p):
     )
 
 
+def _gate(verbs):
+    t = verbs.add_parser(
+        "gate",
+        help="fail (exit 1) on shared measures that grew past policy limits between two "
+        "facts files, outside run-to-run noise (Memray sites explain failures)",
+    )
+    t.add_argument(
+        "--confirm-baseline",
+        metavar="FACTS",
+        help="clear failing test peaks reached in a separate baseline Memray run",
+    )
+    t.add_argument(
+        "--confirm-peaks",
+        metavar="FACTS",
+        help="require failing test peaks to recur in a separate candidate Memray run",
+    )
+    t.add_argument("--policy", help="a TOML file of policy settings")
+    t.add_argument(
+        "--ratio", type=float, help=f"least growth ratio (default {policy.GATE_RATIO})"
+    )
+    t.add_argument(
+        "--min-bytes",
+        type=int,
+        help=f"least growth of a measure in bytes (default {policy.GATE_MIN_BYTES})",
+    )
+    t.add_argument(
+        "--min-count",
+        type=int,
+        help=f"least growth of a measure that counts (default {policy.GATE_MIN_COUNT})",
+    )
+    t.add_argument(
+        "--min-seconds",
+        type=float,
+        help=f"least growth of a measure in seconds (default {policy.GATE_MIN_SECONDS})",
+    )
+    t.add_argument(
+        "--deltas", help="judge the delta rows churn diff wrote here, not two files"
+    )
+    t.add_argument("facts", nargs="*", help="the facts before and after (two files)")
+
+
 def _churn(sub, backends):
     c = sub.add_parser(
         "churn",
@@ -75,39 +116,7 @@ def _churn(sub, backends):
     d.add_argument(
         "--all", action="store_true", help="every measure, not only those that changed"
     )
-    t = verbs.add_parser(
-        "gate",
-        help="fail (exit 1) on shared measures that grew past policy limits between two "
-        "facts files, outside run-to-run noise (Memray sites explain failures)",
-    )
-    t.add_argument(
-        "--confirm-peaks",
-        metavar="FACTS",
-        help="require failing test peaks to recur in a separate candidate Memray run",
-    )
-    t.add_argument("--policy", help="a TOML file of policy settings")
-    t.add_argument(
-        "--ratio", type=float, help=f"least growth ratio (default {policy.GATE_RATIO})"
-    )
-    t.add_argument(
-        "--min-bytes",
-        type=int,
-        help=f"least growth of a measure in bytes (default {policy.GATE_MIN_BYTES})",
-    )
-    t.add_argument(
-        "--min-count",
-        type=int,
-        help=f"least growth of a measure that counts (default {policy.GATE_MIN_COUNT})",
-    )
-    t.add_argument(
-        "--min-seconds",
-        type=float,
-        help=f"least growth of a measure in seconds (default {policy.GATE_MIN_SECONDS})",
-    )
-    t.add_argument(
-        "--deltas", help="judge the delta rows churn diff wrote here, not two files"
-    )
-    t.add_argument("facts", nargs="*", help="the facts before and after (two files)")
+    _gate(verbs)
     g = verbs.add_parser("collect", help="run the tests and write their memory facts")
     g.add_argument(
         "--repeat",

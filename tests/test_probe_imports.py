@@ -3,6 +3,7 @@
 import pytest
 
 from conftest import collect, write_tree
+from pysayme.cli import main
 
 
 @pytest.mark.parametrize("options", [(), ("--probe-jobs", "2"), ("--probe-warmup",)])
@@ -48,3 +49,38 @@ if not Path("cache").exists():
     assert [(row["func"], row["void"]) for row in facts.probes] == [
         ("proj.py:make", True)
     ]
+
+
+@pytest.mark.parametrize("warmup", [False, True])
+def test_hint_for_import_writes_before_warmup(tmp_path, capsys, warmup):
+    write_tree(
+        tmp_path,
+        {
+            "pyproject.toml": """
+                [tool.pysayme]
+                roots = ["tests"]
+            """,
+            "libcache.py": """
+                from pathlib import Path
+                Path("fonts.json").write_bytes(b"fonts")
+            """,
+            "tests/test_first.py": """
+                def test_import():
+                    import libcache
+
+                def test_save():
+                    from pathlib import Path
+                    Path("result").write_bytes(b"data")
+            """,
+        },
+    )
+    path = tmp_path / "facts"
+    options = ["--probe-warmup"] if warmup else []
+    facts = collect(tmp_path, path, "--backend", "probes", *options, passed=True)
+    assert len(facts.skipped) == 2
+    assert main(["churn", "report", str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    imported = next(line for line in lines if "'fonts.json'" in line)
+    ordinary = next(line for line in lines if "'result'" in line)
+    assert ("try --probe-warmup" in imported) is not warmup
+    assert "--probe-warmup" not in ordinary

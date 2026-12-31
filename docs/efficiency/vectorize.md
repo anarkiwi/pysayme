@@ -488,11 +488,12 @@ measured seconds directly, with unit gain and no loop weighting.
 - `MASKED_ARRAY` identifies a majority spent in direct NumPy masked-array
   or `nan*` calls. Check NaN handling and masks before sharing a validity mask.
 - `SLICED_RESULT` checks an external result used through a slice or
-  multidimensional index, directly or through one local assignment. It
-  follows the value into one same-file crop helper, including local aliases
-  and reassignment through `np.asarray` or `np.asanyarray` when the incoming
-  value has a single unambiguous use. Reading `.shape` to locate a strip is allowed. A bare integer index can select a tuple field,
-  so it is skipped. The minimum cumulative time is 9 ms, the time equivalent
+  multidimensional index. It follows single-use local aliases and one same-file
+  helper through `np.asarray`, `np.asanyarray`, `np.rot90` and arithmetic with
+  numeric literals. Reading `.shape` to locate a strip is allowed. An upper
+  bound assigned once from `b.shape[1]` leaves the full width in `b[:, :n]`,
+  while `n = b.shape[1] // 2` selects a window. A bare integer index can
+  select a tuple field, so it is skipped. The minimum cumulative time is 9 ms, the time equivalent
   of the default score floor. By default, the edge must also account for
   about 0.9% of total profile time, calculated from the sum of self times.
   This keeps small slices in long runs from displacing larger findings.
