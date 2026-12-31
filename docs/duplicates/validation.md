@@ -7,7 +7,7 @@ Every run below uses the default thresholds.
 [anarkiwi/gravity-inversion](https://github.com/anarkiwi/gravity-inversion) is checked
 with these settings:
 - dependencies: `jennings`, `pysidtracker`, `deity-informant`, `vagrant-moses` and
-  `wayward-eagle`;
+  `c_clearly`;
 - roots: `tools`, `tunes` and `tests`.
 
 ### Ground truth: before #83 (`b7a4038^`, with #83's pins)
@@ -36,7 +36,7 @@ pysayme reports these, all of which #83 missed:
 | `tools/cflow.py:runs` | `deity_informant.masks:runs` |
 | `JSR = 32` in `constructs`, `passes` and `residue` | `jennings.coverage.cfg:JSR` |
 | `JMP = 76` in `gen_emomyst` | `jennings.coverage.cfg:JMP` |
-| `COMPARE` | `wayward_eagle.census:COMPARE` |
+| `COMPARE` | `c_clearly.census:COMPARE` |
 | `MAX_CYCLES` | `jennings.coverage.components:MAX_CYCLES` |
 
 Four further matches are judgement calls, kept with reasons in the allowlist:
@@ -52,7 +52,7 @@ Four further matches are judgement calls, kept with reasons in the allowlist:
 
 | Project | Library |
 |---|---|
-| `cflow.full` | `wayward_eagle.c.model:sized` |
+| `cflow.full` | `c_clearly.c.model:sized` |
 | `sidtrace.psid_parts` | `pysidtracker:load_psid` |
 | `eventlog.song_mask` | `deity_informant.cgen.regions:code_bytes` |
 | `Music._at` | `pysidtracker:SidImage.contains` |
