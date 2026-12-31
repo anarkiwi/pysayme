@@ -9,16 +9,25 @@ from conftest import collect, write_tree
 def test_cold_import_replays(tmp_path, monkeypatch, options):
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+    project = """
+import numpy as np
+
+def make():
+    return np.ones(65536, dtype=bool)
+
+def compute():
+    return len(make())
+"""
+    if "--probe-warmup" in options:
+        project += """
+from pathlib import Path
+if not Path("cache").exists():
+    Path("cache").write_bytes(b"warm")
+"""
     write_tree(
         tmp_path,
         {
-            "proj.py": """
-                import numpy as np
-                def make():
-                    return np.ones(65536, dtype=bool)
-                def compute():
-                    return len(make())
-            """,
+            "proj.py": project,
             "tests/test_import.py": """
                 def test_first():
                     from proj import compute
@@ -26,14 +35,6 @@ def test_cold_import_replays(tmp_path, monkeypatch, options):
             """,
         },
     )
-    if "--probe-warmup" in options:
-        cache_setup = """
-from pathlib import Path
-if not Path("cache").exists():
-    Path("cache").write_bytes(b"warm")
-"""
-        with (tmp_path / "proj.py").open("a") as stream:
-            stream.write(cache_setup)
     facts = collect(
         tmp_path,
         tmp_path / "facts",
