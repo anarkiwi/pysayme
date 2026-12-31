@@ -317,3 +317,31 @@ def test_startup_allocations_are_separate_from_work(here):
             policy.churn_functions(facts, rules.but(include_imports=True))[0]["func"]
             == func
         )
+
+
+@pytest.mark.parametrize("repeat", [1, 3])
+def test_collection_identifies_threaded_tests_before_gating(project, repeat):
+    (project / "tests" / "test_proj.py").write_text("""
+from concurrent.futures import ThreadPoolExecutor
+
+def test_serial():
+    assert bytearray(65536)
+
+def test_thread():
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(bytearray, 65536).result()
+""")
+    out = project / "facts"
+    done = launch(
+        [sys.executable, "-m", "pysayme.cli", "churn", "collect", "--backend", "memray",
+         "--repeat", str(repeat), "--facts", str(out), "--", "-q", "-p", "no:pysayme",
+         "-o", "addopts=", "tests"],
+        cwd=project, check=True,
+    )  # fmt: skip
+    facts = churn.load(out)
+    assert facts.tests["tests/test_proj.py::test_serial"]["allocating_threads"] == 1
+    assert facts.tests["tests/test_proj.py::test_thread"]["allocating_threads"] >= 2
+    assert (
+        "multiple threads allocated in tests/test_proj.py::test_thread" in done.stderr
+    )
+    assert f"--repeat above {repeat}" in done.stderr

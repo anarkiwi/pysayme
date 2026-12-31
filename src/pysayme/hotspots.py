@@ -43,7 +43,9 @@ class Profile:
     """Index cProfile records by definition and outgoing caller edge."""
 
     def __init__(self, path):
-        stats = pstats.Stats(str(path)).stats  # pylint: disable=no-member
+        profile = pstats.Stats(str(path))
+        self.duration = profile.total_tt
+        stats = profile.stats  # pylint: disable=no-member
         self.rows = []
         self._names = defaultdict(list)
         self._out = defaultdict(dict)
@@ -208,35 +210,50 @@ def profile_trips(scope, edges, calls):
     if graph.complete:
         flow = scope.flow()
     else:
-        if graph.unsupported - {"FunctionDef", "AsyncFunctionDef"}:
+        if graph.unsupported - {"FunctionDef", "AsyncFunctionDef", "With"}:
             return {}
         graph = scope.graph(True)
         if not graph.complete:
             return {}
         flow = dataflow.analyze(graph)
-    nested = {
-        b
-        for loop in graph.loops.values()
-        if loop.parent and not graph.loops[loop.parent].parent
-        for b in loop.blocks
-    }
-    trips = {}
+    return _loop_means(graph, flow, counts, calls)
+
+
+def _loop_means(graph, flow, counts, calls):
+    """Divide each loop's observed total by its measured number of entries."""
+    totals = {None: calls}
+    ends = {None: [graph.exit]}
+    claimed = set()
+    # Regions are registered inside out. Each call belongs to its innermost loop.
     for node, loop in graph.loops.items():
-        if loop.parent or (calls > 1 and not flow.dominates(loop.header, graph.exit)):
-            continue
         body = graph.starts[node.body[0]]
-        ends = [*loop.backedges, *(b for b, _ in loop.exits if flow.dominates(body, b))]
+        ends[node] = [
+            *loop.backedges,
+            *(b for b, _ in loop.exits if flow.dominates(body, b)),
+        ]
         observed = {
             counts[graph.blocks[b].node]
             for b in loop.blocks
-            if b not in nested
+            if b not in claimed
             and graph.blocks[b].node in counts
             and flow.dominates(body, b)
-            and all(flow.dominates(b, end) for end in ends)
+            and all(flow.dominates(b, end) for end in ends[node])
         }
+        claimed.update(loop.blocks)
         if len(observed) == 1:
-            total = observed.pop()
-            trips[node] = total / calls if total % calls else total // calls
+            totals[node] = observed.pop()
+
+    trips = {}
+    for node, loop in graph.loops.items():
+        entries = totals.get(loop.parent)
+        if node not in totals or not entries:
+            continue
+        if entries > 1 and not all(
+            flow.dominates(loop.header, end) for end in ends[loop.parent]
+        ):
+            continue
+        total = totals[node]
+        trips[node] = total / entries if total % entries else total // entries
     return trips
 
 
@@ -323,6 +340,43 @@ def _crop(value, parent):
     )
 
 
+def _rebound_crop(name, scope, parents):
+    """Follow the incoming argument through unambiguous local view assignments."""
+    graph = scope.graph()
+    if not graph.complete or name in scope.shared:
+        return None
+    flow = scope.flow()
+    writes = {block.node: i for i, block in enumerate(graph.blocks) if block.writes}
+    definition = graph.entry
+    visited = set()
+    while definition not in visited:
+        visited.add(definition)
+        uses = [
+            i
+            for i in flow.uses(definition, name)
+            if not _metadata(parents.get(graph.blocks[i].node))
+        ]
+        if len(uses) != 1 or flow.reaching(uses[0], name) != {definition}:
+            break
+        read = graph.blocks[uses[0]].node
+        parent = parents[read]
+        if _crop(read, parent):
+            return parent
+        if (
+            isinstance(parent, ast.Call)
+            and parent.args == [read]
+            and scope.res(parent.func) in {"numpy.asarray", "numpy.asanyarray"}
+        ):
+            parent = parents[parent]
+        if not (target := _assigned_name(parent)) or target in scope.shared:
+            break
+        definition = writes.get(parent.targets[0])
+        if definition is None:
+            break
+        name = target
+    return None
+
+
 def crop_helpers(scopes):
     """Sole cropped arguments of same-file helpers keyed by position and name."""
     helpers = {}
@@ -342,11 +396,18 @@ def crop_helpers(scopes):
         cropped = {}
         for i, param in enumerate(positions + args.kwonlyargs):
             read = reads.get(param.arg)
-            if read and _crop(read, parents[read]):
+            window = parents[read] if read and _crop(read, parents[read]) else None
+            if window is None and (
+                scope.binds[param.arg] > 1
+                or read
+                and isinstance(parents[read], ast.Assign)
+            ):
+                window = _rebound_crop(param.arg, scope, parents)
+            if window:
                 if i < len(positions):
-                    cropped[i] = parents[read]
+                    cropped[i] = window
                 if i >= len(args.posonlyargs):
-                    cropped[param.arg] = parents[read]
+                    cropped[param.arg] = window
         if cropped:
             helpers[qual] = cropped
     return helpers
@@ -433,8 +494,10 @@ class Evidence:  # pylint: disable=too-few-public-methods
                 ):
                     self.masked += seconds
 
-    def _item(self, node, kind, seconds, why, action):
+    def _item(self, node, kind, seconds, why, action, duration=0):
         score = round(10 * math.log10(1 + seconds * 1000), 1)
+        if duration:
+            why += f" ({seconds / duration:.2%} of profile)"
         why = (
             f"measured {seconds:.3g}s in {why} of {self.total:.3g}s cumulative "
             f"over {self.calls} calls"
@@ -505,6 +568,7 @@ class Evidence:  # pylint: disable=too-few-public-methods
                         seconds,
                         f"{detail}, window {_text(window)} at line {window.lineno}",
                         "if equivalent, compute only the requested region for small slices",
+                        getattr(profile, "duration", 0),
                     )
                 )
         key = f"{self.rel}:{self.qual}"

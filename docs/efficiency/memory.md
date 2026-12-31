@@ -283,7 +283,7 @@ JSON Lines. Each process that watched tests appends a `run` header, then its rec
 | `tracemalloc` | `tracemalloc`, `copies` | a test that drove `tracemalloc` itself, and what it did |
 | `site` | memray | one project line, the dependency line beneath it (`within`), its function, heap `volume`, `mapped` bytes, `allocations`, bytes `freed` and `outlived` within their test, a size histogram, a lifetime histogram, and the eight tests that allocated most there |
 | `volume` | memray | one function in one process: bytes and allocations of its own (`self`) and with its callees (`inclusive`) |
-| `test` | memray | one test: whether it was tracked, its volume, mapped bytes, allocations, peak and bytes left allocated |
+| `test` | memray | one test: whether it was tracked, its volume, mapped bytes, allocations, peak, bytes left allocated and number of allocating threads |
 | `array` | `arrays` | one function, return position and dtype in one process: calls, a histogram of bytes, `fits`, `min`, `max`, `ranges` (element count -> `[min, max]`), `ranges_dropped`, `nonfinite`, `distinct`, `inherited`, `constant`, `axes`, `views`, `view_ratio`, the eight tests that returned the most bytes, `device` (where its memory was: `cpu`, `cuda:0`, comma-joined), `values` (`skipped: device` or `skipped: dtype` when some returns' values were not read; absent when every one was) and `kernel` (the numba kernels the function called, when any) |
 | `kernel` | `arrays` | one project line, its function and the numba kernel (`path:qualname` of its Python function) it called: calls, and the eight tests that called it most |
 | `replica` | `arrays` | one function and return position, and the function whose live returned array it repeated (`held`): how many times, and the largest bytes |
@@ -923,6 +923,12 @@ For Memray, only functions and tests measured in both runs can fail the gate.
 A new helper, renamed function or rewritten line stays visible in `churn diff`.
 If a change adds work, the gate can still catch growth in a shared caller or test.
 Keep test IDs stable so there is a baseline to compare.
+
+Memray collection flags tests with allocations from multiple thread IDs
+in any one capture across the selected runs. The `allocating_threads`
+field counts these IDs per capture. Scheduling can change how much
+memory is held at once. Consider increasing `--repeat` for those tests
+before using their peaks as a baseline.
 
 When a test peak fails the gate, check for overlapping allocations in
 worker threads. A baseline with zero observed spread can still miss an

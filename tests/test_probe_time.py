@@ -121,3 +121,32 @@ def test_fork_receives_result_or_terminates_on_budget(monkeypatch, deadline):
     else:
         assert result is None
         assert signals == [(41, probe_time.signal.SIGKILL)]
+
+
+def test_estimate_updates_with_observed_array_cost(capsys, monkeypatch):
+    now = 0
+    monkeypatch.setattr(probe_time, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(probes, "time", probe_time.time)
+    prober = probes.Prober(void_only=True)
+    base = {"ndim": 1, "shape": [4096], "first": 0}
+
+    def observe(_item, target, _floor):
+        nonlocal now
+        now += 2 if target else 10
+        return {
+            "outcome": [["call", "passed"]],
+            "passed": True,
+            "applied": 1,
+            "prints": [],
+            "candidates": {
+                ("p:f", 0): dict(base, dtype="<f4", bytes=16384),
+                ("p:f", 1): dict(base, dtype="|b1", bytes=4096),
+            },
+        }
+
+    prober.run = observe
+    prober.probe(SimpleNamespace(nodeid="t"))
+    out = capsys.readouterr().err
+    assert "estimated 60.0s for up to 6 more replays" in out
+    assert "1/2 arrays processed in 8.00s, estimated 2.0s remaining" in out
+    assert "2/2 arrays processed in 10.00s, estimated 0.0s remaining" in out

@@ -597,8 +597,9 @@ class Facts:
             self.tests[record["test"]] = dict(record)
             return
         if record.get("tracked"):  # the same test in two runs: the larger, each count
-            for k in TEST_COUNTS:
-                got[k] = max(got[k], record[k])
+            for k in (*TEST_COUNTS, "allocating_threads"):
+                if k in record:
+                    got[k] = max(got.get(k, 0), record[k])
 
     def _array(self, record: dict) -> None:
         key = (record["func"], record["index"], record["dtype"])

@@ -556,9 +556,14 @@ def _collect_runs(a, python, free, spy):
                 return 2
         with open(paths[0], "rb") as first, open(a.facts, "ab") as out:
             shutil.copyfileobj(first, out)
+        runs = []
+        if repeat > 1 or (a.backend == "memray" and a.append):
+            runs = [churn.load(path) for path in paths]
         if repeat > 1:
-            churn.append(a.facts, churn.noise([churn.load(path) for path in paths]))
+            churn.append(a.facts, churn.noise(runs))
     facts = churn.load(a.facts)
+    if a.backend == "memray":
+        churn_report.threaded_tests(runs or [facts])
     print(
         f"pysayme: {a.facts}: {len(facts.headers)} processes, {len(facts.funcs)} "
         f"functions surveyed, {len(facts.sites)} allocation sites, {len(facts.tests)} "

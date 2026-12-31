@@ -1,4 +1,4 @@
-"""Bound isolated probe runs and estimate remaining work from the first observation."""
+"""Bound isolated probe runs and estimate remaining work as arrays finish."""
 
 import os
 import select
@@ -34,7 +34,9 @@ class Budget:
     def estimate(self, item, chosen, jobs, void_only, fills, axes):
         """Count one baseline rerun and the full schedule before short circuits or retries."""
         elapsed = time.monotonic() - self.started
-        runs = waves = 1
+        runs = 1
+        waves = 0
+        cumulative = []
         for _, got in chosen:
             kind = got["dtype"][1:]
             count = 1 if kind == "b1" else fills
@@ -44,15 +46,33 @@ class Budget:
             waves += ceil(count / jobs) + ceil(halves / jobs) * count
             if rounding and halves % jobs == 0:
                 waves += 1
-        budget = ""
-        if self.deadline is not None:
-            budget = f", {max(0, self.deadline - time.monotonic()):.2f}s budget left"
+            cumulative.append(waves)
         arrays = "array" if len(chosen) == 1 else "arrays"
         message = (
             f"pysayme: {item.nodeid}: {len(chosen)} {arrays}, first observation {elapsed:.2f}s, "
-            f"estimated {waves * elapsed:.1f}s for up to {runs} more replays "
-            f"before retries ({jobs} concurrent){budget}"
+            f"estimated {(1 + waves) * elapsed:.1f}s for up to {runs} more replays "
+            f"before retries ({jobs} concurrent)"
         )
+        self._report(item, message)
+        return cumulative
+
+    def progress(self, item, cumulative, start, done):
+        """Scale remaining scheduled work by the observed cost of completed arrays."""
+        now = time.monotonic()
+        if self.deadline is not None and now >= self.deadline:
+            return
+        elapsed = now - start
+        processed = cumulative[done - 1]
+        remaining = elapsed * (cumulative[-1] - processed) / processed
+        self._report(
+            item,
+            f"pysayme: {item.nodeid}: {done}/{len(cumulative)} arrays processed "
+            f"in {elapsed:.2f}s, estimated {remaining:.1f}s remaining",
+        )
+
+    def _report(self, item, message):
+        if self.deadline is not None:
+            message += f", {max(0, self.deadline - time.monotonic()):.2f}s budget left"
         config = getattr(item, "config", None)
         manager = getattr(config, "pluginmanager", None)
         terminal = manager and manager.getplugin("terminalreporter")

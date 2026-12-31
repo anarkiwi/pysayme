@@ -468,7 +468,10 @@ loop, PySayMe divides its caller-specific count by the enclosing function's
 invocation count. This gives mean iterations per call. Short measured loops
 below `--min-trip` skip pool advice. For a single invocation, a call in the
 loop body also establishes that execution passed an earlier guard. Calls
-inside nested loops cannot establish the outer count. A plain nested function
+inside nested loops cannot establish the outer count. If both loops have
+independent counts and the inner loop runs on every outer pass, the ratio
+gives mean inner iterations per outer iteration. Calls in a `with` body
+also count on normal paths. A plain nested function
 definition binds its name without executing its body in the loop. Ambiguous sites,
 conditional calls and conflicting counts keep the static estimate.
 
@@ -486,10 +489,16 @@ measured seconds directly, with unit gain and no loop weighting.
   or `nan*` calls. Check NaN handling and masks before sharing a validity mask.
 - `SLICED_RESULT` checks an external result used through a slice or
   multidimensional index, directly or through one local assignment. It
-  follows the value into one same-file crop helper. Reading `.shape` to
-  locate a strip is allowed. A bare integer index can select a tuple field,
+  follows the value into one same-file crop helper, including local aliases
+  and reassignment through `np.asarray` or `np.asanyarray` when the incoming
+  value has a single unambiguous use. Reading `.shape` to locate a strip is allowed. A bare integer index can select a tuple field,
   so it is skipped. The minimum cumulative time is 9 ms, the time equivalent
-  of the default score floor. When several sites call the same function, the
+  of the default score floor. By default, the edge must also account for
+  about 0.9% of total profile time, calculated from the sum of self times.
+  This keeps small slices in long runs from displacing larger findings.
+  Lowering `--min-score` relaxes the share requirement. Use `--min-score 0`
+  to see every slice meeting the absolute time floor.
+  When several sites call the same function, the
   report gives their combined time and the number of cropped sites. Check
   the dimensions and individual costs before changing the computation.
 

@@ -7,6 +7,26 @@ from . import churn, notes
 NO_NOISE = " (no noise estimate: churn collect --repeat 2 makes one)"
 
 
+def threaded_tests(runs):
+    """Flag scheduling-dependent peaks before the facts are used as a baseline."""
+    tests = sorted(
+        {
+            test
+            for run in runs
+            for test, row in run.tests.items()
+            if row.get("allocating_threads", 0) > 1
+        }
+    )
+    if tests:
+        more = f" and {len(tests) - 1} more" if len(tests) > 1 else ""
+        print(
+            f"pysayme: multiple threads allocated in {tests[0]}{more}. "
+            f"Overlaps can change peak memory. Consider increasing --repeat "
+            f"above {len(runs)} for these tests before gating.",
+            file=sys.stderr,
+        )
+
+
 def _related_sites(rows, found):
     """Largest site increases for each failing function or test and metric."""
     wanted = {(r["key"], r["metric"]) for r in found}

@@ -34,8 +34,10 @@ simultaneous runs can safely share the project and any external resources.
 After the first observation, PySayMe prints the test name, number of selected
 arrays and an estimate before the baseline rerun and changed runs. It uses
 the measured observation time, eligible fills, halves, rounding checks and
-`--probe-jobs` concurrency. Early decisions can shorten the run. Worker
-regrouping retries and contention can lengthen it.
+`--probe-jobs` concurrency. After each array it updates the time remaining
+using the elapsed time for processed arrays, weighted by their planned
+batches of replays. This excludes baseline observations. Early decisions
+can shorten the run. Worker regrouping retries and contention can lengthen it.
 
 Use `--probe-budget SECONDS` to limit the total time spent on isolated runs.
 

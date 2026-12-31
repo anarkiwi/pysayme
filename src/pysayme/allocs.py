@@ -213,6 +213,7 @@ class Folder:
         reader = FileReader(path)
         self.stacks.forget()
         live: dict = {}
+        threads = set()
         clock = volume = mapped_bytes = allocations = 0
         for record in reader.get_allocation_records():
             kind = record.allocator
@@ -223,6 +224,7 @@ class Folder:
                     entry["freed"] += size
                     entry["lifetime"].add(clock - born)
                 continue
+            threads.add(record.tid)
             size = record.size
             site, within, own, funcs = self.stacks.resolve(record)
             entry = self.sites.get((site, within))
@@ -255,7 +257,8 @@ class Folder:
         self.tests.append(
             {"kind": "test", "test": test, "tracked": True, "volume": volume,
              "mapped": mapped_bytes, "allocations": allocations,
-             "peak": reader.metadata.peak_memory, "outlived": outlived}
+             "peak": reader.metadata.peak_memory, "outlived": outlived,
+             "allocating_threads": len(threads)}
         )  # fmt: skip
 
     def untracked(self, test: str, why: str) -> None:

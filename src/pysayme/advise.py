@@ -599,8 +599,9 @@ class _Advisor:
                 shared=len(fl.shared),
                 early=fl.early,
             )
+        unit = "outer iteration" if chain else "call"
         count = (
-            f"measured {trip:g} iterations per call"
+            f"measured {trip:g} iterations per {unit}"
             if node in self.trips
             else f"~{trip} iterations"
         )
@@ -1186,10 +1187,14 @@ def advise(
         found += scan(
             text, rel, cfg, libs, profile=profile, keep_unprofiled=keep_unprofiled
         )
+    duration = max(1, getattr(profile, "duration", 0))
+    relative = 10 ** (min(min_score, hotspots.DEFAULT_MIN_SCORE) / 10) - 1
+    slice_floor = round(10 * math.log10(1 + max(0, relative) * duration), 1)
     found = [
         a
         for a in found
         if a.score >= min_score
+        and (a.kind != "SLICED_RESULT" or a.score >= slice_floor)
         and (not kinds or a.kind in kinds)
         and cfg.includes(a.path, a.line)
     ]

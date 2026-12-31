@@ -876,8 +876,11 @@ class Prober:
         )[: self.per_test]
         if not chosen:
             return
-        self.budget.estimate(item, chosen, self.jobs, self.void_only, len(FILLS), AXES)
+        cumulative = self.budget.estimate(
+            item, chosen, self.jobs, self.void_only, len(FILLS), AXES
+        )
         left_out = self._baseline(item, base)
+        started = time.monotonic()
         rows = []
         completed = []
         for key, got in chosen:
@@ -889,6 +892,7 @@ class Prober:
                 raise
             except _Inconclusive as exc:
                 rows.append(exc.record(item, func=func, index=at))
+            self.budget.progress(item, cumulative, started, len(rows))
         self.rows.extend(rows)
         for key in completed:
             self.counts[key] += 1
