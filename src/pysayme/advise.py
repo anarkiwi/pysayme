@@ -1147,6 +1147,7 @@ def trace_loops(
         profile_path = (cfg.base / rel).resolve().as_posix()
     scopes = tuple(scopes)
     fields = _sequence_fields(tree, scopes)
+    helpers = hotspots.crop_helpers(scopes) if profile else {}
     for qual, fn, sc in scopes:
         key = (profile_path, "<module>", 1, 1)
         if profile and fn is not None:
@@ -1157,17 +1158,27 @@ def trace_loops(
         items = _Advisor(sc, rel, qual, ctx, measured, fields.get(fn, ())).run()
         if measured and fn is not None:
             evidence = hotspots.Evidence(rel, qual, measured, ctx["edges"], cfg)
-            evidence.extend(items, fn, sc, profile)
+            evidence.extend(items, fn, sc, profile, helpers)
+            if hasattr(profile, "locations"):
+                profile.bind(key, (rel, qual))
         out += items
     return out
 
 
 def advise(
-    files, cfg, top=20, min_score=10.0, kinds=(), profile=None, keep_unprofiled=False
+    files,
+    cfg,
+    top=20,
+    min_score=hotspots.DEFAULT_MIN_SCORE,
+    kinds=(),
+    profile=None,
+    keep_unprofiled=False,
 ):
     """The `top` advice items of `files` scoring at least `min_score`, best first. With a
     `profile` (a `Profile`), scores come from measured time and functions that never ran
     are dropped, unless `keep_unprofiled`."""
+    if profile and hasattr(profile, "locations"):
+        profile.locations.clear()
     parsed = [(text, rel) for rel, text in vectorize.read_sources(files, cfg)]
     libs = _libs([text for text, _ in parsed])
     found = []
@@ -1182,5 +1193,9 @@ def advise(
         and (not kinds or a.kind in kinds)
         and cfg.includes(a.path, a.line)
     ]
-    found.sort(key=lambda a: (-a.score, a.path, a.line))
+    if profile and hasattr(profile, "locations"):
+        found = profile.collapse(found)
+    found.sort(
+        key=lambda a: (a.kind in {"DEPENDENCY", "ALLOCATION"}, -a.score, a.path, a.line)
+    )
     return found[:top] if top else found

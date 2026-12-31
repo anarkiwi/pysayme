@@ -88,8 +88,8 @@ class FlowScope(veclive.Bindings):
         )
 
     @analysis
-    def graph(self):
-        return _Builder(self.iterations()).build(self.body, self.parameters)
+    def graph(self, bind_defs=False):
+        return _Builder(self.iterations(), bind_defs).build(self.body, self.parameters)
 
     @analysis
     def flow(self):
@@ -119,10 +119,21 @@ class FlowScope(veclive.Bindings):
         return effects.summarize(self, loop)
 
 
+def _plain_definition(node):
+    """A function binding whose header evaluates no calls in the enclosing scope."""
+    return not node.decorator_list and all(
+        isinstance(part, (ast.arguments, ast.arg, ast.Name, ast.Load, ast.Constant))
+        for child in ast.iter_child_nodes(node)
+        if not isinstance(child, ast.stmt)
+        for part in ast.walk(child)
+    )
+
+
 class _Builder:
     """Allocate blocks for each structured region in a contiguous interval."""
 
-    def __init__(self, iterations):
+    def __init__(self, iterations, bind_defs):
+        self.bind_defs = bind_defs
         self.iterations = iterations
         self.blocks, self.edges = [], []
         self.starts, self.regions = {}, {}
@@ -219,6 +230,10 @@ class _Builder:
                 return self.expr(stmt.target, self.expr(stmt.value, after))
             case ast.Expr():
                 return self.expr(stmt.value, self.add(stmt, "expr", after))
+            case (
+                ast.FunctionDef() | ast.AsyncFunctionDef()
+            ) if self.bind_defs and _plain_definition(stmt):
+                return self.add(stmt, "bind", after, writes=(stmt.name,))
             case ast.Pass():
                 return self.add(stmt, "pass", after)
             case ast.Import() | ast.ImportFrom() if all(

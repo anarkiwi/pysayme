@@ -23,6 +23,27 @@ stops at its first observed change. Extra jobs can increase memory use and run
 fills that serial probing would have skipped. Use this option only when
 simultaneous runs can safely share the project and any external resources.
 
+## Estimating and limiting probe time
+
+After the first observation, PySayMe prints the test name, number of selected
+arrays and an estimate before the baseline rerun and changed runs. It uses
+the measured observation time, eligible fills, halves, rounding checks and
+`--probe-jobs` concurrency. Early decisions can shorten the run. Worker
+regrouping retries and contention can lengthen it.
+
+Use `--probe-budget SECONDS` to limit the total time spent on isolated runs.
+
+```sh
+pysayme churn collect --backend probes --probe-budget 60 --facts probes.jsonl -- tests
+```
+
+The clock includes the first observation and runs only during probes.
+Each pytest worker has its own budget for the session. Parallel replays
+share that worker's deadline. At expiry PySayMe stops outstanding replays,
+keeps completed arrays and records `budget` skips for unfinished arrays
+and unprobed tests. Cleanup may take additional time. Ordinary tests still
+run. The default has no cumulative limit.
+
 ## Selecting the child
 
 On macOS, PySayMe starts a fresh interpreter for each replay. Linux can fork

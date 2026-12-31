@@ -1,6 +1,9 @@
 """Argument definitions for memory measurement and reporting commands."""
 
-from . import arrays, gil, policy, probes, pyspy, reached, retention
+import math
+import sys
+
+from . import arrays, gil, policy, probe_time, probes, pyspy, reached, retention
 
 FOCUS_TIMEOUT = 30 * 60
 
@@ -123,6 +126,12 @@ def _churn(sub, backends):
         "behind it, by line",
     )
     g.add_argument(
+        "--probe-budget",
+        type=float,
+        metavar="SECONDS",
+        help="limit time in isolated replays per pytest worker (default unlimited)",
+    )
+    g.add_argument(
         "--probe-jobs",
         type=int,
         metavar="N",
@@ -192,6 +201,13 @@ def _runners(sub):
     k.add_argument("--config", default="pyproject.toml", help="pyproject.toml to read")
     k.set_defaults(introspect=None, roots=None)
     _ranking(k)
+    k.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        metavar="N",
+        help="repeat the survey N times to report a range of resident peak gaps",
+    )
     k.add_argument(
         "--facts", help="keep the facts file here (pysayme churn report reads it)"
     )
@@ -264,3 +280,32 @@ def arguments(sub, backends):
         default=policy.MEMORY_MIN_BYTES,
         help="minimum growth after the first call",
     )
+
+
+def probe_options(a):
+    """Validate replay options before replacing any facts."""
+    budget = a.probe_budget
+    requested = a.void_only or a.probe_jobs is not None or budget is not None
+    invalid_time = budget is not None and (not math.isfinite(budget) or budget <= 0)
+    if (
+        invalid_time
+        or (a.probe_jobs is not None and a.probe_jobs < 1)
+        or (requested and a.backend != "probes")
+    ):
+        print(
+            "pysayme: --void-only, --probe-jobs and --probe-budget require "
+            "--backend probes. The job count and seconds must be positive and finite.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def probe_environment(a, env):
+    """Pass replay limits to pytest and its workers."""
+    if a.probe_jobs is not None:
+        env[probes.JOBS] = str(a.probe_jobs)
+    if a.void_only:
+        env[probes.VOID_ONLY] = "1"
+    if getattr(a, "probe_budget", None) is not None:
+        env[probe_time.BUDGET] = str(a.probe_budget)

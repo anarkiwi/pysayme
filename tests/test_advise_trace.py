@@ -196,17 +196,19 @@ def test_non_unique_or_conditional_counts_are_not_trips(tmp_path, body):
     assert all(r["trip"] == advise.UNKNOWN_TRIP for r in measured)
 
 
-def test_single_invocation_reaching_guarded_loop(tmp_path):
-    static, measured = _measured(
-        tmp_path,
-        """
-    if not xs:
-        return
-    for x in xs:
-        work(x)
-""",
-        invocations=1,
-    )
+@pytest.mark.parametrize(
+    "body, invocations",
+    [
+        ("    if not xs: return\n    for x in xs: work(x)", 1),
+        (
+            "    for x in xs:\n        def helper(n=x): return work(n)\n        work(x)",
+            40,
+        ),
+    ],
+    ids=["early-return", "nested-definition"],
+)
+def test_short_loop_with_unconditional_call(tmp_path, body, invocations):
+    static, measured = _measured(tmp_path, body, invocations)
     assert static[0]["findings"][0]["kind"] == "PARALLEL"
     assert measured[0]["trip"] == 4
     assert measured[0]["reason"] == "below minimum trip count"
@@ -230,3 +232,16 @@ def test_nested_while_condition_cannot_count_outer_iterations(
     outer, inner = measured
     assert outer["trip"] == expected
     assert inner["trip"] == advise.UNKNOWN_TRIP
+
+
+def test_nested_defaults_can_share_the_counted_call(tmp_path):
+    _, measured = _measured(
+        tmp_path,
+        """
+    for x in xs:
+        def helper(n=work(x)):
+            return n
+        work(x)
+""",
+    )
+    assert measured[0]["trip"] == advise.UNKNOWN_TRIP

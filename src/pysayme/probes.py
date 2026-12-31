@@ -33,7 +33,6 @@ import hashlib
 import io
 import json
 import os
-import select
 import signal
 import stat
 import subprocess
@@ -53,7 +52,7 @@ import numpy as np
 import pytest
 from _pytest.runner import runtestprotocol
 
-from . import arraylike, churn, naming, policy, recovery, trace
+from . import arraylike, churn, naming, policy, probe_time, recovery, trace
 from .arraylike import isa
 from .arrays import arguments, returned
 
@@ -67,8 +66,6 @@ MIN_BYTES = policy.PROBES_MIN_BYTES
 #: Arrays probed in one test (the largest first), and tests each array is probed in.
 PER_TEST = 6
 PER_FUNC = 2
-#: Seconds a probe run may take.
-TIMEOUT = 120
 #: Members of a container, and levels of fields, digested.
 MEMBERS = 256
 DEPTH = 3
@@ -89,7 +86,7 @@ def header(floor: int = MIN_BYTES, void_only=False) -> dict:
         "per_test": PER_TEST,
         "per_func": PER_FUNC,
         "axes": 0 if void_only else AXES,
-        "timeout": TIMEOUT,
+        "timeout": probe_time.TIMEOUT,
     }
     return churn.run_header(
         BACKEND, floor, caps, exact, metrics,
@@ -591,7 +588,7 @@ class Replay:  # pylint: disable=too-few-public-methods
         return True
 
 
-def _fresh(item, target, min_bytes, directory):
+def _fresh(item, target, min_bytes, directory, deadline=None):
     config = item.config
     root = config.rootpath
     output = Path(directory, "run.json")
@@ -624,12 +621,15 @@ def _fresh(item, target, min_bytes, directory):
     ]
     if config.inipath:
         command.extend(["-c", str(config.inipath)])
+    timeout = probe_time.TIMEOUT
+    if deadline is not None:
+        timeout = min(timeout, max(0, deadline - time.monotonic()))
     try:
         subprocess.run(
             command,
             cwd=config.invocation_params.dir,
             env=env,
-            timeout=TIMEOUT,
+            timeout=timeout,
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -639,7 +639,7 @@ def _fresh(item, target, min_bytes, directory):
         return None
 
 
-def _fork(item, target, min_bytes, directory):
+def _fork(item, target, min_bytes, directory, deadline=None):
     sys.stdout.flush()
     sys.stderr.flush()
     out, write = os.pipe()
@@ -648,7 +648,7 @@ def _fork(item, target, min_bytes, directory):
         code = 0
         try:
             os.close(out)
-            signal.alarm(TIMEOUT)
+            signal.alarm(probe_time.TIMEOUT)
             single_threaded()
             with os.fdopen(write, "wb") as stream:
                 stream.write(_observe(item, target, min_bytes, item, directory))
@@ -657,29 +657,18 @@ def _fork(item, target, min_bytes, directory):
         finally:
             os._exit(code)
     os.close(write)
-    chunks, deadline = [], time.monotonic() + TIMEOUT + 5
-    while True:
-        ready, _, _ = select.select(
-            [out], [], [], max(0.0, deadline - time.monotonic())
-        )
-        if not ready:
-            os.kill(pid, signal.SIGKILL)
-            break
-        chunk = os.read(out, 1 << 20)
-        if not chunk:
-            break
-        chunks.append(chunk)
-    os.close(out)
-    _, status = os.waitpid(pid, 0)
-    return b"".join(chunks) if status == 0 else None
+    return probe_time.receive(out, pid, deadline)
 
 
-def run(item, target=None, min_bytes=MIN_BYTES, *, fresh=False):
+def run(item, target=None, min_bytes=MIN_BYTES, *, fresh=False, budget=None):
     """Observe one isolated run of a test, returning None if it died."""
     execute = _fresh if fresh or not _can_fork() else _fork
     with tempfile.TemporaryDirectory() as directory:
         Path(directory, "work").mkdir()
-        payload = execute(item, target, min_bytes, Path(directory))
+        options = {"deadline": budget.deadline} if budget and budget.deadline else {}
+        payload = execute(item, target, min_bytes, Path(directory), **options)
+    if not payload and budget and budget.expired():
+        raise _Inconclusive("budget")
     if not payload:
         return None
     try:
@@ -773,6 +762,7 @@ class Prober:
         *,
         void_only=False,
         jobs=1,
+        budget=None,
     ):
         self.void_only = void_only
         self.min_bytes = min_bytes
@@ -780,9 +770,12 @@ class Prober:
         self.counts: dict = defaultdict(int)
         self.rows: list = []
         self.jobs = jobs
-        self.run = partial(run, fresh=True) if jobs > 1 else run
+        self.budget = probe_time.Budget(budget)
+        self.run = partial(run, fresh=jobs > 1, budget=self.budget)
 
     def _run(self, item, target=None):
+        if self.budget.expired():
+            raise _Inconclusive("budget")
         result = self.run(item, target, self.min_bytes)
         if result is None:
             raise _Died()
@@ -825,10 +818,13 @@ class Prober:
 
     def probe(self, item) -> None:
         """Probe `item`: one record per array probed, or one that says why none was."""
+        self.budget.begin()
         try:
             self._probe(item)
         except _Inconclusive as exc:
             self.rows.append(exc.record(item))
+        finally:
+            self.budget.finish()
 
     def _baseline(self, item, base):
         for _ in range(2):
@@ -862,6 +858,7 @@ class Prober:
         )[: self.per_test]
         if not chosen:
             return
+        self.budget.estimate(item, chosen, self.jobs, self.void_only, len(FILLS), AXES)
         left_out = self._baseline(item, base)
         rows = []
         completed = []
@@ -936,6 +933,7 @@ class Plugin:
             min_bytes,
             void_only=os.environ.get(VOID_ONLY) == "1",
             jobs=int(os.environ.get(JOBS, "1")),
+            budget=float(os.environ.get(probe_time.BUDGET, "0")) or None,
         )
         self.count = 0
 

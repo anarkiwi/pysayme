@@ -468,7 +468,8 @@ loop, PySayMe divides its caller-specific count by the enclosing function's
 invocation count. This gives mean iterations per call. Short measured loops
 below `--min-trip` skip pool advice. For a single invocation, a call in the
 loop body also establishes that execution passed an earlier guard. Calls
-inside nested loops cannot establish the outer count. Ambiguous sites,
+inside nested loops cannot establish the outer count. A plain nested function
+definition binds its name without executing its body in the loop. Ambiguous sites,
 conditional calls and conflicting counts keep the static estimate.
 
 A function can also get advice without any loop. These scores use the
@@ -480,13 +481,21 @@ measured seconds directly, with unit gain and no loop weighting.
   alongside your project, including those in a Git-ignored environment.
   Relative profile paths use the config directory. Including a dependency
   preserves masked-array and sliced-result findings in its callers.
+  NumPy and Numba are excluded from automatic inclusion suggestions.
 - `MASKED_ARRAY` identifies a majority spent in direct NumPy masked-array
   or `nan*` calls. Check NaN handling and masks before sharing a validity mask.
-- `SLICED_RESULT` identifies a timed external call with a single sliced use,
-  either directly or through one local assignment. Reading array metadata
-  such as `.shape` to locate a strip is allowed. Check the slice against
-  the actual dimensions. Profiles record neither output shapes nor how
-  much work a smaller output would save.
+- `SLICED_RESULT` checks an external result used through a slice or
+  multidimensional index, directly or through one local assignment. It
+  follows the value into one same-file crop helper. Reading `.shape` to
+  locate a strip is allowed. A bare integer index can select a tuple field,
+  so it is skipped. The minimum cumulative time is 9 ms, the time equivalent
+  of the default score floor. When several sites call the same function, the
+  report gives their combined time and the number of cropped sites. Check
+  the dimensions and individual costs before changing the computation.
+
+Specific findings rank ahead of `DEPENDENCY` and `ALLOCATION`. An inclusive
+allocation entry is hidden when a chain of project calls leads to another
+visible finding and each call takes more than half its caller's time.
 
 To see heap traffic next to time, collect Memray facts for the same workload.
 

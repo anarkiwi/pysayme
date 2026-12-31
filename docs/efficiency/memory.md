@@ -197,6 +197,13 @@ pysayme churn gate a.jsonl b.jsonl                # exit 1 on a regression
   for the snapshot limits and how a pause for Numba compilation affects the comparison.
   Peak reports use B, KiB and MiB. Other sections formatted by `churn.mb` use decimal
   kB (1,000 bytes) and MB (1,000,000 bytes). Saved facts keep sizes in bytes.
+  To measure variation, use `pysayme peak --repeat 4 -- tests`. Each survey
+  runs the tests in a fresh process. The first sets the ranking and focus
+  target. Additional surveys provide a range of observed peak gaps without
+  multiplying focus reruns. The gap is zero when a different function wins.
+  A survey is comparable when the winning worker also saw the target function
+  in the original test and a second eligible function. Saved facts retain
+  these measurements for `churn report` in separate `resident_survey` records.
   `--focus-all` reruns every listed test call. `--no-focus` skips reruns. `--floor` adds, for each
   ranked function, whether it would lower through XLA
   ([The XLA coverage check](#the-xla-coverage-check-peak---floor)).
@@ -916,6 +923,11 @@ For Memray, only functions and tests measured in both runs can fail the gate.
 A new helper, renamed function or rewritten line stays visible in `churn diff`.
 If a change adds work, the gate can still catch growth in a shared caller or test.
 Keep test IDs stable so there is a baseline to compare.
+
+When a test peak fails the gate, check for overlapping allocations in
+worker threads. A baseline with zero observed spread can still miss an
+overlap. Increase `churn collect --repeat N` on both revisions and compare
+the new facts. The gate judges saved measurements and never reruns tests.
 
 Allocation sites help explain failures. Python can charge an arena mapping to
 different import lines across runs, moving both `mapped` and `outlived` bytes.

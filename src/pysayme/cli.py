@@ -26,6 +26,7 @@ from . import (
     focus_timeout,
     gate,
     gil,
+    hotspots,
     interpreter,
     memory_args,
     notes,
@@ -124,7 +125,10 @@ def parser():
     _common(d)
     d.add_argument("--top", type=int, default=20, help="items to show (0: all)")
     d.add_argument(
-        "--min-score", type=float, default=10.0, help="decibel-style score floor"
+        "--min-score",
+        type=float,
+        default=hotspots.DEFAULT_MIN_SCORE,
+        help="decibel-style score floor",
     )
     d.add_argument("--kind", nargs="+", help="only these kinds, e.g. PARALLEL JIT")
     d.add_argument(
@@ -255,11 +259,10 @@ def _peak(a):
     rules = _policy(a)
     with tempfile.TemporaryDirectory() as tmp:
         survey = a.facts or os.path.join(tmp, "survey.jsonl")
-        if a.facts and os.path.exists(a.facts):
-            os.remove(a.facts)  # the facts of this run only
         env = _env(peak, survey, rules.min_bytes)
-        _pytest(peak.__name__, a.pytest_args, {**env, pipeline.ENV: "1"})
-        facts = churn.load(survey)
+        facts = pipeline.collect(_pytest, peak, a, env, tmp)
+        if facts is None:
+            return 2
         rows, target = pipeline.plan(facts, rules)
         flags = _flags(a.pytest_args)
         listed = {row["func"] for row in rows}
@@ -425,10 +428,8 @@ def _backend(a, path):
     if floor is not None and a.min_bytes is not None:
         floor = a.min_bytes
     env = _env(module, os.path.abspath(path), floor)
-    if module is probes and a.probe_jobs is not None:
-        env[probes.JOBS] = str(a.probe_jobs)
-    if module is probes and a.void_only:
-        env[probes.VOID_ONLY] = "1"
+    if module is probes:
+        memory_args.probe_environment(a, env)
     if a.no_children:
         env[workers.FOLLOW] = "0"
     if module is gil:
@@ -504,14 +505,7 @@ def _churn_collect(a):
     """``pysayme churn collect``: run the tests with a backend writing facts; with
     ``--repeat N``, N times, keeping the first run's facts and the spread of every measure
     over all N (`churn.noise`)."""
-    if (a.probe_jobs is not None and a.probe_jobs < 1) or (
-        (a.void_only or a.probe_jobs is not None) and a.backend != "probes"
-    ):
-        print(
-            "pysayme: --void-only and --probe-jobs require --backend probes. "
-            "The job count must be positive.",
-            file=sys.stderr,
-        )
+    if not memory_args.probe_options(a):
         return 2
     python = _interpreter(a)
     if python is None:
@@ -715,6 +709,13 @@ def _show_regressions(rows, found):
                 f"    related {site['key']} {site['metric']} "
                 f"({change}{shown(site['metric'], site['delta'])} across tests)"
             )
+    if any(r["metric"] == "peak" and r["key"].startswith("test ") for r in found):
+        print(
+            "pysayme: for threaded tests, overlapping allocations can vary even with zero "
+            "observed noise. Recollect both revisions with more churn collect --repeat runs "
+            "before treating a peak increase as reproducible.",
+            file=sys.stderr,
+        )
     known = any(r["noise"] is not None for r in rows)
     new = sum(r["a"] is None for r in rows)
     print(
