@@ -11,10 +11,13 @@ projects.
 ## Grouping copies in a monorepo
 
 Run `pysayme check --group` to rank connected groups of visible copy pairs
-by estimated repeated lines. Only pairs with identical normalized shingle
-sets (score 1 before rounding) connect groups and contribute to line totals.
-The report lists lower-scoring pairs separately as weak links, with their
-scores. Use `--all` to include allowlisted pairs. The gate still judges
+by estimated repeated lines. By default, only pairs with identical normalized
+shingle sets (score 1 before rounding) connect groups and contribute to line
+totals. Use `pysayme check --group-threshold 0.9` to include near-identical
+copies. This enables grouping and connects pairs at or above the chosen
+score, between 0 and 1. The threshold applies only to pairs already reported
+by the matcher. The report lists lower-scoring pairs separately as weak links.
+Use `--all` to include allowlisted pairs. The gate still judges
 individual pairs and uses the same allowlist keys.
 Inlined functions, constants and other findings keep their individual lines.
 

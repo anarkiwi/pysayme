@@ -1,6 +1,7 @@
 """Direct cProfile edges and evidence for advice beyond loops."""
 
 import ast
+import heapq
 import math
 import os
 import pstats
@@ -11,7 +12,7 @@ from typing import NamedTuple
 
 from . import churn, dataflow
 from .passes import analysis
-from .vecexpr import SCALARS, _assigned_name, _text
+from .vecexpr import SCALARS, _assigned_name, _dotted, _text
 
 DEFAULT_MIN_SCORE = 10.0
 MIN_SLICE_SECONDS = (10 ** (DEFAULT_MIN_SCORE / 10) - 1) / 1000
@@ -50,10 +51,12 @@ class Profile:
         self.rows = []
         self._names = defaultdict(list)
         self._out = defaultdict(dict)
+        self._outside = set()
         self.volumes = {}
         self.sources = {}
         self.sites = {}
         self.included = set()
+        self._included_files = set()
         self.locations = {}
         for key, (_, calls, own, total, callers) in stats.items():
             row = (*key, total, own, calls)
@@ -119,6 +122,7 @@ class Profile:
                     seen.add(child)
                     pending.append(child)
         reached = {self.locations[key] for key in seen if key in self.locations}
+        self._outside = set(self.locations.values()) - reached
         return [
             (
                 item
@@ -129,6 +133,47 @@ class Profile:
             )
             for item in items
         ]
+
+    def time_report(self, top, cfg):
+        """Rank direct costs independently of the availability of refactoring advice."""
+        costs = defaultdict(Counter)
+        boundary = Counter()
+        for path, line, name, _, own, _ in self.rows:
+            key = path, line, name
+            location = self.locations.get(key)
+            if not location or name == "<module>" or not cfg.includes(*location):
+                continue
+            parts = costs[location]
+            parts["self"] += own
+            for callee, (_, seconds) in self._out.get(key, {}).items():
+                if target := self.locations.get(callee):
+                    if (
+                        target[0] in self._included_files
+                        and location[0] not in self._included_files
+                    ):
+                        boundary[location, target] += seconds
+                    continue
+                if callee[0] == "~":
+                    parts[callee[2]] += seconds
+                else:
+                    parts[f"{Path(callee[0]).name}:{callee[2]}"] += seconds
+        rows = ((parts.total(), loc) for loc, parts in costs.items())
+        for rank, (seconds, loc) in enumerate(heapq.nlargest(min(top or 5, 5), rows)):
+            if not rank:
+                yield "Where the time goes (self + direct built-ins and unscanned calls)"
+            label, amount = max(costs[loc].items(), key=lambda pair: pair[1])
+            note = (
+                " (no profiled path from selected entry points)"
+                if loc in self._outside
+                else ""
+            )
+            yield f"  {seconds:.3g}s  {loc[0]} {loc[1]}  (largest: {amount:.3g}s {label}){note}"
+
+        for (caller, target), seconds in boundary.most_common(1):
+            yield (
+                f"  Largest included call (inclusive): {seconds:.3g}s  "
+                f"{caller[0]} {caller[1]} -> {target[0]} {target[1]}"
+            )
 
     def collapse(self, items):
         """Hide inclusive wrapper allocations only when a deeper finding is visible."""
@@ -175,7 +220,9 @@ class Profile:
             if path.is_file():
                 matched = True
                 if path not in seen:
-                    files.append((path, os.path.relpath(path, cfg.base), ""))
+                    rel = os.path.relpath(path, cfg.base)
+                    self._included_files.add(rel)
+                    files.append((path, rel, ""))
         if not matched:
             raise ValueError(f"no profiled Python sources under {root}")
         self.included.add(root)
@@ -218,14 +265,19 @@ class _Edge(NamedTuple):
     seconds: float
 
 
+def _call_name(name):
+    if name.startswith("<method '"):
+        return name.split("'")[1]
+    if name.startswith("<built-in "):
+        return name.rstrip(">").split()[-1].split(".")[-1]
+    return name
+
+
 def _edge_counts(scope, edges):
     """Map the root read of an unambiguous direct call to its measured edge."""
     counts, sites = defaultdict(list), defaultdict(list)
     for (_, _, name), (calls, seconds) in edges.items():
-        if name.startswith("<method '"):
-            name = name.split("'")[1]
-        elif name.startswith("<built-in "):
-            name = name.rstrip(">").split()[-1].split(".")[-1]
+        name = _call_name(name)
         counts[name].append(_Edge(name, calls, seconds))
     direct = {n.func for n in scope.nodes() if isinstance(n, ast.Call)}
     for node in scope.nodes():
@@ -545,7 +597,7 @@ def _rebound_crop(name, scope, parents, start=None):
 
 def result_helpers(scopes):
     """Cropped or reduced arguments of same-file helpers by position and name."""
-    helpers = {}
+    helpers = defaultdict(dict)
     definitions = Counter(qual for qual, _, _ in scopes)
     for qual, fn, scope in scopes:
         if (
@@ -558,6 +610,8 @@ def result_helpers(scopes):
             isinstance(n, ast.Subscript)
             or isinstance(n, ast.Attribute)
             and n.attr in _REDUCTIONS
+            or isinstance(n, ast.Name)
+            and scope.res(n).split(".")[-1] in _REDUCTIONS
             for n in scope.nodes()
         ):
             continue
@@ -611,6 +665,8 @@ def _helper_result(value, parents, helpers, scope, qual):
     ):
         name = f"{qual.rpartition('.')[0]}.{func.attr}"
         offset = 1
+    elif (name := _dotted(func)) and not scope.binds[name.partition(".")[0]]:
+        offset = 0
     else:
         return None
     if isinstance(arg, ast.keyword):
@@ -619,7 +675,7 @@ def _helper_result(value, parents, helpers, scope, qual):
         key = call.args.index(value) + offset
     else:
         return None
-    return helpers.get(name, {}).get(key)
+    return helpers[name].get(key)
 
 
 def _window(call, parents, uses, helpers, scope, qual):
@@ -690,7 +746,9 @@ def _results(fn, scope, helpers, qual, external):
             if len(sites) > 1:
                 detail += f" across {len(sites)} call sites ({len(group)} {use})"
             kind, label, action = _PARTIAL_RESULTS[use]
-            detail += f", {label} {_text(result)} at line {result.lineno}"
+            path = getattr(helpers, "sources", {}).get(result)
+            where = f"{path}:{result.lineno}" if path else f"line {result.lineno}"
+            detail += f", {label} {_text(result)} at {where}"
             yield call, kind, seconds, detail, action
 
 
@@ -710,6 +768,7 @@ class Evidence:  # pylint: disable=too-few-public-methods
         self.external = defaultdict(list)
         self.deps = Counter()
         self.masked = 0.0
+        self.calls_cost = Counter()
         roots = [Path(os.path.abspath(cfg.base / root)) for root in cfg.roots]
         for (path, _, name), (count, seconds) in edges.items():
             dep = (
@@ -717,8 +776,12 @@ class Evidence:  # pylint: disable=too-few-public-methods
                 if path.endswith(".py")
                 else None
             )
+            if seconds and (path == "~" or path.endswith(".py")):
+                origin = dep or Path("native" if path == "~" else "project")
+                self.external[_call_name(name)].append((origin, seconds, count))
+            if path == "~" or (dep and dep.name == "numpy"):
+                self.calls_cost[name] += seconds
             if dep and seconds:
-                self.external[name].append((dep, seconds, count))
                 self.deps[dep] += seconds
                 if "/numpy/ma/" in "/" + path or (
                     "numpy" in Path(path).parts and name.startswith("nan")
@@ -778,7 +841,21 @@ class Evidence:  # pylint: disable=too-few-public-methods
                     "try plain arrays with one reusable validity mask and check missing values",
                 )
             )
-        if self.external:
+        elif self.calls_cost.total() > self.total / 2:
+            ((label, amount),) = self.calls_cost.most_common(1)
+            items.append(
+                self._item(
+                    fn,
+                    "CALL_COST",
+                    self.calls_cost.total(),
+                    f"built-ins, extensions and NumPy (largest: {label}, {amount:.3g}s)",
+                    "check for repeated inputs or opportunities to batch calls",
+                )
+            )
+        if any(
+            len(matches) == 1 and matches[0][1] >= MIN_SLICE_SECONDS
+            for matches in self.external.values()
+        ):
             for result in _results(fn, scope, helpers, self.qual, self.external):
                 items.append(
                     self._item(*result, duration=getattr(profile, "duration", 0))
