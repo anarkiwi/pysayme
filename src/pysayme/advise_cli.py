@@ -1,8 +1,9 @@
 """Command-line interface to measured and static refactoring advice."""
 
 import sys
+from heapq import nsmallest
 
-from . import advise, hotspots, reached, sources
+from . import advise, hotspots, reached, sources, trace
 from .config import load_config
 
 
@@ -55,6 +56,40 @@ def arguments(d):
     )
 
 
+class _Workload(advise.Profile):
+    """Track the project definitions matched during the normal advice scan."""
+
+    def __init__(self, paths, files, cfg):
+        super().__init__(*paths)
+        self.project_files = {rel for _, rel, _ in files}
+        self.cfg = cfg
+        self.scanned = 0
+        self.unseen = []
+
+    def observe(self, rel, qual, fn, measured):
+        if rel in self.project_files and self.cfg.includes(rel, qual):
+            self.scanned += 1
+            if measured is None:
+                span = fn.end_lineno - fn.lineno + 1
+                self.unseen.append((-span, rel, fn.lineno, qual))
+
+    def coverage(self, top):
+        seen = self.scanned - len(self.unseen)
+        print(
+            f"pysayme: workload coverage {seen}/{self.scanned} project functions observed",
+            file=sys.stderr,
+        )
+        if self.unseen:
+            print("Largest project functions missing from the profile", file=sys.stderr)
+            for size, path, line, name in nsmallest(
+                top or len(self.unseen), self.unseen
+            ):
+                print(
+                    f"  {trace.plural(-size, 'line')}  {path}:{line} {name}",
+                    file=sys.stderr,
+                )
+
+
 def _profile(a, files, cfg):
     if a.per_kind is not None and a.per_kind < 0:
         raise ValueError("--per-kind must be nonnegative")
@@ -65,7 +100,7 @@ def _profile(a, files, cfg):
             )
         return None
     try:
-        prof = advise.Profile(*a.profile)
+        prof = _Workload(a.profile, files, cfg)
     except (OSError, EOFError, TypeError, ValueError) as err:
         raise ValueError(f"cannot read profile {a.profile}: {err}") from err
     for root in a.include_dependency:
@@ -102,10 +137,15 @@ def run(a):
         except ValueError as err:
             print(f"pysayme: {err}", file=sys.stderr)
             return 2
+    if prof:
+        prof.coverage(a.top)
+        if not a.kind:
+            for line in prof.time_report(a.top, cfg):
+                print(line)
     if found:
         basis = (
             "measured function times with estimated loop shares. "
-            "Specific findings rank before DEPENDENCY and ALLOCATION, "
+            "Specific findings rank before DEPENDENCY, ALLOCATION and CALL_COST, "
             "then by score within each group"
             if prof
             else "static estimates only. Use --profile with cProfile data to rank by function time"

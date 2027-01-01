@@ -13,6 +13,8 @@ PAIRWISE    all-pairs loops over one collection: O(n^2)
 LIST_HEAD   ``pop(0)`` / ``insert(0, ...)`` in a loop: use a deque
 STRCAT      ``s += ...`` on a string in a loop: use ``"".join``
 REPEATED    a scan or sort of a loop-invariant collection on every iteration
+ARRAY_RESCAN repeated whole-array reductions, including rectangular updates
+MORPHOLOGY  dilation or erosion with a large nonrectangular kernel
 GIL_THREADS a thread pool runs pure-Python loops, which the GIL runs one at a time
 NOGIL_MISSING  a numba function without ``nogil=True`` submitted to a thread pool
 
@@ -32,7 +34,7 @@ import ast
 import math
 from collections import Counter, defaultdict
 
-from . import callfacts, hotspots, vectorize
+from . import array_work, callfacts, hotspots, result_index, vectorize
 from .controlflow import FlowScope
 from .extract import COMMUTATIVE, DEFS, SCOPES, parse_source
 from .hotspots import Advice, Profile
@@ -104,6 +106,7 @@ MULT = {  # how much of a loop's cost a refactor of this kind could remove
     "VECTORIZE": 3.0, "PARALLEL": 1.0, "CONCURRENT": 1.0, "JIT": 2.0, "SERIAL": 0.3,
     "MEMBERSHIP": 4.0, "PAIRWISE": 4.0, "LIST_HEAD": 2.0, "STRCAT": 1.0, "REPEATED": 2.0,
     "GIL_THREADS": 1.0, "NOGIL_MISSING": 1.0,
+    "ARRAY_RESCAN": 1.0, "MORPHOLOGY": 1.0,
 }  # fmt: skip
 #: Kinds whose refactor also saves the callees' time, so they score on cumulative time.
 CUMULATIVE_KINDS = frozenset(
@@ -534,7 +537,7 @@ class _Advisor:
     def _function_cost(self):
         return max(self.block_cost(self.sc.body), 1.0)
 
-    def add(self, node, kind, cost, why, action=None, source=None):
+    def add(self, node, kind, cost, why, action=None, source=None, edge=None):
         score = 10 * math.log10(1 + cost * MULT[kind] / 1000)
         if self.ctx["profile"] is not None:
             if self.measured is None:
@@ -542,6 +545,9 @@ class _Advisor:
                     return
                 score = 0.0  # no measurement: below everything measured
                 why += "; not seen running in the profile"
+            elif edge:
+                score = 10 * math.log10(1 + edge.seconds * 1000)
+                why += f"; measured {edge.seconds:.3g}s over {edge.calls} calls to {edge.name}"
             else:
                 total, own, calls = self.measured
                 seconds = total if kind in CUMULATIVE_KINDS else own
@@ -699,6 +705,35 @@ class _Advisor:
         return True
 
     # -- algorithmic patterns -----------------------------------------------------
+    @analysis
+    def _direct_edges(self):
+        return hotspots._edge_counts(self.sc, self.ctx["edges"])
+
+    def _array_work(self, node, chain, stored, trip):
+        root = node.func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        edge = self._direct_edges().get(root) if self.measured else None
+        if self.sc.res(node.func) in {"cv2.dilate", "cv2.erode"}:
+            if result := array_work.morphology(
+                self.sc, node, self.ctx["min_trip"], edge
+            ):
+                area, why, action = result
+                self.add(
+                    node, "MORPHOLOGY", trip * area * ARRAY_TRIP, why, action, edge=edge
+                )
+        elif chain and trip >= self.ctx["min_trip"]:
+            if result := array_work.rescan(self.sc, node, chain[-1], stored):
+                why, action = result
+                self.add(
+                    node,
+                    "ARRAY_RESCAN",
+                    trip * ARRAY_TRIP,
+                    f"{why}, ~{trip:g} iterations",
+                    action,
+                    edge=edge,
+                )
+
     def algorithmic(self, s, chain):
         chain_trip = math.prod(self.trip(c) for c in chain)
         seen = set()
@@ -713,6 +748,8 @@ class _Advisor:
             if isinstance(part, (ast.stmt, ast.ExceptHandler)):
                 continue
             for node, trip, bound in self._expressions(part, chain_trip):
+                if isinstance(node, ast.Call) and bound is None:
+                    self._array_work(node, chain, stored, trip)
                 if trip < self.ctx["min_trip"] or (not chain and bound is None):
                     continue
                 self.pattern(node, s, stored, trip, seen, bound or ())
@@ -1120,7 +1157,14 @@ def _libs(texts):
 
 
 def scan(
-    source, rel, cfg, libs=(), serial_cost=50_000, profile=None, keep_unprofiled=False
+    source,
+    rel,
+    cfg,
+    libs=(),
+    serial_cost=50_000,
+    profile=None,
+    keep_unprofiled=False,
+    index=None,
 ):
     """Advice for one file's `source`."""
     try:
@@ -1137,6 +1181,7 @@ def scan(
         serial_cost,
         profile,
         keep_unprofiled,
+        index,
     )
 
 
@@ -1150,6 +1195,7 @@ def trace_loops(
     serial_cost=50_000,
     profile: Profile | None = None,
     keep_unprofiled=False,
+    index=None,
 ):
     """Return unranked advice and optionally record decisions keyed by loop node."""
     defs, fns = function_index(tree)
@@ -1169,13 +1215,18 @@ def trace_loops(
         profile_path = (cfg.base / rel).resolve().as_posix()
     scopes = tuple(scopes)
     fields = _sequence_fields(tree, scopes)
-    helpers = hotspots.result_helpers(scopes) if profile else {}
+    if index:
+        helpers = index.helpers(rel, tree, scopes)
+    else:
+        helpers = hotspots.result_helpers(scopes) if profile else {}
     for qual, fn, sc in scopes:
         key = (profile_path, "<module>", 1, 1)
         if profile and fn is not None:
             first = min([d.lineno for d in fn.decorator_list] + [fn.lineno])
             key = (profile_path, fn.name, first, fn.lineno)
         measured = profile.find(*key) if profile else None
+        if fn is not None and hasattr(profile, "observe"):
+            profile.observe(rel, qual, fn, measured)
         ctx["edges"] = profile.edges(*key) if measured else {}
         items = _Advisor(sc, rel, qual, ctx, measured, fields.get(fn, ())).run()
         if measured and fn is not None:
@@ -1210,10 +1261,17 @@ def advise(
         profile.locations.clear()
     parsed = [(text, rel) for rel, text in vectorize.read_sources(files, cfg)]
     libs = _libs([text for text, _ in parsed])
+    index = result_index.ResultIndex(parsed, cfg) if profile else None
     found = []
     for text, rel in parsed:
         found += scan(
-            text, rel, cfg, libs, profile=profile, keep_unprofiled=keep_unprofiled
+            text,
+            rel,
+            cfg,
+            libs,
+            profile=profile,
+            keep_unprofiled=keep_unprofiled,
+            index=index,
         )
     duration = max(1, getattr(profile, "duration", 0))
     relative = 10 ** (min(min_score, hotspots.DEFAULT_MIN_SCORE) / 10) - 1
@@ -1238,7 +1296,7 @@ def advise(
     found.sort(
         key=lambda a: (
             a.path in auxiliary,
-            a.kind in {"DEPENDENCY", "ALLOCATION"},
+            a.kind in {"DEPENDENCY", "ALLOCATION", "CALL_COST"},
             -a.score,
             a.path,
             a.line,

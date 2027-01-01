@@ -120,7 +120,8 @@ def _projects(base):
 class Groups:
     """Collect copy edges before the gate selects visible allowlist keys."""
 
-    def __init__(self, base):
+    def __init__(self, base, threshold=1):
+        self.threshold = threshold
         self.project = _projects(base)
         self.files = {}
         self.copies = {}
@@ -177,11 +178,11 @@ class Groups:
         keys = self.copies.keys() & visible.keys()
         if not keys:
             return visible
-        exact = {key for key in keys if self.copies[key].score == 1}
+        strong = {key for key in keys if self.copies[key].score >= self.threshold}
         evidence = _importers(self.files, self.project)
-        if exact:
-            self._report_groups(exact, evidence)
-        if weak := keys - exact:
+        if strong:
+            self._report_groups(strong, evidence)
+        if weak := keys - strong:
             print(f"{trace.plural(len(weak), 'weak link')} outside copy groups")
             for key in sorted(weak):
                 match = self.copies[key]

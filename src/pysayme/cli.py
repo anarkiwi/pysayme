@@ -87,6 +87,12 @@ def parser():
         action="store_true",
         help="group copies by repeated lines and show module import evidence",
     )
+    c.add_argument(
+        "--group-threshold",
+        type=float,
+        metavar="SCORE",
+        help="enable --group and connect copy pairs scoring at least SCORE (0 to 1, default 1)",
+    )
     c.add_argument("--copy", type=float, help="Jaccard threshold for a copy")
     c.add_argument("--inlined", type=float, help="containment threshold for inlining")
     c.add_argument("--private", action="store_true", default=None)
@@ -828,7 +834,13 @@ def _failures(data):
 def _check(a, cfg):
     """``pysayme check``: the static gate, and with --trace or trace = true the
     traced run's; exit 1 if either fails, 2 if the traced run cannot be judged."""
-    groups = grouping.Groups(cfg.base) if a.group else None
+    groups = None
+    if a.group or a.group_threshold is not None:
+        threshold = 1 if a.group_threshold is None else a.group_threshold
+        if not 0 <= threshold <= 1:
+            print("pysayme: --group-threshold must be between 0 and 1", file=sys.stderr)
+            return 2
+        groups = grouping.Groups(cfg.base, threshold)
     result = gate.check(cfg, *gate.scan(cfg, groups))
     run = None
     if a.trace or cfg.trace:

@@ -393,6 +393,8 @@ separately.
 | `PAIRWISE` | a loop over the same collection as an enclosing one (`range(len(X))` and `range(i + 1, len(X))` count as `X`) | broadcasting, sort and sweep, a hash join, `scipy.spatial` |
 | `LIST_HEAD` | `pop(0)` or `insert(0, ...)` in a loop | `collections.deque` |
 | `STRCAT` | `s += ...` on a name assigned a string, in a loop | `"".join` |
+| `ARRAY_RESCAN` | full-array sums or nonzero counts inside a loop over the same input or a rectangular mask | for a fixed image, compute rectangle sums from four corners of a summed-area table |
+| `MORPHOLOGY` | OpenCV dilation or erosion with an ellipse, diamond, cross or scikit-image disk | combine horizontal runs for each kernel row, preserving the anchor and border rules |
 | `REPEATED` | `L.sort()`, or `sorted`, `max`, `min`, `sum` of a name the loop does not store | compute it once, outside the loop |
 | `GIL_THREADS` | a thread pool (`ThreadPoolExecutor`, `ThreadPool`, `multiprocessing.dummy`, `threading.Thread(target=)`, joblib `prefer="threads"`) runs a function of the same module that loops in Python and calls nothing known to release the GIL | a process pool, or the body in numpy or numba `@njit(nogil=True)` |
 | `NOGIL_MISSING` | a numba `@njit` or `@jit(nopython=True)` function without `nogil=True` is submitted to a thread pool | add `nogil=True` |
@@ -433,7 +435,15 @@ Cost is a static proxy:
 - a loop costs its trip count times its head and body; nested loops multiply, and a
   comprehension costs its element times its iterable's trip count.
 
-The algorithmic kinds cost the enclosing loops' trip counts times 100,
+`ARRAY_RESCAN` charges one array pass per iteration. `MORPHOLOGY`
+multiplies that by the footprint's bounding area, or the number of active
+pixels for a cross. The kernel must meet `--min-trip` in those units.
+Variable dimensions require a measured call. Both findings use the
+caller-specific time when a single matching call site is available.
+Check that the base image is stable and that the proposed rectangle
+arithmetic preserves the required precision.
+
+The other algorithmic kinds cost the enclosing loops' trip counts times 100,
 except that `MEMBERSHIP` uses the initial length of a nonempty list literal.
 With unknown length it charges one comparison per lookup. Each kind has a
 gain: how much of the cost a refactor could remove (`VECTORIZE` 3, `JIT` 2, `SERIAL` 0.3,
@@ -457,6 +467,14 @@ pysayme advise --profile out.prof
 Repeat `--profile` to combine runs from several projects. Times, call counts
 and caller edges are summed for matching definitions. Include all project
 roots in the scan and use distinct source paths for each project.
+
+Workload coverage on stderr shows how many scanned project functions the
+combined profiles observed. It lists missing functions by source span, largest
+first, even when they have no refactoring findings. `--top` limits this
+list separately from the ranked advice. Use `--top 0` to see all omissions.
+The count excludes module bodies, compiled definitions and files added by
+`--include-dependency`. A long function may be worth profiling even when
+its cost is unknown.
 
 Use `--entry-point src/app.py:main` or a unique qualified name such as
 `--entry-point Pipeline.run` to mark findings with no observed call path
@@ -498,6 +516,17 @@ the report gives the mean time for the costliest such call. Compare
 batched independent calls with serial execution and include process
 startup and data transfer in the comparison.
 
+Measured reports start with **Where the time goes**. This lists up to
+five functions by self time plus direct built-in and extension work and
+calls outside the scan. The largest component appears beside each total.
+Including a dependency moves its time to the scanned functions that
+perform the work. The largest call into an included dependency also
+appears with its inclusive time, even if many helpers share the work.
+Built-in and unscanned Python calls use
+inclusive times, so callbacks can overlap other rows.
+Use this list to locate costs even when there is no matching refactoring.
+A smaller `--top` also limits this list, and `--kind` hides it.
+
 A function can also get advice without any loop. These scores use the
 measured seconds directly, with unit gain and no loop weighting.
 
@@ -508,10 +537,14 @@ measured seconds directly, with unit gain and no loop weighting.
   Relative profile paths use the config directory. Including a dependency
   preserves masked-array and sliced-result findings in its callers.
   NumPy and Numba are excluded from automatic inclusion suggestions.
+- `CALL_COST` identifies functions spending more than half their cumulative
+  time in direct built-ins, extensions or NumPy calls. It names the largest
+  contributor. A majority spent in masked-array operations gets the more
+  specific finding below.
 - `MASKED_ARRAY` identifies a majority spent in direct NumPy masked-array
   or `nan*` calls. Check NaN handling and masks before sharing a validity mask.
-- `SLICED_RESULT` checks an external result used through a slice or
-  multidimensional index. It follows single-use local aliases and one same-file
+- `SLICED_RESULT` checks a timed result used through a slice or
+  multidimensional index. It follows single-use local aliases and one project
   helper through `np.asarray`, `np.asanyarray`, `np.rot90` and arithmetic with
   numeric literals. Reading `.shape` to locate a strip is allowed. An upper
   bound assigned once from `b.shape[1]` leaves the full width in `b[:, :n]`,
@@ -526,14 +559,16 @@ measured seconds directly, with unit gain and no loop weighting.
   report gives their combined time and the number of cropped sites. Check
   the dimensions and individual costs before changing the computation.
 
-- `REDUCED_RESULT` flags a timed external result used only for scalar
+- `REDUCED_RESULT` flags a timed result used only for scalar
   summaries such as minimum and maximum, including bounds found through
-  `np.nonzero`, `np.where` or `np.argwhere`. The same time floors as
+  `np.nonzero`, `np.where` or `np.argwhere`. It follows one direct
+  helper call, including module-level imports from another scanned file
+  when the helper resolves uniquely. The same time floors as
   `SLICED_RESULT` apply. A cProfile file records time and call counts.
   It has no array byte counts. Check the actual result size and whether
   the requested summary can be computed without the full transform.
 
-Specific findings rank ahead of `DEPENDENCY` and `ALLOCATION`. Scores
+Specific findings rank ahead of `DEPENDENCY`, `ALLOCATION` and `CALL_COST`. Scores
 order findings within each of those two groups. An inclusive
 allocation entry is hidden when a chain of project calls leads to another
 visible finding and each call takes more than half its caller's time.
