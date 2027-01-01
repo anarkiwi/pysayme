@@ -76,12 +76,12 @@ def test_empty_or_unknown(monkeypatch):
 
 @pytest.mark.parametrize("answer", ['{"x":"ok"}', '{"x":1,"x":2}', "[]", "{"])
 def test_invalid_protocol(monkeypatch, answer):
-    def run(command, **kwargs):
+    def run(command, data):
         assert command[0] == "docker"
-        assert kwargs["check"]
+        assert data == "module {\n\n}\n"
         return subprocess.CompletedProcess(command, 0, stdout=answer)
 
-    monkeypatch.setattr(affine_check.subprocess, "run", run)
+    monkeypatch.setattr(affine_check, "execute", run)
     with pytest.raises(ValueError):
         affine_check.check({}, "docker")
 

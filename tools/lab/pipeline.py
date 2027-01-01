@@ -2,8 +2,8 @@
 
 from hashlib import sha256
 import re
-import subprocess
-from time import perf_counter_ns
+
+from llvm_irbridge import execute, pass_pipeline, split_input
 
 from . import scalar
 
@@ -57,13 +57,7 @@ def command(executable, tool=None):
 
 
 def version(executable):
-    return subprocess.run(
-        [*command(executable), "--version"],
-        text=True,
-        stdout=subprocess.PIPE,
-        timeout=120,
-        check=True,
-    ).stdout.strip()
+    return execute([*command(executable), "--version"]).stdout.strip()
 
 
 def run(task, functions, passes, executable):
@@ -83,24 +77,15 @@ def _execute(functions, passes, executable):
         return {}, 0
     argv = command(executable)
     if passes:
-        argv.append(f"--pass-pipeline=builtin.module(func.func({','.join(passes)}))")
-    marker = "// -----"
-    start = perf_counter_ns()
-    result = subprocess.run(
-        [*argv, "--split-input-file"],
-        input=("\n" + marker + "\n").join(functions.values()) + "\n",
-        text=True,
-        check=True,
-        stdout=subprocess.PIPE,
-        timeout=120,
-    )
-    elapsed = perf_counter_ns() - start
+        inner = pass_pipeline(passes, "func.func")
+        argv.append(f"--pass-pipeline={pass_pipeline([inner])}")
+    modules, elapsed = split_input(argv, functions.values())
     outputs = {}
-    for text in result.stdout.split(marker):
+    for text in modules:
         symbols = re.findall(r"func\.func @(\w+)\(", text)
         if len(symbols) != 1 or symbols[0] in outputs:
             raise ValueError("invalid MLIR output")
-        outputs[symbols[0]] = text.strip()
+        outputs[symbols[0]] = text
     if outputs.keys() != functions.keys():
         raise ValueError("MLIR lost or added functions")
     return outputs, elapsed

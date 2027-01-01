@@ -1,7 +1,8 @@
 """Batch the evaluation models in a single upstream MLIR process."""
 
 import json
-import subprocess
+
+from llvm_irbridge import execute
 
 RESULTS = ("dependent", "independent", "unknown")
 
@@ -28,14 +29,7 @@ def check(models, oracle):
         if oracle == "docker"
         else [oracle]
     )
-    process = subprocess.run(
-        command,
-        input=module(models),
-        text=True,
-        stdout=subprocess.PIPE,
-        check=True,
-        timeout=120,
-    )
+    process = execute(command, module(models))
     result = json.loads(process.stdout, object_pairs_hook=_unique)
     if (
         not isinstance(result, dict)
