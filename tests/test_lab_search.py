@@ -142,3 +142,21 @@ def test_failed_holdout_does_not_select_passes(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "PASSES", {})
     with pytest.raises(ValueError, match="registry"):
         experiment.minimize(tmp_path, {})
+
+
+def test_function_pipeline(monkeypatch):
+    calls = []
+    functions = {"probe": "func.func @probe() { return }"}
+
+    def split(argv, modules):
+        calls.append(argv)
+        return list(modules), 7
+
+    monkeypatch.setattr(pipeline, "split_input", split)
+    steps = ["cse", "canonicalize", "cse"]
+    assert pipeline.run("scalar", functions, steps, "opt") == (functions, 7)
+    assert pipeline.verify(functions, "opt") == (functions, 7)
+    assert calls == [
+        ["opt", "--pass-pipeline=builtin.module(func.func(cse,canonicalize,cse))"],
+        ["opt"],
+    ]

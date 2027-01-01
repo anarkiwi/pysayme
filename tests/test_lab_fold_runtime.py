@@ -6,6 +6,7 @@ import os
 import subprocess
 
 import pytest
+from llvm_irbridge import MLIR
 
 from pysayme import Config, vectorize
 from tools.lab.fold import lower
@@ -91,7 +92,7 @@ def _run(command, source):
     ).stdout
 
 
-@pytest.mark.parametrize("passes", [[], ["--canonicalize"]])
+@pytest.mark.parametrize("passes", [(), ("canonicalize",)])
 @pytest.mark.parametrize(
     "function,xs,word",
     [
@@ -114,16 +115,10 @@ def test_fold_runtime(function, xs, word, passes):
     code, reason = lower(scope, next(iter(scope.iterations())), "probe")
     assert code, reason
     source = "\n".join([code, *_wrapper(xs, word)])
-    llvm = _run(
-        [
-            *pipeline.command(OPT),
-            *passes,
-            "--convert-scf-to-cf",
-            "--convert-to-llvm",
-            "--reconcile-unrealized-casts",
-        ],
-        source,
+    lowering = MLIR.module(
+        *passes, "convert-scf-to-cf", "convert-to-llvm", "reconcile-unrealized-casts"
     )
+    llvm = _run([*pipeline.command(OPT), *lowering.flags()], source)
     runner = pipeline.command(OPT, "mlir-cpu-runner-19")
     value = _run([*runner, "-e", "main", "-entry-point-result=i64"], llvm)
     assert int(value) == (function(xs) if word is None else function(xs, word))

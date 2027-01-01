@@ -724,11 +724,11 @@ wheels = [
 
 [[package]]
 name = "llvm-irbridge"
-version = "0.1.0"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/51/d5/6fa4e1c5d09a2d0acd3310e082057bd18a3a6554640c56519a48c1f920fb/llvm_irbridge-0.1.0.tar.gz", hash = "sha256:001ccb07e03c405e87fe09e21089bbc8c418765690317837776f5e2cc7951f9a", size = 20229, upload-time = "2027-01-01T01:03:02.716Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/30/f0/2b41f21821b6d677f8690ee0b8708ade92dc50865f808131e6f9c37cf578/llvm_irbridge-0.2.0.tar.gz", hash = "sha256:414b17360a6239c21156e324ef995c1e55f381d3ac9e2c413a7e0972e0cfce29", size = 23850, upload-time = "2027-01-01T02:19:14.873Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/26/86/b49c4c80a3921d58ab99df38736e10eef722aa0e1d5233ee370759947a9c/llvm_irbridge-0.1.0-py3-none-any.whl", hash = "sha256:826bd15ee258a7c4b08b165ce7ab369796c27a5a69fbf6bd103e4d9831af7546", size = 16847, upload-time = "2027-01-01T01:03:01.692Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/91/673bcd041e9eb36da4336952fc9f426a426358129497c1c71d3b74bc36f2/llvm_irbridge-0.2.0-py3-none-any.whl", hash = "sha256:15d83ca5d1d4593739d2d5684f13c31b38d115fb9090011e0cc0223f88a3973b", size = 20429, upload-time = "2027-01-01T02:19:13.956Z" },
 ]
 
 [[package]]
@@ -1456,7 +1456,7 @@ arrays = [
 dev = [
     { name = "black", specifier = "==26.12.0" },
     { name = "build", specifier = "==1.6.1" },
-    { name = "llvm-irbridge", specifier = "==0.1.0" },
+    { name = "llvm-irbridge", specifier = "==0.2.0" },
     { name = "matplotlib", specifier = "==3.11.2" },
     { name = "memray", specifier = "==1.21.0" },
     { name = "py-spy", specifier = "==0.4.4" },
@@ -1468,7 +1468,7 @@ dev = [
 ]
 lab = [
     { name = "duckdb", specifier = ">=1.4,<2" },
-    { name = "llvm-irbridge", specifier = "==0.1.0" },
+    { name = "llvm-irbridge", specifier = "==0.2.0" },
     { name = "stoneburner-mlir", specifier = "==0.2.0" },
     { name = "xdsl", specifier = "==0.81.0" },
 ]
