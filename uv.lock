@@ -724,11 +724,11 @@ wheels = [
 
 [[package]]
 name = "llvm-irbridge"
-version = "0.2.0"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/30/f0/2b41f21821b6d677f8690ee0b8708ade92dc50865f808131e6f9c37cf578/llvm_irbridge-0.2.0.tar.gz", hash = "sha256:414b17360a6239c21156e324ef995c1e55f381d3ac9e2c413a7e0972e0cfce29", size = 23850, upload-time = "2027-01-01T02:19:14.873Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/8f/027fe1222ad6184e9e14f177686c144584a80c0155ed21d653d7ff84619a/llvm_irbridge-0.3.0.tar.gz", hash = "sha256:566d470df1ab82560ba3cb3671d48eae6ae83a6ce627d3463e8aedbe862c548d", size = 29255, upload-time = "2027-01-01T10:07:02.275Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5f/91/673bcd041e9eb36da4336952fc9f426a426358129497c1c71d3b74bc36f2/llvm_irbridge-0.2.0-py3-none-any.whl", hash = "sha256:15d83ca5d1d4593739d2d5684f13c31b38d115fb9090011e0cc0223f88a3973b", size = 20429, upload-time = "2027-01-01T02:19:13.956Z" },
+    { url = "https://files.pythonhosted.org/packages/36/36/f788e6123b8b99d14a99a2c550583ee10fc98db1f3907efba5471d386ed0/llvm_irbridge-0.3.0-py3-none-any.whl", hash = "sha256:78aedad326dc38d8f3d89fa452e3a38a1aa9987b5e2a38364d01ba47e4546bad", size = 25515, upload-time = "2027-01-01T10:07:01.228Z" },
 ]
 
 [[package]]
@@ -1456,7 +1456,7 @@ arrays = [
 dev = [
     { name = "black", specifier = "==26.12.0" },
     { name = "build", specifier = "==1.6.1" },
-    { name = "llvm-irbridge", specifier = "==0.2.0" },
+    { name = "llvm-irbridge", specifier = "==0.3.0" },
     { name = "matplotlib", specifier = "==3.11.2" },
     { name = "memray", specifier = "==1.21.0" },
     { name = "py-spy", specifier = "==0.4.4" },
@@ -1468,8 +1468,8 @@ dev = [
 ]
 lab = [
     { name = "duckdb", specifier = ">=1.4,<2" },
-    { name = "llvm-irbridge", specifier = "==0.2.0" },
-    { name = "stoneburner-mlir", specifier = "==0.2.0" },
+    { name = "llvm-irbridge", specifier = "==0.3.0" },
+    { name = "stoneburner-mlir", specifier = "==0.3.2" },
     { name = "xdsl", specifier = "==0.81.0" },
 ]
 
@@ -1858,15 +1858,17 @@ wheels = [
 
 [[package]]
 name = "stoneburner-mlir"
-version = "0.2.0"
+version = "0.3.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "llvm-irbridge" },
     { name = "pystoneburner" },
     { name = "tqdm" },
+    { name = "z3-solver" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8d/22/d7312823e91e49e033c4e9cb4b8b9164183d425eb870518313e80970a180/stoneburner_mlir-0.2.0.tar.gz", hash = "sha256:d6787206521196556f4c62e3b287ef6718faf4cd37f1ba0ae9ffb38682cc0dbe", size = 16942, upload-time = "2026-12-29T01:25:08.533Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3d/07/aeeca447fbd298c29f65fd93589fda87f280db3d3f4d27e9dbe0b6b6cd1e/stoneburner_mlir-0.3.2.tar.gz", hash = "sha256:cea8113bdb07d16b1c45cd27ec4abf77e2e9593d6f6ada2a3c4aab2328f32e4d", size = 21953, upload-time = "2027-01-01T10:24:05.936Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ad/a1/0ef9b38cb217f708ae78307c85fae6c64ec7fad7d7a051cdbffeebbf882e/stoneburner_mlir-0.2.0-py3-none-any.whl", hash = "sha256:70c704dcc4630b2a429780a2d76d971bf8db81621dc49e28a0fb54b36571fdd6", size = 13526, upload-time = "2026-12-29T01:25:07.403Z" },
+    { url = "https://files.pythonhosted.org/packages/29/7e/f38a63a97f1743da79a567ed5dcb7c32b362c954cce1cc048ffef741a8f4/stoneburner_mlir-0.3.2-py3-none-any.whl", hash = "sha256:a8e3b74e689c26e6d1fd06883925818d5f99193566dee4c0a72a8c6e62e13c2f", size = 17161, upload-time = "2027-01-01T10:24:04.997Z" },
 ]
 
 [[package]]
@@ -2035,4 +2037,20 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/e1/1b/28fa2cae0c32d33dbe19d98cdd1ffea19713d09014625831f786f66ebb4c/xdsl-0.81.0.tar.gz", hash = "sha256:5929f18bcab488b250fdf9dbbee97878658de8425b2cc64778f593f6d00ac40d", size = 4397384, upload-time = "2026-12-25T18:19:49.896Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/af/e2/9b298b8ba6017c3e5270f5a5f10a540f9717ed6f8a3895231f26eaa2afaf/xdsl-0.81.0-py3-none-any.whl", hash = "sha256:4eede6537e761188bda994a6922a55ca0328d42c6b95e976e6bb58169bb0be1f", size = 4704070, upload-time = "2026-12-25T18:19:48.373Z" },
+]
+
+[[package]]
+name = "z3-solver"
+version = "5.5.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1b/7b/3b5be896a50bee6ecf63c19e60271bf13a3f5810a4a5c4d7ef20acf0ca5b/z3_solver-5.5.0.0.tar.gz", hash = "sha256:9dcffbd8f18f12307611d484d37eb562dacb2c7bb2df3fedbc93e9c61ed1c915", size = 6635650, upload-time = "2026-12-05T00:30:57.04Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/18/76/018e4426dde0cceb3b88bccd553aed4c5e8bf594e44d8cb37dfaebc39a79/z3_solver-5.5.0.0-py3-none-macosx_13_0_arm64.whl", hash = "sha256:e891d3a0e31f5899d3beed8345b4565787cb59d9e2bb205ec86a776674096e89", size = 46997577, upload-time = "2026-12-05T00:30:25.707Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/f0/2995c99438e948678e293c97dfecc86680384e51e1d31af1fe6b34dc5d55/z3_solver-5.5.0.0-py3-none-macosx_13_0_x86_64.whl", hash = "sha256:a48f023c77cbd15a9b1a91289e72a4cf186670478a06434e1bc77c98c76b2374", size = 50814094, upload-time = "2026-12-05T00:30:30.102Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/46/fae38234604627a175c91baa0a02bcb4c42786e33102a0f83cd3604e5965/z3_solver-5.5.0.0-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060", size = 40323314, upload-time = "2026-12-05T00:30:34.114Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/a2/e73af2bcc8d59f9b6b459e381fb3002d5df83342ceefc26ec24329cd8d90/z3_solver-5.5.0.0-py3-none-manylinux_2_38_aarch64.whl", hash = "sha256:c5b8e9128dc835a341ab603541e8439af2c8643ee90900f77dc37e8edd6442f4", size = 33801869, upload-time = "2026-12-05T00:30:37.823Z" },
+    { url = "https://files.pythonhosted.org/packages/05/17/4043add99eb0ee285e245cd59798dd6bf20a064429af79733e8fae7504dc/z3_solver-5.5.0.0-py3-none-manylinux_2_38_riscv64.whl", hash = "sha256:239cde079c115b0ae0cc5fea8c1d4e03c2ed769730080465ee8ae0a94205af1f", size = 34687605, upload-time = "2026-12-05T00:30:42.004Z" },
+    { url = "https://files.pythonhosted.org/packages/80/c6/a6adb2112fe467dca4bd39854174290d67ced3519b4234c9af0589711ce4/z3_solver-5.5.0.0-py3-none-win32.whl", hash = "sha256:671188afcc1f551c7ca6001e33be5ba5ffeafe1c99aeb592bda8cb8dd54d989a", size = 15974543, upload-time = "2026-12-05T00:30:45.233Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/f1/400b4895ed28085025af6b2031216af6430fa04755d5b0d008f8e9b1d5ba/z3_solver-5.5.0.0-py3-none-win_amd64.whl", hash = "sha256:da263914d924fae7893d4c85a6fcecfe5fd114a6db44919d38ed7b7ff7efef5c", size = 17710478, upload-time = "2026-12-05T00:30:48.139Z" },
+    { url = "https://files.pythonhosted.org/packages/a8/f3/bb44b0ba358b2f87c94a509dd4993c03f70bd5120959a56c35fbd6572d66/z3_solver-5.5.0.0-py3-none-win_arm64.whl", hash = "sha256:bbd26dcdadf3e40f234fa51680298602831746741edb5346a55b6ee898d2834a", size = 18388209, upload-time = "2026-12-05T00:30:54.279Z" },
 ]

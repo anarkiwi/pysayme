@@ -93,7 +93,6 @@ import logging
 import multiprocessing.util
 import os
 import pathlib
-import re
 import sys
 import sysconfig
 import threading
@@ -2223,13 +2222,19 @@ def _many_lines(rows: dict, total: float) -> list[str]:
     ]
 
 
+def _from_process(suffix: str) -> bool:
+    """Whether `suffix` is a worker's ``.gw0``, an interpreter's ``.child-123`` or both."""
+    worker, spawned, child = suffix.partition(".child-")
+    if spawned and not child.isdecimal():
+        return False
+    return not worker or worker[:3] == ".gw" and worker[3:].isdecimal()
+
+
 def _companions(path: str) -> list[str]:
     """The files a worker (``path.gw0``) or a spawned interpreter (``path.child-123``)
     wrote beside the trace file `path`; nothing else that shares its stem."""
-    mine = re.compile(re.escape(path) + r"(\.gw\d+)?(\.child-\d+)?")
-    return sorted(
-        name for name in glob.glob(glob.escape(path) + ".*") if mine.fullmatch(name)
-    )
+    beside = glob.glob(glob.escape(path) + ".*")
+    return sorted(name for name in beside if _from_process(name[len(path) :]))
 
 
 def clear(path: str) -> None:

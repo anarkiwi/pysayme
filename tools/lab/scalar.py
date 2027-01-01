@@ -6,14 +6,12 @@ work, without claiming that Python dispatch or stores can be reordered.
 """
 
 import ast
-import re
 
 from pysayme.origins import propagate
 from pysayme.vecexpr import _stores
 from tools.affine_model import _domain
 
 _OPS = {ast.Add: "addi", ast.Sub: "subi", ast.Mult: "muli"}
-_ARITH = re.compile(r"= arith\.(?!constant\b)\w+")
 
 
 def _assignments(loop, written):
@@ -144,10 +142,15 @@ def lower(scope, loop, name, *, hints=True, copies=True, terms=None, remainder=T
         return None, str(error)
 
 
+def _arithmetic(text):
+    """How many results in ``text`` come from arithmetic other than a constant."""
+    return text.count("= arith.") - text.count("= arith.constant ")
+
+
 def observe(function_text):
     """Count static arithmetic operations in the probe's single loop and function."""
     _, _, region = function_text.partition("scf.for ")
     return {
-        "inside": len(_ARITH.findall(region.partition("}")[0])),
-        "total": len(_ARITH.findall(function_text)),
+        "inside": _arithmetic(region.partition("}")[0]),
+        "total": _arithmetic(function_text),
     }

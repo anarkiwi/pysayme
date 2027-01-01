@@ -11,7 +11,6 @@ import bisect
 import json
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -43,7 +42,6 @@ STATE = np.dtype(
 RUNNING, UNREAD = -1, -2
 SCOPE = "/proc/sys/kernel/yama/ptrace_scope"
 CAP_SYS_PTRACE = 19
-THREAD = re.compile(r"^thread \((\d+)\)")
 #: The ``gil`` record's fields only the heartbeat measures.
 HEARTBEAT_ONLY = (
     "stalls", "stalled", "max_stall", "contended", "ticks", "contended_stalled"
@@ -111,8 +109,8 @@ def problem(pyspy: str, python: str) -> str:
         except (OSError, subprocess.TimeoutExpired) as error:
             return f"py-spy could not run ({error})"
     said = (done.stdout + done.stderr).strip()
-    found = re.search(r"Samples: (\d+)", said)
-    if done.returncode == 0 and found and int(found.group(1)) > 0:
+    count = said.partition("Samples: ")[2].partition(" ")[0].strip()
+    if done.returncode == 0 and count.isdecimal() and int(count) > 0:
         return ""
     last = said.splitlines()[-1] if said else f"exit {done.returncode}"
     return (
@@ -348,10 +346,11 @@ def stacks(events: list) -> dict:
             )
         elif frames:
             frames.pop()
-        found = THREAD.match(frames[0][2]) if frames else None
-        if found is None:
+        title, _, thread = (frames[0][2] if frames else "").partition(" (")
+        ident, closed, _ = thread.partition(")")
+        if title != "thread" or not closed or not ident.isdecimal():
             continue
-        times, seen = out.setdefault(int(found.group(1)), ([], []))
+        times, seen = out.setdefault(int(ident), ([], []))
         at, stack = event["ts"] / 1e6, tuple(reversed(frames[1:]))
         if times and times[-1] == at:
             seen[-1] = stack

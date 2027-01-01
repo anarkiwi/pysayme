@@ -1,14 +1,14 @@
 """Linux cgroup v2 memory diagnostics for subprocess runs."""
 
-import re
 from pathlib import Path
 
 PROC_SELF = Path("/proc/self")
 
 
 def _mount_path(field: str) -> Path:
-    """Decode the octal escapes Linux uses in mountinfo paths."""
-    return Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), field))
+    """Decode the octal escapes Linux uses in mountinfo paths, backslash included."""
+    head, *escaped = field.split("\\")
+    return Path(head + "".join(chr(int(s[:3], 8)) + s[3:] for s in escaped))
 
 
 def _events():

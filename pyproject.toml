@@ -50,7 +50,7 @@ pysayme = "pysayme.plugin"
 
 [dependency-groups]
 dev = [
-    "llvm-irbridge==0.2.0",
+    "llvm-irbridge==0.3.0",
     "black==26.12.0",
     "build==1.6.1",
     "matplotlib==3.11.2",
@@ -68,9 +68,9 @@ arrays = [
     "torch==2.16.0",
 ]
 lab = [
-    "llvm-irbridge==0.2.0",
+    "llvm-irbridge==0.3.0",
     "xdsl==0.81.0",
-    "stoneburner-mlir==0.2.0",
+    "stoneburner-mlir==0.3.2",
     "duckdb>=1.4,<2",
 ]
 
@@ -103,6 +103,9 @@ patch = ["subprocess", "_exit"]
 [tool.pylint.main]
 source-roots = ["src"]
 init-hook = 'import sys; sys.path.insert(0, ".")'
+
+[tool.pylint.imports]
+deprecated-modules = ["re", "regex"]
 
 [tool.pylint.typecheck]
 generated-members = ["(sys\\.)?monitoring\\..*"]
