@@ -2184,3 +2184,66 @@ def test_unkeyable_method_names_argument_in_gate_and_report(project, tmp_path):
     trace.dump(path)
     assert notice in tr.report(path)
     assert tr.analysis([path])["unkeyable_calls"][0]["argument"] == "self"
+
+
+def test_project_method_keys_include_slots_and_instance_arrays(project):
+    tr.use(Path(__file__).resolve().parents[1] / "pyproject.toml")
+
+    class ArrayProcessor:  # pylint: disable=too-few-public-methods
+        """A stateful receiver with both kinds of storage."""
+
+        __slots__ = ("gain", "values", "__dict__")
+
+        def __init__(self, gain):
+            self.gain = gain
+            self.values = np.arange(8, dtype=np.int32)
+
+        def run(self):
+            return self.values * self.gain
+
+    project.ArrayProcessor = ArrayProcessor
+    project.named("ArrayProcessor.run")
+    with tr.Trace() as trace:
+        receiver = ArrayProcessor(2)
+        receiver.run()
+        ArrayProcessor(2).run()
+        receiver.gain = 3
+        receiver.run()
+        receiver.values[0] = 5
+        receiver.run()
+        vars(receiver)["loop"] = receiver
+        receiver.run()
+        del vars(receiver)["loop"]
+        vars(receiver)[1] = "bad"
+        receiver.run()
+    assert duplicates_of(trace) == {("proj:ArrayProcessor.run", 2)}
+    assert [call.nbytes for call in trace.calls[:4]] == [receiver.values.nbytes] * 4
+    assert [call.unkeyable_argument for call in trace.calls[4:]] == ["self", "self"]
+
+
+def test_unkeyable_outer_keeps_nested_repeats(project, tmp_path):
+    class Plain:  # pylint: disable=too-few-public-methods
+        """An opaque receiver."""
+
+        def outer(self, values):
+            return project.inner(values)
+
+    project.Plain = Plain
+    project.inner = lambda values: np.sort(values, axis=0)
+    project.named("Plain.outer", "inner")
+    with tr.Trace() as trace:
+        for _ in range(2):
+            Plain().outer(np.arange(10, dtype=np.int32))
+    assert duplicates_of(trace) == {("proj:inner", 2)}
+    assert [call.op for call in trace.calls] == ["proj:inner", "proj:Plain.outer"] * 2
+    inner_time = sum(call.seconds for call in trace.calls[::2])
+    path = str(tmp_path / "trace.jsonl")
+    trace.dump(path)
+    assert tr.analysis([path])["traced_s"] == inner_time
+
+    tr.use(Path(__file__).resolve().parents[1] / "pyproject.toml")
+    with tr.Trace() as trace:
+        for _ in range(2):
+            Plain().outer(np.arange(10, dtype=np.int32))
+    assert duplicates_of(trace) == {("proj:Plain.outer", 2)}
+    assert len(trace.calls) == 2

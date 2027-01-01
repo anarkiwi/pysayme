@@ -73,7 +73,24 @@ class _Workload(advise.Profile):
                 span = fn.end_lineno - fn.lineno + 1
                 self.unseen.append((-span, rel, fn.lineno, qual))
 
+    def timing_warning(self):
+        """Identify impossible timings without summing overlapping recursive edges."""
+        for path, line, name, total, own, _ in self.rows:
+            edges = self._out.get((path, line, name), {})
+            callee = max((seconds for _, seconds in edges.values()), default=0)
+            if max(own, callee) > total:
+                label = "own" if own >= callee else "callee"
+                return (
+                    f"inconsistent profile at {path}:{line} {name}: "
+                    f"{label} time {max(own, callee):.3g}s exceeds cumulative time "
+                    f"{total:.3g}s. Threaded profiles can misattribute time. "
+                    "Try a single-threaded profile."
+                )
+        return None
+
     def coverage(self, top):
+        if warning := self.timing_warning():
+            print(f"pysayme: warning: {warning}", file=sys.stderr)
         seen = self.scanned - len(self.unseen)
         print(
             f"pysayme: workload coverage {seen}/{self.scanned} project functions observed",

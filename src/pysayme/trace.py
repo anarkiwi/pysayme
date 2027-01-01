@@ -38,7 +38,7 @@ A run is the unit (one test, or one ``with Trace()`` block). The report covers:
   without an operation wrapper.
 
 A constant array (zeros, a DC level) repeats by coincidence and is left out. A traced call
-made inside a traced call is the outer call's work. Traces nest, and threads are traced
+made inside a keyable traced call is the outer call's work. Traces nest, and threads are traced
 independently.
 
 Settings: the ``trace-*`` keys of ``[tool.pysayme]`` in ``pyproject.toml``, each overridden
@@ -492,6 +492,32 @@ def _members(value) -> list[tuple[str, object]] | None:
     return None
 
 
+def _instance(value, path, scalars, arrays, depth):
+    """Key project instance storage, including inherited slots."""
+    kind = type(value)
+    for base in kind.__mro__[:-1]:
+        source = getattr(sys.modules.get(base.__module__), "__file__", None)
+        if (
+            not source
+            or not project_file(source)
+            or not in_scope(relative(source, settings()["base"]))
+        ):
+            raise _Unkeyable(path)
+    if kind is object:
+        raise _Unkeyable(path)
+    state = object.__getstate__(value)
+    scalars.append(f"{path}:{kind.__module__}.{kind.__qualname__}")
+    size = 0
+    for storage in state if isinstance(state, tuple) else (state,):
+        if storage and any(not isinstance(name, str) for name in storage):
+            raise _Unkeyable(path)
+        names = sorted(storage or ())
+        scalars.append(f"{path}={names!r}")
+        for name in names:
+            size += _walk(storage[name], f"{path}.{name}", scalars, arrays, depth + 1)
+    return size
+
+
 def _walk(value, path: str, scalars: list, arrays: list, depth: int = 0) -> int:
     """Key `value` into `scalars` and `arrays`; the bytes of the arrays it holds."""
     if depth > NESTING:
@@ -530,7 +556,7 @@ def _walk(value, path: str, scalars: list, arrays: list, depth: int = 0) -> int:
             f"{path}={getattr(value, '__module__', '')}.{value.__qualname__}"
         )
     else:
-        raise _Unkeyable(path)
+        return _instance(value, path, scalars, arrays, depth)
     return 0
 
 
@@ -1237,12 +1263,15 @@ def _recorded(op: str, function):
         try:
             where = _where(sys._getframe(1))
             key = _key(bind, args, kwargs)
+            if key[3]:
+                trace._local.depth = 0
             begin = time.perf_counter()
             result = None
             try:
                 result = function(*args, **kwargs)
                 return result
             finally:
+                trace._local.depth = 1
                 trace.record(op, key, where, time.perf_counter() - begin, result)
         finally:
             trace._local.depth = 0
@@ -2050,7 +2079,7 @@ def _sections(calls: list[dict], top: int, projects=None) -> dict:
         "unkeyable": sum(1 for c in calls if c.get("unkeyable")),
         "scopes": len({c["scope"] for c in calls}),
         "processes": len({c["pid"] for c in calls}),
-        "traced_s": sum(c["seconds"] for c in calls),
+        "traced_s": sum(c["seconds"] for c in calls if not c.get("unkeyable")),
         "repeated_s": sum(d["saving_s"] for d in duplicates),
         "duplicates": _listed(folded[:top]),
         "shared": _listed([r for r in folded if len(r["tags"]) > 1][:top]),
@@ -2109,7 +2138,7 @@ def report(paths: list[str] | str, top: int = 25) -> str:
     out = [
         f"{data['calls']} traced calls ({data['unkeyable']} unkeyable), "
         f"{data['scopes']} scopes, {data['processes']} processes\n",
-        f"time in traced ops {data['traced_s']:.2f}s; in duplicate repeats "
+        f"time in keyable traced ops {data['traced_s']:.2f}s; in duplicate repeats "
         f"{data['repeated_s']:.2f}s\n",
         "== duplicates: same op, parameters and input bytes, more than once in a run",
     ]

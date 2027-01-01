@@ -10,13 +10,13 @@ NUMPY = "/venv/site-packages/numpy"
 ROTATE = "/venv/site-packages/scipy/ndimage/_interpolation.py"
 
 
-def _profile(tmp_path, source, edges):
+def _profile(tmp_path, source, edges, own=0.1):
     module = tmp_path / "work.py"
     module.write_text(source)
     config = tmp_path / "pyproject.toml"
     config.write_text('[tool.pysayme]\nroots = ["work.py"]\n')
     key = (str(module), 1, "f")
-    stats = {key: (1, 1, 0.1, 1.0, {})}
+    stats = {key: (1, 1, own, 1.0, {})}
     for path, name, elapsed in edges:
         stats[(path, 20, name)] = (10, 10, 5.0, 5.0, {key: (2, 2, elapsed, elapsed)})
     output = tmp_path / "out.prof"
@@ -156,7 +156,8 @@ def test_relative_dependency_keeps_slice_advice(tmp_path, capsys):
     )
     args = ["advise", "--config", str(config), "--profile", str(output)]
     assert cli.main(args) == 0
-    assert f"--include-dependency '{source}'" in capsys.readouterr().out
+    result = capsys.readouterr().out
+    assert "SLICED_RESULT" in result and "DEPENDENCY" not in result
     assert cli.main([*args, "--include-dependency", str(source)]) == 0
     result = capsys.readouterr().out
     assert "SLICED_RESULT" in result and "DEPENDENCY" not in result
@@ -427,3 +428,36 @@ def isolated(x): return rotate(x)[:3]
     assert "no profiled path" not in capsys.readouterr().out
     assert cli.main(args + ["--entry-point", "unknown"]) == 2
     assert "no profiled entry point" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "own, elapsed, reason", [(2.0, 0.01, "own"), (0.1, 2.0, "callee"), (0.1, 0.9, None)]
+)
+def test_threaded_profile_warning(tmp_path, capsys, own, elapsed, reason):
+    config, output = _profile(
+        tmp_path,
+        "def f(x): return x",
+        [("/lib/concurrent/futures/thread.py", "submit", elapsed)],
+        own=own,
+    )
+    assert cli.main(["advise", "--config", str(config), "--profile", str(output)]) == 0
+    report = capsys.readouterr()
+    if reason:
+        assert f"work.py:1 f: {reason} time 2s exceeds cumulative time 1s" in report.err
+        assert "single-threaded profile" in report.err
+        assert "THREAD_POOL" not in report.out
+    else:
+        assert "warning" not in report.err
+        assert "THREAD_POOL" in report.out
+
+
+@pytest.mark.parametrize("elapsed, generic", [(0.3, False), (0.4, True)])
+def test_generic_cost_counts_each_covered_edge_once(tmp_path, elapsed, generic):
+    items = _run(
+        tmp_path,
+        "return rotate(x)[:2], rotate(x).sum(), resize(x)",
+        [("~", "<built-in function rotate>", 0.4), ("~", "resize", elapsed)],
+    )
+    kinds = {item.kind for item in items}
+    assert {"SLICED_RESULT", "REDUCED_RESULT"} <= kinds
+    assert ("CALL_COST" in kinds) == generic

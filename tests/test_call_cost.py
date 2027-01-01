@@ -110,3 +110,26 @@ def test_combined_external_time_separates_jit(tmp_path, capsys):
     assert "JIT_COMPILE" in out and "measured 1.4s in JIT compilation" in out
     assert "CALL_COST" in out and "measured 2.4s in external calls" in out
     assert "scipy 1.1s" in out and "<kernel> 1.3s" in out
+
+
+def test_growth_charges_measured_concat(tmp_path, capsys):
+    app = tmp_path / "app.py"
+    app.write_text(
+        "import pandas as pd\ndef stack(rows, x):\n"
+        "    for row in rows:\n        x = pd.concat([x, row])\n    return x\n"
+    )
+    key = (str(app), 2, "stack")
+    stats = {
+        key: (1, 1, 0.002, 0.102, {}),
+        ("/site-packages/pandas/core/reshape/concat.py", 1, "concat"): (
+            100,
+            100,
+            0.1,
+            0.1,
+            {key: (100, 100, 0.1, 0.1)},
+        ),
+    }
+    assert cli.main(_args(tmp_path, stats)) == 0
+    out = capsys.readouterr().out
+    assert "GROW" in out and "measured 0.1s over 100 calls to concat" in out
+    assert "DEPENDENCY" not in out

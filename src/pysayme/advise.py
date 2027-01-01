@@ -342,7 +342,7 @@ class _Advisor:
         self.measured = measured
         self.out, self.marked = [], {}
         self.submissions = set()
-        self.shared_edges = set()
+        self.covered_edges = set()
         self.iterations = scope.iterations()
         self.trips, self.timings = hotspots.profile_loops(
             scope, ctx.get("edges"), measured and measured[2]
@@ -551,13 +551,13 @@ class _Advisor:
                 score = 10 * math.log10(1 + edge.seconds * 1000)
                 why += f"; measured {edge.seconds:.3g}s over {edge.calls} calls to {edge.name}"
                 if edge.lines:
-                    if edge.name in self.shared_edges:
+                    if edge.name in self.covered_edges:
                         return
-                    self.shared_edges.add(edge.name)
                     lines = ", ".join(map(str, edge.lines))
                     why += (
                         f", shared across {len(edge.lines)} call sites on lines {lines}"
                     )
+                self.covered_edges.add(edge.name)
             else:
                 total, own, calls = self.measured
                 seconds = total if kind in CUMULATIVE_KINDS else own
@@ -593,7 +593,7 @@ class _Advisor:
             self.trace[node]["cost"] = cost
         if any(self.marked.get(id(c)) for c in chain):
             return "outer loop advised"
-        found = self._proved().get(node)
+        found, growth = self._proved().get(node, (None, None))
         if found:
             self.marked[id(node)] = "VECTORIZE"
             self.add(
@@ -602,6 +602,7 @@ class _Advisor:
                 cost,
                 f"{found.idiom}, ~{trip} array elements",
                 f"{found.after}  ({found.qualified_target})",
+                edge=self._call_edge(growth) if growth else None,
             )
             return "reported"
         targets = _names(node.target) if isinstance(node, ast.For) else set()
@@ -719,11 +720,14 @@ class _Advisor:
     def _direct_edges(self):
         return hotspots._edge_counts(self.sc, self.ctx["edges"], shared=True)
 
-    def _array_work(self, node, chain, stored, trip):
+    def _call_edge(self, node):
         root = node.func
         while isinstance(root, ast.Attribute):
             root = root.value
-        edge = self._direct_edges().get(root) if self.measured else None
+        return self._direct_edges().get(root) if self.measured else None
+
+    def _array_work(self, node, chain, stored, trip):
+        edge = self._call_edge(node)
         if self.sc.res(node.func) in {"cv2.dilate", "cv2.erode"}:
             if result := array_work.morphology(
                 self.sc, node, self.ctx["min_trip"], edge
@@ -1244,7 +1248,15 @@ def trace_loops(
         items = advisor.run()
         if measured and fn is not None:
             evidence = hotspots.Evidence(rel, qual, measured, ctx["edges"], cfg)
-            evidence.extend(items, fn, sc, profile, helpers, advisor.submissions)
+            evidence.extend(
+                items,
+                fn,
+                sc,
+                profile,
+                helpers,
+                advisor.submissions,
+                advisor.covered_edges,
+            )
         if measured and hasattr(profile, "locations"):
             profile.bind(key, (rel, qual))
         out += items
