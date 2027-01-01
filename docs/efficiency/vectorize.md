@@ -458,6 +458,14 @@ Repeat `--profile` to combine runs from several projects. Times, call counts
 and caller edges are summed for matching definitions. Include all project
 roots in the scan and use distinct source paths for each project.
 
+Use `--entry-point src/app.py:main` or a unique qualified name such as
+`--entry-point Pipeline.run` to mark findings with no observed call path
+from these functions. Repeat the flag to include several starting points.
+The traversal follows the combined profile through dependencies too.
+An absent path may reflect incomplete test coverage. A path in the combined
+graph can join edges recorded on different runs. Missing and ambiguous
+entry points are reported as errors.
+
 For a root outside the config directory, use the same checkout that produced
 the profile. PySayMe matches its absolute source filenames and displays paths
 relative to the config directory.
@@ -485,6 +493,10 @@ gives mean inner iterations per outer iteration. Calls in a `with` body
 also count on normal paths. A plain nested function
 definition binds its name without executing its body in the loop. Ambiguous sites,
 conditional calls and conflicting counts keep the static estimate.
+When a parallel loop has a direct call observed once per iteration,
+the report gives the mean time for the costliest such call. Compare
+batched independent calls with serial execution and include process
+startup and data transfer in the comparison.
 
 A function can also get advice without any loop. These scores use the
 measured seconds directly, with unit gain and no loop weighting.
@@ -514,7 +526,15 @@ measured seconds directly, with unit gain and no loop weighting.
   report gives their combined time and the number of cropped sites. Check
   the dimensions and individual costs before changing the computation.
 
-Specific findings rank ahead of `DEPENDENCY` and `ALLOCATION`. An inclusive
+- `REDUCED_RESULT` flags a timed external result used only for scalar
+  summaries such as minimum and maximum, including bounds found through
+  `np.nonzero`, `np.where` or `np.argwhere`. The same time floors as
+  `SLICED_RESULT` apply. A cProfile file records time and call counts.
+  It has no array byte counts. Check the actual result size and whether
+  the requested summary can be computed without the full transform.
+
+Specific findings rank ahead of `DEPENDENCY` and `ALLOCATION`. Scores
+order findings within each of those two groups. An inclusive
 allocation entry is hidden when a chain of project calls leads to another
 visible finding and each call takes more than half its caller's time.
 
@@ -543,6 +563,7 @@ site and its volume, grouped by project line and dependency line.
 | `--min-score S` | `10.0` | score floor |
 | `--kind K ...` | all | only these kinds, e.g. `PARALLEL JIT` |
 | `--profile PATH` | | rank by cProfile pstats times (repeatable) |
+| `--entry-point [PATH:]QUALNAME` | | mark functions outside profiled call paths (repeatable) |
 | `--churn PATH` | | attach Memray volume from saved churn facts |
 | `--include-dependency PATH` | | scan profiled files in this dependency (repeatable) |
 | `--include-unprofiled` | off | with `--profile`, also list functions it never saw run |

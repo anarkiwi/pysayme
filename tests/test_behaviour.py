@@ -231,6 +231,8 @@ UNRULY = """
 
     def lock(n: int) -> int:
         HELD.append(multiprocessing.Lock())
+        with open(os.environ["LOCK_MARKER"], "wb"):
+            pass
         return 3 * n + 1
 
 
@@ -272,7 +274,11 @@ def test_children_that_hang_or_die_leave_no_tracker_noise_or_process(proj, tmp_p
     code = "import sys; from pysayme.cli import main; sys.exit(main(sys.argv[1:]))"
     with subprocess.Popen(
         [sys.executable, "-c", code, "--config", str(proj / "pyproject.toml")],
-        env={**os.environ, "PYTHONPATH": str(tmp_path / "site")},
+        env={
+            **os.environ,
+            "LOCK_MARKER": str(tmp_path / "lock"),
+            "PYTHONPATH": str(tmp_path / "site"),
+        },
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -280,7 +286,8 @@ def test_children_that_hang_or_die_leave_no_tracker_noise_or_process(proj, tmp_p
     ) as child:
         out, err = child.communicate(timeout=CHILD_TIMEOUT)
     assert child.returncode == 0 and not out, err
-    assert "project behaviour" in err
+    assert (tmp_path / "lock").exists()
+    assert "project behaviour" not in err
     assert "resource_tracker" not in err and "Traceback" not in err
     assert until(lambda: not session(child.pid)), session(child.pid)
 

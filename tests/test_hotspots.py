@@ -296,6 +296,8 @@ def test_cli_combines_project_profiles(tmp_path, capsys):
     text = capsys.readouterr().out
     assert "a/work.py:1" in text and "b/work.py:1" in text
     assert text.count("measured 0.8s") == 2
+    assert cli.main(args + ["--entry-point", "f"]) == 2
+    assert "ambiguous entry point" in capsys.readouterr().err
 
 
 def test_allocation_names_top_site_across_records(tmp_path, capsys):
@@ -334,3 +336,94 @@ def test_allocation_names_top_site_across_records(tmp_path, capsys):
     text = capsys.readouterr().out
     assert "work.py:2 via lib.py:15 (4.0 MB)" in text
     assert "10.0 MB allocated" in text and "work.py:5" not in text
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return np.mean(rotate(x))",
+        "a = rotate(x)\nreturn a.min(), a.max()",
+        "p = np.argwhere(rotate(x) > 0)\nreturn p.min(axis=0), p.max(axis=0)",
+        "y, z = np.nonzero(rotate(x))\nreturn y.min(), y.max(), z.min(), z.max()",
+        "def bounds(a):\n    y, z = np.where(a > 0)\n"
+        "    return y.min(), y.max(), z.min(), z.max()\nreturn bounds(rotate(x))",
+        "def bounds(a): return a.min(), a.max()\nreturn bounds(rotate(x))",
+    ],
+)
+def test_transform_used_only_for_summary(tmp_path, body):
+    (item,) = _run(tmp_path, "import numpy as np\n" + body, [(ROTATE, "rotate", 0.4)])
+    assert item.kind == "REDUCED_RESULT"
+    assert "scipy.rotate (2 calls)" in item.why and "bounds" in item.action
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "a = rotate(x)\nreturn a, a.min()",
+        "a = rotate(x)\nreturn a.max(axis=1)",
+        "a = rotate(x)\nreturn np.max(a, 0)",
+        "y, z = np.nonzero(rotate(x))\nreturn y.min(), z",
+        "return np.where(rotate(x), x, 0).min()",
+        "return rotate(x).min(**options)",
+    ],
+)
+def test_summary_requires_only_scalar_uses(tmp_path, body):
+    assert not _run(tmp_path, "import numpy as np\n" + body, [(ROTATE, "rotate", 0.4)])
+
+
+def test_small_measured_calls_recommend_comparing_batches(tmp_path):
+    source = """def f(x):
+    for col in x:
+        fit(col)
+
+def fit(col):
+    for v in col:
+        consume(v)
+"""
+    config, output = _profile(tmp_path, source, [])
+    path = str(tmp_path / "work.py")
+    f, fit = (path, 1, "f"), (path, 5, "fit")
+    stats = {f: (1, 1, 0.1, 2.1, {}), fit: (100, 100, 2, 2, {f: (100, 100, 2, 2)})}
+    output.write_bytes(marshal.dumps(stats))
+    items = advise.scan(
+        source, "work.py", load_config(config), profile=advise.Profile(output)
+    )
+    item = next(a for a in items if a.qualname == "f")
+    assert item.kind == "PARALLEL" and "20 ms per fit call" in item.why
+    assert "batched" in item.action and "data transfer" in item.action
+
+
+def test_entry_point_marks_missing_profile_paths(tmp_path, capsys):
+    source = """def f(x): return bridge(x)
+def covered(x): return rotate(x)[:3]
+def isolated(x): return rotate(x)[:3]
+"""
+    config, output = _profile(tmp_path, source, [])
+    module = str(tmp_path / "work.py")
+    f, covered, isolated = [
+        (module, n, name) for n, name in enumerate(("f", "covered", "isolated"), 1)
+    ]
+    bridge = ("/outside/module.py", 5, "bridge")
+    edge = (1, 1, 0.4, 0.4)
+    stats = {
+        f: (1, 1, 0.1, 1, {}),
+        bridge: (1, 1, 0.1, 0.4, {f: edge}),
+        covered: (1, 1, 0.1, 0.4, {bridge: edge}),
+        isolated: (1, 1, 0.1, 0.4, {}),
+        (ROTATE, 20, "rotate"): (2, 2, 0.8, 0.8, {covered: edge, isolated: edge}),
+    }
+    output.write_bytes(marshal.dumps(stats))
+    args = ["advise", "--config", str(config), "--entry-point", "work.py:f"]
+    assert cli.main(args) == 2
+    args.extend(["--profile", str(output), "--kind", "SLICED_RESULT"])
+    assert cli.main(args) == 0
+    text, err = capsys.readouterr()
+    assert "Specific findings rank before" in err
+    assert (
+        text.count("no profiled path") == 1
+        and "isolated\n          no profiled path" in text
+    )
+    assert cli.main(args + ["--entry-point", "isolated"]) == 0
+    assert "no profiled path" not in capsys.readouterr().out
+    assert cli.main(args + ["--entry-point", "unknown"]) == 2
+    assert "no profiled entry point" in capsys.readouterr().err

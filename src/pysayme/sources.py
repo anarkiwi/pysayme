@@ -205,7 +205,7 @@ def index_each(
     jobs = jobs or runtime.cpu_total()
     work = [(one, e, min_shingles, k, detail) for e in entries]
     opts = {"desc": desc, "unit": "file", "total": len(work), "leave": False}
-    opts.update(file=sys.stderr, disable=not progress)
+    opts.update(file=sys.stderr, disable=None if progress else True)
     if jobs > 1 and len(work) >= PARALLEL_MIN_FILES:
         ctx = multiprocessing.get_context(
             "spawn" if sys.platform == "darwin" else "forkserver"

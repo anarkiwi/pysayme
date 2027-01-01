@@ -8,6 +8,10 @@ pysayme has two kinds of output:
 
 The cost of a gate decides which CI job runs it.
 
+Progress bars and syntax warnings from parsing scanned files appear only
+when standard error is a terminal. Redirecting standard error preserves
+diagnostics such as missing distributions and failed runs.
+
 A gate's output is one line per finding, sorted, then its allowlist problems and
 notices, and it closes with a `summary:` section: the number of findings of each kind
 (library duplicates, within-project duplicates, redefined constants, behaviour matches,

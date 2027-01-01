@@ -156,8 +156,8 @@ def test_peak_confirmation_preserves_volume_failure(tmp_path, capsys):
     )
 
 
-@pytest.mark.parametrize("size,status", [(16, 1), (23, 1), (24, 0), (26, 0)])
-def test_baseline_retry_must_reach_candidate(tmp_path, capsys, size, status):
+@pytest.mark.parametrize("size,status", [(16, 1), (21, 1), (23, 0), (24, 0), (26, 0)])
+def test_baseline_retry_applies_gate_limits(tmp_path, capsys, size, status):
     header = churn.run_header("memray", 0, {}, {}, ["peak"])
     paths = [
         str(tmp_path / name)
@@ -168,7 +168,9 @@ def test_baseline_retry_must_reach_candidate(tmp_path, capsys, size, status):
     args = ["churn", "gate", *paths[:2], "--confirm-baseline", paths[2]]
     assert main(args) == status
     assert main([*args, "--confirm-peaks", paths[3]]) == status
-    assert ("peak reached by baseline" in capsys.readouterr().err) == (status == 0)
+    assert ("peak within limits of baseline" in capsys.readouterr().err) == (
+        status == 0
+    )
 
 
 def test_baseline_retry_uses_repeats_and_keeps_other_failures(tmp_path, capsys):
@@ -234,3 +236,15 @@ def test_several_baseline_confirmations(tmp_path, capsys):
     assert "test regression peak" in result.out
     assert "test first" not in result.out and "test second" not in result.out
     assert "1 regressions" in result.err
+
+
+def test_retry_uses_configured_floor_and_ratio_at_byte_boundary(tmp_path):
+    header = churn.run_header("memray", 0, {}, {}, ["peak"])
+    paths = [str(tmp_path / name) for name in ("base", "candidate", "retry")]
+    for path, value in zip(paths, (16_019_523, 24_038_003, 24_037_379)):
+        churn.append(path, [header, _peak(value)])
+    args = ["churn", "gate", *paths[:2], "--confirm-baseline", paths[2]]
+    assert main(args) == 0
+    assert main([*args, "--ratio", "1", "--min-bytes", "625"]) == 0
+    assert main([*args, "--ratio", "1", "--min-bytes", "624"]) == 1
+    assert main([*args, "--ratio", "1.01", "--min-bytes", "624"]) == 0

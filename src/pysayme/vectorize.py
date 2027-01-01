@@ -23,7 +23,7 @@ from functools import partial
 
 from . import callfacts, provenance, vecnest
 from .controlflow import FlowScope
-from .extract import import_map
+from .extract import import_map, parse_source
 from .passes import analysis
 from .vecexpr import (
     ARRAY,
@@ -952,7 +952,7 @@ def excluded(rel, cfg):
 def scan(source, rel, cfg, skipped=None):
     """Findings in one file's `source`."""
     try:
-        tree = ast.parse(source)
+        tree = parse_source(source, rel)
     except SyntaxError:
         return []
     aliases = import_map(tree)

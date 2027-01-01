@@ -16,7 +16,7 @@ from tqdm import tqdm
 
 from . import (
     __version__,
-    advise,
+    advise_cli,
     allocs,
     arrays,
     cgroup,
@@ -29,7 +29,6 @@ from . import (
     gate,
     gil,
     grouping,
-    hotspots,
     interpreter,
     memory_args,
     notes,
@@ -130,44 +129,7 @@ def parser():
         help="rank refactors by static estimates or --profile function times (never fails)",
     )
     _common(d)
-    d.add_argument("--top", type=int, default=20, help="items to show (0: all)")
-    d.add_argument(
-        "--per-kind",
-        type=int,
-        help="limit each kind (default: half the static top list, 0: unlimited)",
-    )
-    d.add_argument(
-        "--min-score",
-        type=float,
-        default=hotspots.DEFAULT_MIN_SCORE,
-        help="decibel-style score floor",
-    )
-    d.add_argument("--kind", nargs="+", help="only these kinds, e.g. PARALLEL JIT")
-    d.add_argument(
-        "--profile",
-        action="append",
-        help="pstats file (python -m cProfile -o out.prof ...), repeat to combine runs",
-    )
-    d.add_argument(
-        "--include-dependency",
-        metavar="PATH",
-        action="append",
-        default=[],
-        help="also scan profiled Python files under this dependency (repeatable)",
-    )
-    d.add_argument(
-        "--churn",
-        metavar="PATH",
-        help="with --profile, show Memray allocation volume from churn facts",
-    )
-    d.add_argument(
-        "--include-unprofiled",
-        action="store_true",
-        help="with --profile, also list functions it never saw run (score 0)",
-    )
-    d.add_argument(
-        "--min-trip", type=int, help="smallest literal loop length considered"
-    )
+    advise_cli.arguments(d)
     v = sub.add_parser("vectorize", help="report loops that numpy should replace")
     _common(v)
     v.add_argument("--likely", action="store_true", help="include unproved matches")
@@ -180,60 +142,6 @@ def parser():
     r.add_argument("--min-score", type=float, default=0.3)
     memory_args.arguments(sub, BACKENDS)
     return ap
-
-
-def _advise(a):
-    cfg = load_config(a.config, roots=a.roots or None, vectorize_min_trip=a.min_trip)
-    if a.reached_by and not reached.collect(cfg, a.reached_by):
-        return 2
-    files = sources.project_files(cfg.roots, cfg.base, cfg.exclude)
-    prof = None
-    if a.profile:
-        try:
-            prof = advise.Profile(*a.profile)
-        except (OSError, EOFError, TypeError, ValueError) as err:
-            print(f"pysayme: cannot read profile {a.profile}: {err}", file=sys.stderr)
-            return 2
-    if a.churn or a.include_dependency:
-        if prof is None:
-            print(
-                "pysayme: --churn and --include-dependency require --profile",
-                file=sys.stderr,
-            )
-            return 2
-        try:
-            for root in a.include_dependency:
-                prof.include(root, files, cfg)
-            if a.churn:
-                prof.allocations(a.churn)
-        except (KeyError, TypeError, ValueError, OSError) as err:
-            print(f"pysayme: {err}", file=sys.stderr)
-            return 2
-    if a.per_kind is not None and a.per_kind < 0:
-        print("pysayme: --per-kind must be nonnegative", file=sys.stderr)
-        return 2
-    found = advise.advise(
-        files,
-        cfg,
-        a.top,
-        a.min_score,
-        tuple(a.kind or ()),
-        prof,
-        a.include_unprofiled,
-        a.per_kind,
-    )
-    if found:
-        basis = (
-            "measured function times with estimated loop shares"
-            if prof
-            else "static estimates only. Use --profile with cProfile data to rank by function time"
-        )
-        print(f"pysayme: ranking by {basis}", file=sys.stderr)
-    for i, item in enumerate(found, 1):
-        print(f"{i:3d}. {item}")
-    if not found:
-        print("pysayme: nothing worth refactoring at this score")
-    return 0
 
 
 _SPREAD = frozenset(("-n", "--numprocesses", "-m", "-k", "--dist", "--maxprocesses"))
@@ -400,7 +308,7 @@ def _focus(command, env: dict, timeout: float, desc: str):
             command, env=env, stdout=output, stderr=subprocess.STDOUT, text=True
         ) as child:
             with tqdm(
-                total=timeout, desc=desc, unit="s", file=sys.stderr, leave=True
+                total=timeout, desc=desc, unit="s", file=sys.stderr, disable=None
             ) as progress:
                 timed_out = False
                 while child.poll() is None:
@@ -720,16 +628,12 @@ def _confirm_peaks(args, pair, peaks, rules):
                 file=sys.stderr,
             )
             return None
-        if baseline:
-            passed = {
-                r["key"] for r in checks if r.get("baseline_max", r["a"]) >= r["b"]
-            }
-            reason = "peak reached by baseline"
-        else:
-            passed = peaks.difference(
-                r["key"] for r in policy.regressions(checks, rules)
-            )
-            reason = "peak increase did not recur"
+        passed = peaks.difference(r["key"] for r in policy.regressions(checks, rules))
+        reason = (
+            "peak within limits of baseline"
+            if baseline
+            else "peak increase did not recur"
+        )
         for key in sorted(passed - cleared):
             print(f"pysayme: {key} {reason} in {path}", file=sys.stderr)
         cleared.update(passed)
@@ -960,7 +864,7 @@ def main(argv=None):
         "retention": retention.run,
         "org": org.run,
         "vectorize": _vectorize,
-        "advise": _advise,
+        "advise": advise_cli.run,
         "peak": _peak,
         "churn": _churn_cmd,
     }

@@ -1,6 +1,5 @@
 """Advisory cross-repository groups of normalized Python bodies."""
 
-import ast
 import json
 import re
 import sys
@@ -41,7 +40,7 @@ def _scan(args, repo):
             if any(fnmatchcase(f"{name}/{path}", p) for p in args.exclude):
                 continue
             try:
-                tree = ast.parse(data, filename=path)
+                tree = extract.parse_source(data, filename=path)
                 shapes = list(extract.shapes(tree, args.min_shingles))
             except (SyntaxError, ValueError, RecursionError, OverflowError) as error:
                 errors.append(f"{name}/{path} ({type(error).__name__})")
@@ -99,7 +98,7 @@ def audit(args):
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = pool.map(lambda repo: _scan(args, repo), selected)
         for info, entries, warnings in tqdm(
-            results, total=len(selected), desc="Repositories"
+            results, total=len(selected), desc="Repositories", disable=None
         ):
             repositories.append(info)
             errors.extend(warnings)

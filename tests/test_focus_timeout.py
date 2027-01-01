@@ -23,7 +23,9 @@ def fixture_project(tmp_path):
     )
 
 
-def test_focus_timeout_is_bounded_and_shows_progress(capsys):
+@pytest.mark.parametrize("terminal", [True, False])
+def test_focus_timeout_is_bounded_and_shows_progress(capsys, monkeypatch, terminal):
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: terminal)
     done, timed_out = cli._focus(
         [sys.executable, "-c", "import time; time.sleep(2)"],
         os.environ,
@@ -32,7 +34,7 @@ def test_focus_timeout_is_bounded_and_shows_progress(capsys):
     )
     assert timed_out
     assert done.returncode != 0
-    assert "focus fixture" in capsys.readouterr().err
+    assert ("focus fixture" in capsys.readouterr().err) == terminal
 
 
 def test_focus_returns_successful_child_output():

@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 from . import churn, dataflow
 from .passes import analysis
-from .vecexpr import _assigned_name, _text
+from .vecexpr import SCALARS, _assigned_name, _text
 
 DEFAULT_MIN_SCORE = 10.0
 MIN_SLICE_SECONDS = (10 ** (DEFAULT_MIN_SCORE / 10) - 1) / 1000
@@ -95,6 +95,41 @@ class Profile:
         for row in self._matches(*key):
             self.locations[row[:3]] = location
 
+    def mark_paths(self, items, entry_points):
+        """Mark missing paths in the observed graph, traversing external callees too."""
+        roots = defaultdict(set)
+        for location in self.locations.values():
+            path, name = location
+            roots[name].add(location)
+            roots[f"{path}:{name}"].add(location)
+        selected = set()
+        for entry in entry_points:
+            if not roots[entry]:
+                raise ValueError(f"no profiled entry point {entry}")
+            if len(roots[entry]) > 1:
+                raise ValueError(
+                    f"ambiguous entry point {entry}, specify PATH:QUALNAME"
+                )
+            selected.update(roots[entry])
+        seen = {key for key, loc in self.locations.items() if loc in selected}
+        pending = list(seen)
+        while pending:
+            for child in self._out.get(pending.pop(), ()):
+                if child not in seen:
+                    seen.add(child)
+                    pending.append(child)
+        reached = {self.locations[key] for key in seen if key in self.locations}
+        return [
+            (
+                item
+                if (item.path, item.qualname) in reached
+                else item._replace(
+                    why=f"no profiled path from selected entry points. {item.why}"
+                )
+            )
+            for item in items
+        ]
+
     def collapse(self, items):
         """Hide inclusive wrapper allocations only when a deeper finding is visible."""
         allocations = {(i.path, i.qualname) for i in items if i.kind == "ALLOCATION"}
@@ -177,15 +212,21 @@ class Profile:
                     self.sources[key] = (source, amount)
 
 
+class _Edge(NamedTuple):
+    name: str
+    calls: int
+    seconds: float
+
+
 def _edge_counts(scope, edges):
-    """Map the root read of an unambiguous direct call to its observed call count."""
+    """Map the root read of an unambiguous direct call to its measured edge."""
     counts, sites = defaultdict(list), defaultdict(list)
-    for (_, _, name), (calls, _) in edges.items():
+    for (_, _, name), (calls, seconds) in edges.items():
         if name.startswith("<method '"):
             name = name.split("'")[1]
         elif name.startswith("<built-in "):
             name = name.rstrip(">").split()[-1].split(".")[-1]
-        counts[name].append(calls)
+        counts[name].append(_Edge(name, calls, seconds))
     direct = {n.func for n in scope.nodes() if isinstance(n, ast.Call)}
     for node in scope.nodes():
         if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(
@@ -211,22 +252,22 @@ def _edge_counts(scope, edges):
     }
 
 
-def profile_trips(scope, edges, calls):
-    """Mean iterations per invocation from calls dominating every loop backedge."""
+def profile_loops(scope, edges, calls):
+    """Mean trip counts and the costliest direct call dominating every backedge."""
     if not edges or not calls or not scope.iterations():
-        return {}
+        return {}, {}
     counts = _edge_counts(scope, edges)
     if not counts:
-        return {}
+        return {}, {}
     graph = scope.graph()
     if graph.complete:
         flow = scope.flow()
     else:
         if graph.unsupported - {"FunctionDef", "AsyncFunctionDef", "With"}:
-            return {}
+            return {}, {}
         graph = scope.graph(True)
         if not graph.complete:
-            return {}
+            return {}, {}
         flow = dataflow.analyze(graph)
     return _loop_means(graph, flow, counts, calls)
 
@@ -236,6 +277,7 @@ def _loop_means(graph, flow, counts, calls):
     totals = {None: calls}
     ends = {None: [graph.exit]}
     claimed = set()
+    timings = {}
     # Regions are registered inside out. Each call belongs to its innermost loop.
     for node, loop in graph.loops.items():
         body = graph.starts[node.body[0]]
@@ -252,8 +294,11 @@ def _loop_means(graph, flow, counts, calls):
             and all(flow.dominates(b, end) for end in ends[node])
         }
         claimed.update(loop.blocks)
-        if len(observed) == 1:
-            totals[node] = observed.pop()
+        if len({edge.calls for edge in observed}) == 1:
+            edge = max(observed, key=lambda e: (e.seconds, e.name))
+            totals[node] = edge.calls
+            if edge.calls and edge.seconds:
+                timings[node] = (edge.name, edge.seconds / edge.calls)
 
     trips = {}
     for node, loop in graph.loops.items():
@@ -266,7 +311,7 @@ def _loop_means(graph, flow, counts, calls):
             continue
         total = totals[node]
         trips[node] = total / entries if total % entries else total // entries
-    return trips
+    return trips, timings
 
 
 def _dependency(source, roots):
@@ -332,24 +377,101 @@ def _metadata(parent):
 
 
 def _uses(fn, scope):
-    """Single reads of unambiguous local bindings, excluding metadata."""
+    """Reads of unambiguous local bindings, excluding metadata and captured names."""
     parents = {
         child: node for node in ast.walk(fn) for child in ast.iter_child_nodes(node)
     }
-    reads = {}
+    uses = defaultdict(list)
     own = set(scope.nodes())
+    captured = set()
     for node, parent in parents.items():
         if (
             isinstance(node, ast.Name)
             and isinstance(node.ctx, ast.Load)
             and not _metadata(parent)
+            and scope.single(node.id)
         ):
-            reads[node.id] = (
-                node
-                if node in own and node.id not in reads and scope.single(node.id)
-                else None
-            )
-    return parents, reads
+            if node in own:
+                uses[node.id].append(node)
+            else:
+                captured.add(node.id)
+    for name in captured:
+        uses.pop(name, None)
+    return parents, uses
+
+
+def _single(uses, name):
+    reads = uses.get(name, ())
+    return reads[0] if len(reads) == 1 else None
+
+
+_REDUCTIONS = frozenset(
+    "min max amin amax argmin argmax ptp sum prod mean median std var any all "
+    "count_nonzero nanmin nanmax nansum nanmean nanargmin nanargmax".split()
+)
+
+
+def _consumer(value, parents, scope):
+    """One array method or NumPy call whose first argument is the value."""
+    parent = parents[value]
+    if isinstance(parent, ast.Attribute):
+        call = parents[parent]
+        if isinstance(call, ast.Call) and call.func is parent:
+            return call, parent.attr, call.args
+    elif isinstance(parent, ast.Call) and parent.args and parent.args[0] is value:
+        full = scope.res(parent.func) or ""
+        if full.startswith("numpy."):
+            return parent, full.removeprefix("numpy."), parent.args[1:]
+    return None, None, ()
+
+
+def _scalar_reduction(call, args, coordinates):
+    if len(args) > 1 or any(k.arg is None for k in call.keywords):
+        return False
+    axis = next((k.value for k in call.keywords if k.arg == "axis"), None)
+    if args:
+        axis = args[0]
+    return (
+        axis is None
+        or isinstance(axis, ast.Constant)
+        and (axis.value is None or coordinates and axis.value == 0)
+    )
+
+
+def _reduction(values, parents, uses, scope):
+    """Require every data use to end in a scalar or coordinate reduction."""
+    pending = [(value, False) for value in values]
+    terminal = None
+    visited = set()
+    while pending:
+        value, coordinates = pending.pop()
+        if value in visited:
+            return None
+        visited.add(value)
+        value = _transformed(value, parents, scope)
+        parent = parents[value]
+        if isinstance(parent, ast.Assign) and len(parent.targets) == 1:
+            target = parent.targets[0]
+            names = target.elts if isinstance(target, ast.Tuple) else [target]
+            for name in names:
+                if not isinstance(name, ast.Name) or not uses.get(name.id):
+                    return None
+                pending.extend((read, coordinates) for read in uses[name.id])
+        elif isinstance(parent, ast.Compare):
+            pending.append((parent, False))
+        else:
+            call, op, args = _consumer(value, parents, scope)
+            if (
+                op in {"nonzero", "argwhere", "where", "flatnonzero"}
+                and not args
+                and not call.keywords
+            ):
+                pending.append((call, op == "argwhere"))
+            elif op in _REDUCTIONS and _scalar_reduction(call, args, coordinates):
+                terminal = call
+            else:
+                return None
+    return terminal
 
 
 def _crop(value, parent, scope):
@@ -421,8 +543,8 @@ def _rebound_crop(name, scope, parents, start=None):
     return None
 
 
-def crop_helpers(scopes):
-    """Sole cropped arguments of same-file helpers keyed by position and name."""
+def result_helpers(scopes):
+    """Cropped or reduced arguments of same-file helpers by position and name."""
     helpers = {}
     definitions = Counter(qual for qual, _, _ in scopes)
     for qual, fn, scope in scopes:
@@ -432,14 +554,19 @@ def crop_helpers(scopes):
             or fn.decorator_list
         ):
             continue
-        if not any(isinstance(n, ast.Subscript) for n in scope.nodes()):
+        if not any(
+            isinstance(n, ast.Subscript)
+            or isinstance(n, ast.Attribute)
+            and n.attr in _REDUCTIONS
+            for n in scope.nodes()
+        ):
             continue
-        parents, reads = _uses(fn, scope)
+        parents, uses = _uses(fn, scope)
         args = fn.args
         positions = args.posonlyargs + args.args
         cropped = {}
         for i, param in enumerate(positions + args.kwonlyargs):
-            read = reads.get(param.arg)
+            read = _single(uses, param.arg)
             if read:
                 read = _transformed(read, parents, scope)
             window = (
@@ -451,6 +578,8 @@ def crop_helpers(scopes):
                 and isinstance(parents[read], ast.Assign)
             ):
                 window = _rebound_crop(param.arg, scope, parents)
+            if window is None:
+                window = _reduction(uses.get(param.arg, ()), parents, uses, scope)
             if window:
                 if i < len(positions):
                     cropped[i] = window
@@ -461,7 +590,7 @@ def crop_helpers(scopes):
     return helpers
 
 
-def _helper_crop(value, parents, helpers, scope, qual):
+def _helper_result(value, parents, helpers, scope, qual):
     """Resolve a direct argument to one helper, without following arbitrary dispatch."""
     arg = parents[value]
     call = parents[arg] if isinstance(arg, ast.keyword) else arg
@@ -493,10 +622,10 @@ def _helper_crop(value, parents, helpers, scope, qual):
     return helpers.get(name, {}).get(key)
 
 
-def _window(call, parents, reads, helpers, scope, qual):
+def _window(call, parents, uses, helpers, scope, qual):
     value = _transformed(call, parents, scope)
     while local := _assigned_name(parents[value]):
-        read = reads.get(local)
+        read = _single(uses, local)
         if read is None:
             if scope.binds[local] > 1:
                 return _rebound_crop(local, scope, parents, parents[value].targets[0])
@@ -511,24 +640,58 @@ def _window(call, parents, reads, helpers, scope, qual):
     parent = parents[value]
     if _crop(value, parent, scope):
         return parent
-    return _helper_crop(value, parents, helpers, scope, qual)
+    return _helper_result(value, parents, helpers, scope, qual)
 
 
-def _windows(fn, scope, helpers, qual):
-    """Group cropped sites by callee since cProfile times the entire edge."""
-    parents, reads = _uses(fn, scope)
+_PARTIAL_RESULTS = {
+    "cropped": (
+        "SLICED_RESULT",
+        "window",
+        "if equivalent, compute only the requested region for small slices",
+    ),
+    "reduced": (
+        "REDUCED_RESULT",
+        "reduction",
+        "if the result is large, compute the summary or bounds directly",
+    ),
+}
+
+
+def _results(fn, scope, helpers, qual, external):
+    """Group partial uses by callee since cProfile times the entire edge."""
+    parents, uses = _uses(fn, scope)
     calls = defaultdict(list)
     for node in scope.nodes():
         if isinstance(node, ast.Call):
             full = scope.res(node.func) or ast.unparse(node.func)
             calls[full.split(".")[-1]].append(node)
     for name, sites in calls.items():
-        crops = []
+        matches = external.get(name, ())
+        if len(matches) != 1:
+            continue
+        dep, seconds, count = matches[0]
+        if seconds < MIN_SLICE_SECONDS or (
+            dep.name in {"numpy", "scipy"} and name in _TUPLE_RESULTS
+        ):
+            continue
+        groups = defaultdict(list)
         for call in sites:
-            if window := _window(call, parents, reads, helpers, scope, qual):
-                crops.append((call, window))
-        if crops:
-            yield name, crops, len(sites)
+            result = _window(call, parents, uses, helpers, scope, qual)
+            if result is None:
+                result = _reduction([call], parents, uses, scope)
+            if isinstance(result, ast.Subscript):
+                groups["cropped"].append((call, result))
+            elif result and name not in SCALARS and name not in _REDUCTIONS:
+                groups["reduced"].append((call, result))
+        for use, group in groups.items():
+            call, result = group[0]
+            unit = "call" if count == 1 else "calls"
+            detail = f"{dep.name}.{name} ({count} {unit})"
+            if len(sites) > 1:
+                detail += f" across {len(sites)} call sites ({len(group)} {use})"
+            kind, label, action = _PARTIAL_RESULTS[use]
+            detail += f", {label} {_text(result)} at line {result.lineno}"
+            yield call, kind, seconds, detail, action
 
 
 def _allocation_action(profile, key):
@@ -548,14 +711,14 @@ class Evidence:  # pylint: disable=too-few-public-methods
         self.deps = Counter()
         self.masked = 0.0
         roots = [Path(os.path.abspath(cfg.base / root)) for root in cfg.roots]
-        for (path, _, name), (_, seconds) in edges.items():
+        for (path, _, name), (count, seconds) in edges.items():
             dep = (
                 _dependency(Path(os.path.abspath(cfg.base / path)), roots)
                 if path.endswith(".py")
                 else None
             )
             if dep and seconds:
-                self.external[name].append((dep, seconds))
+                self.external[name].append((dep, seconds, count))
                 self.deps[dep] += seconds
                 if "/numpy/ma/" in "/" + path or (
                     "numpy" in Path(path).parts and name.startswith("nan")
@@ -616,28 +779,9 @@ class Evidence:  # pylint: disable=too-few-public-methods
                 )
             )
         if self.external:
-            for name, crops, sites in _windows(fn, scope, helpers, self.qual):
-                matches = self.external.get(name, ())
-                if len(matches) != 1:
-                    continue
-                dep, seconds = matches[0]
-                if seconds < MIN_SLICE_SECONDS or (
-                    dep.name in {"numpy", "scipy"} and name in _TUPLE_RESULTS
-                ):
-                    continue
-                call, window = crops[0]
-                detail = f"{dep.name}.{name}"
-                if sites > 1:
-                    detail += f" across {sites} call sites ({len(crops)} cropped)"
+            for result in _results(fn, scope, helpers, self.qual, self.external):
                 items.append(
-                    self._item(
-                        call,
-                        "SLICED_RESULT",
-                        seconds,
-                        f"{detail}, window {_text(window)} at line {window.lineno}",
-                        "if equivalent, compute only the requested region for small slices",
-                        getattr(profile, "duration", 0),
-                    )
+                    self._item(*result, duration=getattr(profile, "duration", 0))
                 )
         key = f"{self.rel}:{self.qual}"
         volume = getattr(profile, "volumes", {}).get(key)

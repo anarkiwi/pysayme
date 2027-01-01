@@ -150,7 +150,9 @@ def corpus(dists, project_entries, depth=2, introspect=True):
     lib_trees = {}
     for name in dists:
         entries = [e for e in sources.dist_files(name) or [] if e[0].suffix == ".py"]
-        lib_trees[name] = list(extract.parsed(tqdm(entries, desc=name, leave=False)))
+        lib_trees[name] = list(
+            extract.parsed(tqdm(entries, desc=name, leave=False, disable=None))
+        )
     vocab, consts = vocabulary(t for ts in lib_trees.values() for t, *_ in ts)
     best = sources.naming(sources.indexes(dists, introspect=introspect))
     lib, background = {}, []
@@ -206,7 +208,7 @@ def ranked(lib, proj, background, top=5, min_info=8.0):
     lm = _matrix(lcounters, columns, idf)
     pm = _matrix([proj[k] for k in pkeys], columns, idf)
     out = {}
-    for lo in tqdm(range(0, len(pkeys), CHUNK), desc="rank", leave=False):
+    for lo in tqdm(range(0, len(pkeys), CHUNK), desc="rank", leave=False, disable=None):
         s = (pm[lo : lo + CHUNK] @ lm.T).toarray()
         best = np.maximum.reduceat(s, starts, axis=1)
         for r, row in enumerate(best):

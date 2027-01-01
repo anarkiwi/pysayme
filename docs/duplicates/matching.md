@@ -11,8 +11,11 @@ projects.
 ## Grouping copies in a monorepo
 
 Run `pysayme check --group` to rank connected groups of visible copy pairs
-by estimated repeated lines. Use `--all` to include allowlisted pairs.
-The gate still judges individual pairs and uses the same allowlist keys.
+by estimated repeated lines. Only pairs with identical normalized shingle
+sets (score 1 before rounding) connect groups and contribute to line totals.
+The report lists lower-scoring pairs separately as weak links, with their
+scores. Use `--all` to include allowlisted pairs. The gate still judges
+individual pairs and uses the same allowlist keys.
 Inlined functions, constants and other findings keep their individual lines.
 
 Each group counts the source spans of its project functions, keeping one
@@ -25,10 +28,14 @@ span for a dependency. Copies within one project count all spans except the
 longest. Pair totals can overlap across projects.
 
 Each project location shows how many other scanned files statically import
-its module. Absolute imports match dotted path suffixes, including possible
-matches under different source roots. Relative imports resolve from the
-importing directory. A module with no static importers may still be an entry
-point, loaded dynamically or imported from outside the scan.
+its module. Relative imports resolve from the importing directory.
+Absolute imports first search the importing file's project for matching
+dotted path suffixes, then the full scan. For `from utils import flow`,
+a local `utils.py` takes precedence over another project's `utils/flow.py`.
+When several files still match, each candidate shows the ambiguous importer
+count separately. An importer with both definite and ambiguous references
+to a module counts once as definite. A module with no static importers may
+still be an entry point, loaded dynamically or imported from outside the scan.
 
 ## Dependency scope
 

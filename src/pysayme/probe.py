@@ -20,6 +20,8 @@ from typing import NamedTuple
 
 import numpy as np
 
+from .extract import parse_source
+
 KINDS = ("bytes", "f8[]", "c16[]", "bool[]", "int", "float")
 FALLBACK = frozenset(("f8[]", "int"))
 UNKNOWN = frozenset()
@@ -153,7 +155,7 @@ def _ann(node, strict):  # pylint: disable=too-many-return-statements
         if node.value is None:
             return set()
         try:
-            return _ann(ast.parse(str(node.value), mode="eval").body, strict)
+            return _ann(parse_source(str(node.value), mode="eval").body, strict)
         except SyntaxError:
             return None
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
@@ -239,7 +241,7 @@ def doc_kinds(typ):
 @functools.lru_cache(maxsize=None)
 def _stub(path):
     try:
-        tree = ast.parse(Path(path).read_bytes())
+        tree = parse_source(Path(path).read_bytes())
     except (OSError, SyntaxError, ValueError):
         return {}
     out = {}
@@ -283,7 +285,7 @@ def _returned(obj):
     """The expression `obj`'s body returns when the body is that one return (or
     `obj` is that lambda), with its parameter names; else (None, ())."""
     try:
-        tree = ast.parse(inspect.cleandoc("\n" + inspect.getsource(obj)))
+        tree = parse_source(inspect.cleandoc("\n" + inspect.getsource(obj)))
     except (OSError, TypeError, SyntaxError, ValueError):
         return None, ()
     node = next(
