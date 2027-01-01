@@ -20,7 +20,7 @@ and elapsed duration. An argument's key is its name and value: a scalar by value
 by a digest of its dtype, shape and bytes, a list, tuple, dict or dataclass by what it
 holds. An argument
 that cannot be keyed (an object with no value to read, a device tensor, an object array)
-makes the whole call ``unkeyable``: it is counted but never reported, so it can neither
+makes the whole call ``unkeyable``: it is left out of repeats, so it can neither
 hide a repeat nor invent one. Arguments are keyed before the call, so a function that
 overwrites its input is keyed by what it was given, and a call is keyed by signature, so
 ``fft(x, 8)`` and ``fft(x, n=8)`` are one op.
@@ -393,6 +393,7 @@ class Call:
     arguments: tuple = ()
     fft_dtype: str = ""
     result_bytes: int | None = None
+    unkeyable_argument: str = ""
 
 
 # -- keying ---------------------------------------------------------------------------------
@@ -592,8 +593,8 @@ def _named(bind, args: tuple, kwargs: dict) -> list[tuple[str, object]]:
     return [(f"#{at}", one) for at, one in enumerate(args)] + sorted(kwargs.items())
 
 
-def _key(bind, args: tuple, kwargs: dict) -> tuple[str, tuple, int, bool, tuple]:
-    """`(params, inputs, nbytes, unkeyable, arguments)` of a call, read before it runs.
+def _key(bind, args: tuple, kwargs: dict) -> tuple[str, tuple, int, str, tuple]:
+    """`(params, inputs, nbytes, unkeyable argument, arguments)` of a call, read before it runs.
 
     An ``out`` argument is where the result goes, and ``overwrite_*``, ``workers`` and
     ``check_finite`` are how it is computed, not what from, so none is part of the key
@@ -604,15 +605,16 @@ def _key(bind, args: tuple, kwargs: dict) -> tuple[str, tuple, int, bool, tuple]
     scalars: list = []
     arrays: list = []
     size = 0
+    name = "?"
     try:
         for name, value in _named(bind, args, kwargs):
             if name not in left and not name.startswith("overwrite_"):
                 start = len(scalars)
                 size += _walk(value, name, scalars, arrays)
                 arguments.append((name, tuple(scalars[start:])))
-    except _Unkeyable:
-        return "", (), 0, True, ()
-    return ",".join(scalars), tuple(arrays), size, False, tuple(arguments)
+    except Exception:  # pylint: disable=broad-exception-caught
+        return "", (), 0, name, ()
+    return ",".join(scalars), tuple(arrays), size, "", tuple(arguments)
 
 
 # -- the trace --------------------------------------------------------------------------------
@@ -798,17 +800,46 @@ def _started(code, _offset):
 
 
 def _library_call(code, _offset, function, _arg):
-    """Time direct calls to unwrapped public NumPy and SciPy functions."""
+    """Time direct calls to unwrapped library and project functions."""
     if not _monitored_file(code.co_filename):
         return sys.monitoring.DISABLE
     trace = _top()
     if trace is None or trace.depth():
         return None
-    spec = _library_spec(function)
+    spec = _library_spec(function) or _project_spec(function)
     if spec:
-        op, target = spec
-        _timings(trace)[id(sys._getframe(1))] = target, op, time.perf_counter()
+        op, target, project = spec
+        _timings(trace)[id(sys._getframe(1))] = target, op, project, time.perf_counter()
     return None
+
+
+@functools.cache
+def _project_source(path):
+    if not _monitored_file(path):
+        return False
+    rel = relative(path, settings()["base"])
+    return not testing(rel) and in_scope(rel)
+
+
+def _project_spec(function):
+    """Only suggest project functions reachable by a trace-pure name."""
+    kind = type(function)
+    if kind is types.MethodType:
+        function = function.__func__
+        kind = type(function)
+    if kind is not types.FunctionType:
+        return None
+    module = function.__module__
+    name = function.__qualname__
+    if (
+        not isinstance(module, str)
+        or module == "__main__"
+        or module not in sys.modules
+        or "<" in name
+        or not _project_source(function.__code__.co_filename)
+    ):
+        return None
+    return _python_spec(function, f"{module}:{name}", True)
 
 
 def _library_spec(function):
@@ -827,7 +858,11 @@ def _library_spec(function):
         return None
     op = f"{module.partition('._')[0]}:{name}"
     if kind is not types.FunctionType:
-        return op, function
+        return op, function, False
+    return _python_spec(function, op, False)
+
+
+def _python_spec(function, op, project):
     if (
         "__pysayme_wrapped__" in function.__dict__
         or inspect.isgeneratorfunction(function)
@@ -841,7 +876,7 @@ def _library_spec(function):
             _MONITOR["tool"], target, sys.monitoring.events.PY_RETURN
         )
         _TIMED.add(target)
-    return op, target
+    return op, target, project
 
 
 def _timings(trace):
@@ -858,10 +893,11 @@ def _elapsed(caller, target):
     pending = _timings(trace)
     entry = pending.get(id(caller))
     if entry and entry[0] is target:
-        _, op, began = pending.pop(id(caller))
+        _, op, project, began = pending.pop(id(caller))
         seconds = time.perf_counter() - began
         with trace._lock:
-            row = trace.untraced.setdefault(op, [0, 0.0])
+            costs = trace.projects if project else trace.untraced
+            row = costs.setdefault(op, [0, 0.0])
             row[0] += 1
             row[1] += seconds
 
@@ -882,6 +918,7 @@ def _monitor() -> bool:
         return True
     _INVOKED = threading.local()
     _monitored_file.cache_clear()
+    _project_source.cache_clear()
     # Never the debugger's or coverage's id (`TOOL_IDS`).
     events = sys.monitoring.events
     tool = watch(
@@ -1004,6 +1041,7 @@ class Trace:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _flushed: float = field(default_factory=time.monotonic)
     untraced: dict = field(default_factory=dict)
+    projects: dict = field(default_factory=dict)
 
     def _consumer(self) -> tuple[str, str]:
         return getattr(self._local, "consumer", (self._scope, self._tag))
@@ -1053,7 +1091,7 @@ class Trace:
                 self.scope,
                 size,
                 self.tag,
-                unkeyable,
+                bool(unkeyable),
                 func,
                 stack,
                 exact,
@@ -1064,6 +1102,7 @@ class Trace:
                     else ""
                 ),
                 _result_bytes(result),
+                unkeyable,
             )
             with self._lock:
                 self.calls.append(call)
@@ -1121,14 +1160,17 @@ class Trace:
         with self._lock:
             held, self.calls = self.calls, []
             costs, self.untraced = self.untraced, {}
+            projects, self.projects = self.projects, {}
             self._flushed = time.monotonic()
-        if held or costs:
+        if held or costs or projects:
             where = path or self.output
             os.makedirs(os.path.dirname(os.path.abspath(where)), exist_ok=True)
             with open(where, "a", encoding="utf-8") as out:
                 out.writelines(json.dumps(one.__dict__) + "\n" for one in held)
-                if costs:
-                    out.write(json.dumps({"untraced": costs}) + "\n")
+                if costs or projects:
+                    out.write(
+                        json.dumps({"untraced": costs, "projects": projects}) + "\n"
+                    )
 
 
 def _top() -> Trace | None:
@@ -1194,16 +1236,7 @@ def _recorded(op: str, function):
         trace._local.depth = 1
         try:
             where = _where(sys._getframe(1))
-            try:
-                key = _key(bind, args, kwargs)
-            except Exception:  # pylint: disable=broad-exception-caught
-                key = (
-                    "",
-                    (),
-                    0,
-                    True,
-                    (),
-                )  # an argument that fails to key is unkeyable
+            key = _key(bind, args, kwargs)
             begin = time.perf_counter()
             result = None
             try:
@@ -1540,6 +1573,7 @@ def start_child() -> None:
     def forked() -> None:
         trace.calls = []  # the forking process's to write
         trace.untraced = {}
+        trace.projects = {}
         trace.output = f"{out}.child-{os.getpid()}"
         trace._lock = threading.Lock()
         trace._flushed = time.monotonic()
@@ -1828,6 +1862,7 @@ def judge(
     min_bytes: int = MIN_BYTES,
     wide=None,
     tests: bool = False,
+    projects=None,
 ) -> tuple[dict, set, str]:
     """`({key: message}, occurred, notices)` of a traced run.
 
@@ -1840,7 +1875,7 @@ def judge(
     """
     total = sum(one["seconds"] for one in calls)
     repeats = _repeats(calls)
-    sections = _sections(calls, NOTICE_ROWS)
+    sections = _sections(calls, NOTICE_ROWS, projects)
     big = [one for one in repeats if one["nbytes"] >= min_bytes]
     held = [one for one in big if not tests and _testing(one["key"], wide)]
     gated = _fold([one for one in big if tests or not _testing(one["key"], wide)])
@@ -1856,6 +1891,7 @@ def judge(
         _many_lines(_fold(small), total),
         _shared_lines(sections),
         _sibling_lines(sections),
+        _coverage_lines(sections),
     ]
     text = "\n\n".join("\n".join(lines) for lines in parts if lines)
     return found, {one["key"] for one in repeats}, text
@@ -1890,7 +1926,8 @@ def _test_lines(rows: dict) -> list[str]:
         "function is test code; trace-tests = true gates them), most first:"
     ]
     return out + [
-        f"  {row['calls']:6d}  {key}" for key, row in _ranked(rows)[:TEST_ROWS]
+        f"  {row['calls']:6d}  {key}  {row['seconds']:.6g}s"
+        for key, row in _ranked(rows)[:TEST_ROWS]
     ]
 
 
@@ -1929,7 +1966,7 @@ def _written(path: str) -> list[str]:
     return sorted(set(glob.glob(path)) | set(_companions(path)))
 
 
-def read(path: str, costs=None) -> list[dict]:
+def read(path: str, costs=None, projects=None) -> list[dict]:
     """The calls of a trace file and of the files beside it a worker or child wrote; a
     pattern in `path` names its files."""
     names = _written(path)
@@ -1941,9 +1978,12 @@ def read(path: str, costs=None) -> list[dict]:
             for row in (json.loads(line) for line in lines if line.strip()):
                 if "untraced" not in row:
                     calls.append(row)
-                elif costs is not None:
-                    for op, (count, seconds) in row["untraced"].items():
-                        entry = costs.setdefault(
+                    continue
+                for key, table in (("untraced", costs), ("projects", projects)):
+                    if table is None:
+                        continue
+                    for op, (count, seconds) in row.get(key, {}).items():
+                        entry = table.setdefault(
                             op, {"op": op, "calls": 0, "seconds": 0.0}
                         )
                         entry["calls"] += count
@@ -1959,7 +1999,27 @@ def _listed(rows: list[dict]) -> list[dict]:
     ]
 
 
-def _sections(calls: list[dict], top: int) -> dict:
+def _coverage_lines(data):
+    out = []
+    if data["unkeyable"]:
+        out.append(
+            f"{plural(data['unkeyable'], 'unkeyable call')} excluded from repeat detection:"
+        )
+        for row in data["unkeyable_calls"]:
+            out.append(
+                f"  {plural(row['calls'], 'call')}  {row['op']}  "
+                f"argument {row['argument']}  via {row['site']}"
+            )
+    if data["projects"]:
+        out.append(
+            "Repeated project calls by inclusive time (consider trace-pure for pure functions):"
+        )
+        for row in data["projects"]:
+            out.append(f"  {row['seconds']:.6g}s  {row['calls']} calls  {row['op']}")
+    return out
+
+
+def _sections(calls: list[dict], top: int, projects=None) -> dict:
     """The report's counts and its `duplicates`, `shared` and `siblings` rows."""
     duplicates, siblings = analyse(calls)
     folded = merge_scopes(duplicates)
@@ -1970,7 +2030,22 @@ def _sections(calls: list[dict], top: int) -> dict:
         if key not in seen:
             seen.add(key)
             distinct.append(row)
+    missed = {}
+    for call in calls:
+        if call.get("unkeyable"):
+            op, arg = call["op"], call.get("unkeyable_argument") or "?"
+            entry = missed.setdefault(
+                (op, arg), {"op": op, "argument": arg, "site": call["site"], "calls": 0}
+            )
+            entry["calls"] += 1
     return {
+        "projects": sorted(
+            (row for row in (projects or {}).values() if row["calls"] > 1),
+            key=lambda row: (-row["seconds"], row["op"]),
+        )[:top],
+        "unkeyable_calls": sorted(
+            missed.values(), key=lambda row: (-row["calls"], row["op"], row["argument"])
+        )[:top],
         "calls": len(calls),
         "unkeyable": sum(1 for c in calls if c.get("unkeyable")),
         "scopes": len({c["scope"] for c in calls}),
@@ -1986,7 +2061,10 @@ def _sections(calls: list[dict], top: int) -> dict:
 def analysis(paths: list[str], top: int = 25) -> dict:
     """The report as data, including aggregate timing for untraced operations."""
     costs = {}
-    data = _sections([one for path in paths for one in read(path, costs)], top)
+    projects = {}
+    data = _sections(
+        [one for path in paths for one in read(path, costs, projects)], top, projects
+    )
     data["untraced"] = sorted(
         costs.values(), key=lambda row: (-row["seconds"], row["op"])
     )[:top]
@@ -2041,7 +2119,7 @@ def report(paths: list[str] | str, top: int = 25) -> str:
             f" in {len(row['scopes']):3d} runs  {row['op']}({row['params'][:60]})"
             f"{_retained(row)}\n      via {' | '.join(row['paths'])}"
         )
-    for lines in (_shared_lines(data), _sibling_lines(data)):
+    for lines in (_shared_lines(data), _sibling_lines(data), _coverage_lines(data)):
         out += [""] + lines if lines else []
     if data["untraced"]:
         out += ["", "== library calls seen but not traced, by total time"]

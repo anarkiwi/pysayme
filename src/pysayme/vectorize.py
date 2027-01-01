@@ -9,7 +9,7 @@ Three static steps per function (see docs/efficiency/vectorize.md):
    translate raises `_Opaque` and the loop stays silent.
 3. *Cost*: loops over small literal ranges and arrays are skipped.
 
-Each `Finding` is keyed ``path:qualname -> numpy:callable`` like the other modes, so
+Each `Finding` is keyed ``path:qualname -> library:callable`` like the other modes, so
 the allowlist, its reasons, and its shrink-only rule apply unchanged.
 """
 
@@ -56,6 +56,7 @@ from .vecexpr import (
     _np,
     _offset,
     _own,
+    _pandas_growth,
     _stores,
     _target,
     _text,
@@ -838,40 +839,38 @@ class _Finder:
         )
 
     def grow(self, loop):
-        if isinstance(loop, ast.For):
-            src = self.sc.source(loop.iter, loop.target)
-            if src is None and not self.sc.kind(_array(loop.iter)):
-                if not (
-                    isinstance(loop.iter, ast.Call)
-                    and self.sc.res(loop.iter.func) == "range"
-                ):
-                    return
+        array_loop = (
+            isinstance(loop, ast.While)
+            or self.sc.source(loop.iter, loop.target) is not None
+            or self.sc.kind(_array(loop.iter))
+            or isinstance(loop.iter, ast.Call)
+            and self.sc.res(loop.iter.func) == "range"
+        )
         for s in _own(loop.body):
             name = _assigned_name(s)
-            if name is not None:
-                v = s.value
-                if isinstance(v, ast.Call) and self.sc.res(v.func) in GROWERS:
-                    if any(
-                        isinstance(n, ast.Name) and n.id == name
-                        for a in v.args
-                        for n in ast.walk(a)
-                    ) and not _read_elsewhere(loop, s, name):
-                        self.add(
-                            s,
-                            "GROW",
-                            "concatenate",
-                            "collect the pieces in a list, `np.concatenate` once",
-                        )
-                        return
+            if not name or not isinstance(s.value, ast.Call):
+                continue
+            call = s.value
+            full = self.sc.res(call.func)
+            if full == "pandas.concat" and _pandas_growth(call, name):
+                target, op = full, ast.unparse(call.func)
+            elif (
+                array_loop
+                and full in GROWERS
+                and any(name in _names(arg) for arg in call.args)
+            ):
+                target, op = "concatenate", "np.concatenate"
+            else:
+                continue
+            if not _read_elsewhere(loop, s, name):
+                self.add(
+                    s, "GROW", target, f"collect the pieces in a list, `{op}` once"
+                )
+                return
 
 
 def _read_elsewhere(loop, grow, name):
-    """Whether the loop reads `name` anywhere but in the statement that grows it.
-
-    An array that is filtered, trimmed, measured or tested on each pass (a sliding window, an
-    overlap carry, a stop rule) is not an accumulation: collecting pieces for one concatenate
-    would change what those reads see.
-    """
+    """Does another read in the loop require the intermediate result?"""
     inside = {id(n) for n in ast.walk(grow)}
     scope = list(loop.body) + ([loop.test] if isinstance(loop, ast.While) else [])
     return any(
@@ -957,11 +956,14 @@ def scan(source, rel, cfg, skipped=None):
         return []
     aliases = import_map(tree)
     imported = array_imported(aliases, cfg)
-    if not imported and (skipped is None or "for" not in source):
+    pandas = any(v in {"pandas", "pandas.concat"} for v in aliases.values())
+    if not (imported or pandas) and (skipped is None or "for" not in source):
         return []
     out = []
     for qual, _, sc in scopes(tree, cfg, aliases):
-        findings = sc.findings(rel, qual) if imported else ()
+        findings = sc.findings(rel, qual) if imported or pandas else ()
+        if not imported:
+            findings = [f for f in findings if f.target == "pandas.concat"]
         out.extend(findings)
         if skipped is not None:
             skipped.update(

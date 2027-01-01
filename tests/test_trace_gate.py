@@ -117,6 +117,7 @@ def test_a_repeat_fails_the_run_naming_its_key(proj):
         ]
     )
     assert sum(line.endswith(f"[{KEY}]") for line in res.outlines) == 1
+    res.stdout.fnmatch_lines(["*consider trace-pure*", "*s  2 calls  pkg.dsp:smooth"])
     res.stdout.no_fnmatch_line("*numpy.fft:fft*")
     res.stderr.fnmatch_lines(["pysayme: tracing repeated computation into *"])
     assert trace.read(str(proj.path / ".pysayme" / "trace.jsonl"))
@@ -274,7 +275,11 @@ def test_check_trace_judges_the_traced_run(proj, capsys):
     edit(proj, allow={KEY: "deliberate", SMALL: "tiny"})
     assert main(["check", "--config", path]) == 0  # trace = true traces as well
     captured = capsys.readouterr()
-    assert captured.out == "" and "traced run exited" in captured.err
+    assert (
+        "2 calls  pkg.dsp:smooth" in captured.out
+        and "traced run exited" in captured.err
+    )
+    assert "pkg.dsp:pipeline" not in captured.out
     assert main(["check", "--config", path, "--all"]) == 0
     assert f"[{KEY}]" in capsys.readouterr().out
 
@@ -337,7 +342,7 @@ def test_test_driven_repeats_are_gated_with_trace_tests(proj):
         [
             "1 test-driven repeat left out of the gate (the shared function is test "
             "code; trace-tests = true gates them), most first:",
-            f"       1  {direct}",
+            f"       1  {direct}  *s",
         ]
     )
     edit(proj, "trace = true", "trace = true\ntrace-tests = true")

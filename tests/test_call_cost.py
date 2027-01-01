@@ -92,3 +92,21 @@ def test_included_extension_and_numpy_wrapper_remain_visible(tmp_path, capsys):
     assert "Largest included call (inclusive): 19.4s  app.py run ->" in out
     assert "CALL_COST" in out and "measured 19s" in out and "resize" in out
     assert "DEPENDENCY" not in out
+
+
+def test_combined_external_time_separates_jit(tmp_path, capsys):
+    app = tmp_path / "app.py"
+    app.write_text("def run(x): return solve(kernel(x))\n")
+    key = (str(app), 1, "run")
+    stats = {key: (1, 1, 0.2, 4, {})}
+    for path, name, seconds in [
+        ("/site-packages/numba/core/dispatcher.py", "_compile_for_args", 1.4),
+        ("~", "<kernel>", 1.3),
+        ("/site-packages/scipy/solver.py", "solve", 1.1),
+    ]:
+        stats[path, 1, name] = (1, 1, seconds, seconds, {key: (1, 1, seconds, seconds)})
+    assert cli.main(_args(tmp_path, stats)) == 0
+    out = capsys.readouterr().out
+    assert "JIT_COMPILE" in out and "measured 1.4s in JIT compilation" in out
+    assert "CALL_COST" in out and "measured 2.4s in external calls" in out
+    assert "scipy 1.1s" in out and "<kernel> 1.3s" in out

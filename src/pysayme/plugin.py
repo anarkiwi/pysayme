@@ -219,11 +219,12 @@ class TraceGate:
         if running is not None:
             running.dump()
         try:
-            calls = trace.read(trace.settings()["output"])
+            projects = {}
+            calls = trace.read(trace.settings()["output"], projects=projects)
         except FileNotFoundError:
             calls = []
         cfg = _config.load_config(self.pyproject, discover=False)
-        self.result = gate.check_trace(cfg, calls, self.deselected)
+        self.result = gate.check_trace(cfg, calls, self.deselected, projects)
         say(
             f"traced {len(calls)} calls: {len(self.result.new)} new repeats, "
             f"{len(self.result.found)} found in {time.monotonic() - self.start:.1f}s"

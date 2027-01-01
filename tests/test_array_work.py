@@ -3,8 +3,9 @@
 import marshal
 
 import pytest
+from test_hotspots import _run
 
-from pysayme import Config, advise, load_config
+from pysayme import Config, advise, load_config, vectorize
 
 
 def _images(body, kind):
@@ -88,12 +89,13 @@ def test_small_rectangular_or_unresolved_kernel(kernel):
     assert not _images(f"return cv2.dilate(image, {kernel})", "MORPHOLOGY")
 
 
-def test_dynamic_dilation_with_direct_profile_edge(tmp_path):
+@pytest.mark.parametrize("label", ["<built-in function cv2.dilate>", "<dilate>"])
+def test_dynamic_dilation_with_direct_profile_edge(tmp_path, label):
     path = tmp_path / "image.py"
     key = (str(path), 2, "f")
     stats = {
         key: (1, 1, 1, 12, {}),
-        ("~", 0, "<built-in function cv2.dilate>"): (4, 4, 2, 2, {key: (4, 4, 2, 2)}),
+        ("~", 0, label): (4, 4, 2, 2, {key: (4, 4, 2, 2)}),
     }
     output = tmp_path / "out.prof"
     output.write_bytes(marshal.dumps(stats))
@@ -141,3 +143,98 @@ def test_one_project_helper(tmp_path, target):
     helper.write_text("def bounds(image): return image, image.max()")
     items = advise.advise(files, load_config(config), profile=advise.Profile(output))
     assert all(i.kind != "REDUCED_RESULT" for i in items)
+
+
+def test_reduction_sites_share_one_timing(tmp_path):
+    source = """import numpy as np
+def f(image, regions):
+    for region in regions:
+        x = np.sum(image)
+        y = np.sum(image)
+    return x, y
+"""
+    key = ("image.py", 2, "f")
+    stats = {
+        key: (1, 1, 0.7, 14.1, {}),
+        ("numpy.py", 5, "sum"): (
+            3000,
+            3000,
+            13.4,
+            13.4,
+            {key: (3000, 3000, 13.4, 13.4)},
+        ),
+    }
+    output = tmp_path / "out.prof"
+    output.write_bytes(marshal.dumps(stats))
+    items = advise.scan(source, "image.py", Config(), profile=advise.Profile(output))
+    (item,) = [f for f in items if f.kind == "ARRAY_RESCAN"]
+    assert "13.4s over 3000 calls" in item.why
+    assert "shared across 2 call sites on lines 4, 5" in item.why
+    assert "~3000 iterations" not in item.why
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return cv2.boundingRect(cv2.erode(src=transform(x), kernel=k))",
+        "return cv2.countNonZero(src=cv2.dilate(transform(x), k))",
+        "m = transform(x)\nm = cv2.erode(m, k)\nreturn cv2.minMaxLoc(m)",
+        "def bounds(m): return cv2.boundingRect(array=m)\nreturn bounds(transform(x))",
+        "return cv2.meanStdDev(src=transform(x))",
+        "return np.max(a=transform(x))",
+    ],
+)
+def test_image_summaries(tmp_path, body):
+    (item,) = _run(
+        tmp_path, "import cv2\nimport numpy as np\n" + body, [("~", "<transform>", 0.4)]
+    )
+    assert item.kind == "REDUCED_RESULT" and "transform" in item.why
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return other.boundingRect(transform(x))",
+        "return cv2.boundingRect(cv2.erode(x, transform(x)))",
+        "return cv2.mean(x, mask=transform(x))",
+        "return cv2.countNonZero(cv2.dilate(transform(x), k, dst=output))",
+        "m = transform(x)\nreturn cv2.boundingRect(m), m",
+    ],
+)
+def test_image_summary_needs_a_single_data_path(tmp_path, body):
+    assert not _run(tmp_path, "import cv2\n" + body, [("~", "<transform>", 0.4)])
+
+
+@pytest.mark.parametrize(
+    "imports, expr",
+    [
+        ("import pandas as pd", "pd.concat([x, row], ignore_index=True)"),
+        ("from pandas import concat as join", "join(objs=(x, row))"),
+    ],
+)
+def test_pandas_concat_growth_without_numpy(imports, expr):
+    source = f"""{imports}
+def stack(rows, x):
+    for row in rows:
+        x = {expr}
+    return x
+"""
+    (item,) = vectorize.scan(source, "work.py", Config())
+    assert item.idiom == "GROW" and item.key() == "work.py:stack -> pandas:concat"
+    assert "pandas.concat" in str(item) and "numpy" not in str(item)
+    (advice,) = advise.scan(source, "work.py", Config())
+    assert advice.kind == "VECTORIZE" and "pandas.concat" in advice.action
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "x = pd.concat([row, other])",
+        "x = pd.concat([x.head(), row])",
+        "x = pd.concat([x, row]); inspect(x)",
+        "x = pd.concat([x, x])",
+    ],
+)
+def test_pandas_concat_needs_plain_accumulation(body):
+    source = f"import pandas as pd\ndef f(rows, x):\n    for row in rows: {body}"
+    assert not vectorize.scan(source, "work.py", Config())
