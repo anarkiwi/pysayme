@@ -731,7 +731,9 @@ class Workers:
             else:
                 self._idle[k] = worker
 
-        with tqdm(total=len(tasks), disable=not progress, **opts) as shown:
+        with tqdm(
+            total=len(tasks), disable=None if progress else True, **opts
+        ) as shown:
             lanes = [threading.Thread(target=lane, args=(k, shown)) for k in range(n)]
             self._halt.clear()
             for t in lanes:

@@ -50,6 +50,7 @@ from pathlib import Path
 import pytest
 
 from . import backend, churn, naming, recovery, trace, workers
+from .extract import parse_source
 
 ENV = "PYSAYME_CHURN"
 KEEP = ENV + "_KEEP"
@@ -94,7 +95,7 @@ class _Defs:
         if spans is None:
             spans = []
             try:
-                tree = ast.parse(Path(filename).read_text(encoding="utf-8"))
+                tree = parse_source(Path(filename).read_text(encoding="utf-8"))
             except (OSError, SyntaxError, UnicodeDecodeError, ValueError):
                 tree = None
             if tree is not None:

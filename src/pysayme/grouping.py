@@ -16,41 +16,91 @@ def metadata(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             spans[node.lineno] = node.end_lineno - node.lineno + 1
         elif isinstance(node, ast.Import):
-            imports.update((0, a.name) for a in node.names)
+            imports.update((0, a.name, "") for a in node.names)
         elif isinstance(node, ast.ImportFrom):
-            prefix = node.module or ""
-            if prefix:
-                imports.add((node.level, prefix))
-            imports.update(
-                (node.level, f"{prefix}.{a.name}" if prefix else a.name)
-                for a in node.names
-                if a.name != "*"
-            )
+            imports.update((node.level, node.module or "", a.name) for a in node.names)
     return spans, imports
 
 
-def _importers(files):
-    modules = defaultdict(set)
+def _resolve(indices, name, member):
+    """A from-import can name a submodule or a binding in its parent."""
+    child = (*name, member)
+    for index in indices:
+        if member and member != "*" and child in index:
+            return child, index[child]
+        if name in index:
+            return name, index[name]
+    while len(name) > 1:
+        name = name[:-1]
+        for index in indices:
+            if name in index:
+                return name, index[name]
+    return (), ()
+
+
+def _module_index(files, project):
+    """Index canonical paths for relative imports and dotted suffixes by project."""
+    exact, global_names = defaultdict(set), defaultdict(set)
+    local = defaultdict(lambda: defaultdict(set))
+    parts = {}
     for path in files:
-        parts = PurePosixPath(path).with_suffix("").parts
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        for start in range(len(parts)):
-            modules[".".join(parts[start:])].add(path)
-    importers = defaultdict(set)
+        source = PurePosixPath(path)
+        own = local[project(source.parent)]
+        names = source.with_suffix("").parts
+        if names[-1] == "__init__":
+            names = names[:-1]
+        parts[path] = names
+        exact[names].add(path)
+        for start in range(len(names)):
+            own[names[start:]].add(path)
+            global_names[names[start:]].add(path)
+
+    def resolve(path, level, module, member):
+        """Yield candidate files for a module and each package it imports."""
+        source = PurePosixPath(path)
+        name = tuple(module.split(".")) if module else ()
+        if level:
+            if level >= len(source.parents):
+                return
+            name = (*source.parents[level - 1].parts, *name)
+            indices = (exact,)
+        else:
+            indices = (local[project(source.parent)], global_names)
+        name, targets = _resolve(indices, name, member)
+        yield targets
+        for depth in range(1, len(name)):
+            yield {
+                "/".join((*parts[target][:-depth], "__init__.py")) for target in targets
+            }
+
+    return resolve
+
+
+def _importers(files, project):
+    """Count importing files once, separating unresolved module choices."""
+    resolve = _module_index(files, project)
+    incoming, ambiguous = defaultdict(set), defaultdict(set)
     for path, (_, imports) in files.items():
-        for level, name in imports:
-            if level:
-                parents = PurePosixPath(path).parents
-                if level > len(parents):
-                    continue
-                name = ".".join((*parents[level - 1].parts, name))
-            while name:
-                for target in modules.get(name, ()):
-                    if target != path:
-                        importers[target].add(path)
-                name = name.rpartition(".")[0]
-    return importers
+        for spec in imports:
+            for targets in resolve(path, *spec):
+                sink = ambiguous if len(targets) > 1 else incoming
+                for target in targets:
+                    if target != path and target in files:
+                        sink[target].add(path)
+    return incoming, ambiguous
+
+
+def _hint(path, incoming, ambiguous):
+    if not path:
+        return ""
+    definite = incoming[path]
+    possible = ambiguous[path] - definite
+    if not definite and not possible:
+        return " (no static importers found)"
+    count = trace.plural(len(definite), "importing file")
+    if possible:
+        count += ", " + trace.plural(len(possible), "ambiguous importing file")
+    return f" ({count})"
 
 
 def _projects(base):
@@ -60,7 +110,7 @@ def _projects(base):
             return "."
         if (base / directory / "pyproject.toml").is_file():
             return str(directory)
-        if len(directory.parts) == 1:
+        if all(part == ".." for part in directory.parent.parts):
             return str(directory)
         return project(directory.parent)
 
@@ -127,7 +177,23 @@ class Groups:
         keys = self.copies.keys() & visible.keys()
         if not keys:
             return visible
-        incoming = _importers(self.files)
+        exact = {key for key in keys if self.copies[key].score == 1}
+        evidence = _importers(self.files, self.project)
+        if exact:
+            self._report_groups(exact, evidence)
+        if weak := keys - exact:
+            print(f"{trace.plural(len(weak), 'weak link')} outside copy groups")
+            for key in sorted(weak):
+                match = self.copies[key]
+                print(f"  {visible[key]}")
+                print(f"    {match.project.path}{_hint(match.project.path, *evidence)}")
+                if match.local and match.project.path != match.library.path:
+                    print(
+                        f"    {match.library.path}{_hint(match.library.path, *evidence)}"
+                    )
+        return {k: v for k, v in visible.items() if k not in keys}
+
+    def _report_groups(self, keys, evidence):
         totals = Counter()
         groups = sorted(self._components(keys), key=lambda pair: (-pair[0], pair[1]))
         print(
@@ -138,15 +204,7 @@ class Groups:
             spans = defaultdict(list)
             for where, name, project, size, path in members:
                 spans[project].append(size)
-                hint = ""
-                if path:
-                    count = len(incoming[path])
-                    hint = (
-                        f" ({trace.plural(count, 'importing file')})"
-                        if count
-                        else " (no static importers found)"
-                    )
-                print(f"    {where} {name}{hint}")
+                print(f"    {where} {name}{_hint(path, *evidence)}")
             for project, sizes in spans.items():
                 if len(sizes) > 1:
                     totals[project, project] += sum(sizes) - max(sizes)
@@ -156,4 +214,3 @@ class Groups:
         print("Repeated lines by project pair (estimated)")
         for (left, right), lines in totals.most_common():
             print(f"  {left} <-> {right}: {lines}")
-        return {k: v for k, v in visible.items() if k not in keys}

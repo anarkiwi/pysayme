@@ -10,7 +10,7 @@ from collections import deque
 from functools import partial
 from typing import NamedTuple
 
-from .extract import SCOPES
+from .extract import SCOPES, parse_source
 
 ARRAY, ELEM, LISTED = "array", "elem", "listed"
 ARRAYISH = (ARRAY, LISTED)
@@ -158,7 +158,7 @@ def _is_array_annotation(ann, like=True):
     `ArrayLike`, which a list satisfies; not a list or tuple *of* arrays."""
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
-            ann = ast.parse(ann.value, mode="eval").body
+            ann = parse_source(ann.value, mode="eval").body
         except SyntaxError:
             return False
     if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
@@ -174,7 +174,7 @@ def _annotated_dtype(ann):
     ``ndarray[S, np.dtype[D]]``, optionally ``| None``; None when it names none."""
     if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
         try:
-            ann = ast.parse(ann.value, mode="eval").body
+            ann = parse_source(ann.value, mode="eval").body
         except SyntaxError:
             return None
     if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):

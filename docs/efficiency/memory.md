@@ -943,10 +943,11 @@ pysayme churn collect --backend memray --facts baseline-retry.jsonl -- tests/tes
 pysayme churn gate a.jsonl b.jsonl --confirm-baseline baseline-retry.jsonl
 ```
 
-The gate clears a failing test peak when the additional baseline reaches
-or exceeds the candidate peak. It includes the maximum across saved repeats.
-Supply `--confirm-baseline` once per additional baseline file. A peak
-clears if any retry reaches it. Each file must include all failing tests.
+The gate compares the candidate peak with the maximum across each
+baseline retry’s saved runs, using the same ratio, byte floor and noise
+rules as the original comparison. Supply `--confirm-baseline` once per
+additional baseline file. A peak clears if it is within limits for any retry.
+Each file must include all failing tests.
 
 ```sh
 pysayme churn gate a.jsonl b.jsonl --confirm-baseline retry1.jsonl --confirm-baseline retry2.jsonl

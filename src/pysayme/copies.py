@@ -37,6 +37,7 @@ import numpy as np
 
 from . import backend, churn, naming, tensorcopies, trace
 from .arraylike import isa
+from .extract import parse_source
 from .guard import Traced, is_tracing, traced
 
 ENV = "PYSAYME_COPIES"
@@ -103,7 +104,7 @@ def dtype_argument(text: str | None, at: int | None):
     be read or the argument is no plain name, attribute or constant (evaluating it again
     could do something)."""
     try:
-        call = ast.parse((text or "").strip(), mode="eval").body
+        call = parse_source((text or "").strip(), mode="eval").body
     except SyntaxError:
         return UNREAD
     if not isinstance(call, ast.Call):
@@ -124,7 +125,7 @@ def arguments(text: str | None):
     (`UNREAD` where it is no plain name, attribute or constant): ``(positional,
     keywords)``; `UNREAD` when the source cannot be read."""
     try:
-        call = ast.parse((text or "").strip(), mode="eval").body
+        call = parse_source((text or "").strip(), mode="eval").body
     except SyntaxError:
         return UNREAD
     if not isinstance(call, ast.Call):

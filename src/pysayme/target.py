@@ -174,7 +174,9 @@ def targeted_trace(nodeids, cwd, seconds, pytest_args=()):
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             directory = Path(tmp)
             (directory / "items").write_text("\n".join(items) + "\n", encoding="utf-8")
-            for stage in tqdm(("discovery", "trace"), desc="pysayme replay"):
+            for stage in tqdm(
+                ("discovery", "trace"), desc="pysayme replay", disable=None
+            ):
                 summary = _replay(
                     stage, directory, root, deadline, result["helpers"], pytest_args
                 )

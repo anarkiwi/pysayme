@@ -87,7 +87,9 @@ def collect(run, plugin, args, env, directory):
     if os.path.exists(first):
         os.remove(first)
     for index in tqdm(
-        range(args.repeat), desc="peak surveys", disable=args.repeat == 1
+        range(args.repeat),
+        desc="peak surveys",
+        disable=True if args.repeat == 1 else None,
     ):
         path = os.path.join(directory, f"repeat{index}.jsonl") if index else first
         result = run(

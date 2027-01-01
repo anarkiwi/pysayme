@@ -6,12 +6,14 @@ import linecache
 
 import numpy as np
 
+from .extract import parse_source
+
 
 @functools.lru_cache(maxsize=128)
 def repeat_sites(filename):
     """Source lines that build owners with ``repeat(arange(...), counts)``."""
     try:
-        tree = ast.parse("".join(linecache.getlines(filename)), filename)
+        tree = parse_source("".join(linecache.getlines(filename)), filename)
     except (OSError, SyntaxError, ValueError):
         return frozenset()
 

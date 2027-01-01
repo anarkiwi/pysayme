@@ -34,7 +34,7 @@ from collections import Counter, defaultdict
 
 from . import callfacts, hotspots, vectorize
 from .controlflow import FlowScope
-from .extract import COMMUTATIVE, DEFS, SCOPES
+from .extract import COMMUTATIVE, DEFS, SCOPES, parse_source
 from .hotspots import Advice, Profile
 from .passes import LOOPS, PassManager, analysis, function_index
 from .vecexpr import (
@@ -339,7 +339,7 @@ class _Advisor:
         self.measured = measured
         self.out, self.marked = [], {}
         self.iterations = scope.iterations()
-        self.trips = hotspots.profile_trips(
+        self.trips, self.timings = hotspots.profile_loops(
             scope, ctx.get("edges"), measured and measured[2]
         )
         self.trace = ctx.get("trace")
@@ -632,8 +632,7 @@ class _Advisor:
             )
         if blocker:
             return blocker
-        io = self.has_io(node)
-        kind = "CONCURRENT" if io else "PARALLEL"
+        kind = "CONCURRENT" if self.has_io(node) else "PARALLEL"
         self.marked[id(node)] = kind
         extra = (
             f"; project already uses {', '.join(self.ctx['libs'])}"
@@ -641,6 +640,13 @@ class _Advisor:
             else ""
         )
         action = ADVICE[kind]
+        if kind == "PARALLEL" and node in self.timings:
+            name, seconds = self.timings[node]
+            base += f", measured {seconds * 1000:.3g} ms per {name} call"
+            action = (
+                "benchmark serial execution against batched independent calls, "
+                "including process startup and data transfer costs"
+            )
         if collect:
             action += ". Keep private results per iteration and merge in input order on the caller"
         self.add(
@@ -1118,7 +1124,7 @@ def scan(
 ):
     """Advice for one file's `source`."""
     try:
-        tree = ast.parse(source)
+        tree = parse_source(source, rel)
     except SyntaxError:
         return []
     return trace_loops(
@@ -1163,7 +1169,7 @@ def trace_loops(
         profile_path = (cfg.base / rel).resolve().as_posix()
     scopes = tuple(scopes)
     fields = _sequence_fields(tree, scopes)
-    helpers = hotspots.crop_helpers(scopes) if profile else {}
+    helpers = hotspots.result_helpers(scopes) if profile else {}
     for qual, fn, sc in scopes:
         key = (profile_path, "<module>", 1, 1)
         if profile and fn is not None:
@@ -1175,8 +1181,8 @@ def trace_loops(
         if measured and fn is not None:
             evidence = hotspots.Evidence(rel, qual, measured, ctx["edges"], cfg)
             evidence.extend(items, fn, sc, profile, helpers)
-            if hasattr(profile, "locations"):
-                profile.bind(key, (rel, qual))
+        if measured and hasattr(profile, "locations"):
+            profile.bind(key, (rel, qual))
         out += items
     return out
 
@@ -1216,7 +1222,9 @@ def advise(
         a
         for a in found
         if a.score >= min_score
-        and (a.kind != "SLICED_RESULT" or a.score >= slice_floor)
+        and (
+            a.kind not in {"SLICED_RESULT", "REDUCED_RESULT"} or a.score >= slice_floor
+        )
         and (not kinds or a.kind in kinds)
         and cfg.includes(a.path, a.line)
     ]

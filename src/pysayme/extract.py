@@ -7,6 +7,8 @@ import ast
 import builtins
 import math
 import sys
+import threading
+import warnings
 import zlib
 from collections import ChainMap, defaultdict
 from dataclasses import dataclass, field
@@ -326,9 +328,20 @@ def walk_defs(tree):
     yield from walk(tree, "", True)
 
 
+_PARSE_LOCK = threading.RLock()
+
+
+def parse_source(source, filename="<unknown>", mode="exec"):
+    """Keep scanned code's syntax warnings out of redirected diagnostics."""
+    if sys.stderr and sys.stderr.isatty():
+        return ast.parse(source, filename, mode)
+    with _PARSE_LOCK, warnings.catch_warnings(action="ignore", category=SyntaxWarning):
+        return ast.parse(source, filename, mode)
+
+
 def parse(path):
     try:
-        return ast.parse(Path(path).read_bytes(), filename=str(path))
+        return parse_source(Path(path).read_bytes(), filename=str(path))
     except (SyntaxError, ValueError, OSError):
         return None
 

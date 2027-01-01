@@ -76,7 +76,9 @@ def _measure(target, runs, min_bytes, progress, frames, net_only=False):
     if tracemalloc.is_tracing():
         raise RuntimeError("retention requires a fresh tracemalloc session")
     filename = inspect.getfile(inspect.unwrap(target))
-    with tqdm(total=runs, desc="retention", unit="call", disable=not progress) as steps:
+    with tqdm(
+        total=runs, desc="retention", unit="call", disable=None if progress else True
+    ) as steps:
         tracemalloc.start(frames)
         try:
             target(0)
