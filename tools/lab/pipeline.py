@@ -3,7 +3,7 @@
 from hashlib import sha256
 import re
 
-from llvm_irbridge import execute, pass_pipeline, split_input
+from llvm_irbridge import MLIR, execute, split_input
 
 from . import scalar
 
@@ -72,13 +72,17 @@ def verify(functions, executable):
     return _execute(functions, (), executable)
 
 
+def function_steps(passes):
+    """Use one function manager for the entire ordered lab sequence."""
+    return (MLIR.function(*passes).render(),) if passes else ()
+
+
 def _execute(functions, passes, executable):
     if not functions:
         return {}, 0
     argv = command(executable)
     if passes:
-        inner = pass_pipeline(passes, "func.func")
-        argv.append(f"--pass-pipeline={pass_pipeline([inner])}")
+        argv.append(MLIR.module(*function_steps(passes)).flag())
     modules, elapsed = split_input(argv, functions.values())
     outputs = {}
     for text in modules:

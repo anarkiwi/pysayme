@@ -1,5 +1,7 @@
 """Paired Stoneburner judgments on cached training observations."""
 
+from .pipeline import function_steps
+
 
 def observations(graph, steps):
     """Follow recorded pass transitions from the empty pipeline."""
@@ -16,7 +18,7 @@ def compare(directory, task, graph, steps, context):
 
     expected = graph["expected"]
     baseline = pipeline(())
-    arm = (pipeline(steps, anchor="func.func"),) if steps else ()
+    arm = function_steps(steps)
     challenger = pipeline(arm)
     outcomes = {
         baseline: observations(graph, ()),
