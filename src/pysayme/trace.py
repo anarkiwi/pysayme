@@ -460,24 +460,120 @@ def _constant(flat: np.ndarray) -> bool:
 
 def _digest(value: np.ndarray) -> str:
     """A content digest of an array: dtype, shape and bytes, ``C:`` first if it is constant."""
+    if isinstance(value, np.ma.MaskedArray):
+        mask = value.mask
+        state = (
+            _digest(value.data),
+            None if mask is np.ma.nomask else _digest(mask),
+            _digest(np.asarray(value.view().fill_value)),
+            value.hardmask,
+        )
+        constant = state[0].startswith("C:") and (
+            state[1] is None or state[1].startswith("C:")
+        )
+        digest = hashlib.blake2b(repr(state).encode(), digest_size=12)
+        return ("C:" if constant else "") + digest.hexdigest()
     held = np.ascontiguousarray(value)
     flat = held.reshape(-1)
     constant = flat.size > 1 and _constant(flat)
-    named = f"{held.dtype.str}{held.shape}".encode()
-    digest = hashlib.blake2b(flat.view(np.uint8), key=named[:64], digest_size=12)
+    digest = hashlib.blake2b(digest_size=12)
+    digest.update(repr((value.dtype.descr, value.shape)).encode())
+    digest.update(flat.view(np.uint8))
     return ("C:" if constant else "") + digest.hexdigest()
 
 
+def _pandas_values(column, path, pd):
+    """Digest typed values without coercing heterogeneous columns together."""
+    dtype = column.dtype
+    if not isinstance(dtype, (np.dtype, pd.StringDtype)):
+        raise _Unkeyable(path, column)
+    values = column.to_numpy(copy=False)
+    if not values.dtype.hasobject:
+        return _digest(values)
+    digest = hashlib.blake2b(repr(dtype).encode(), digest_size=12)
+    for item in values:
+        if (
+            item is not None
+            and item is not pd.NA
+            and type(item) not in (str, bytes, bool, int, float, complex)
+        ):
+            raise _Unkeyable(path, item)
+        token = repr(item).encode()
+        digest.update(len(token).to_bytes(8, "little"))
+        digest.update(token)
+    return digest.hexdigest()
+
+
+def _pandas_digest(value, path, pd):
+    """Include axes and names in a single opaque argument digest."""
+
+    def axis(index):
+        index_type = type(index)
+        if index_type is pd.RangeIndex:
+            return (index.start, index.stop, index.step, label(index.name))
+        if index_type is not pd.Index:
+            raise _Unkeyable(path, index)
+        return (_pandas_values(index, path, pd), label(index.name))
+
+    def label(name):
+        if name is not None and type(name) not in (
+            str,
+            bytes,
+            bool,
+            int,
+            float,
+            complex,
+        ):
+            raise _Unkeyable(path, name)
+        return name
+
+    kind = type(value)
+    if kind in (pd.DataFrame, pd.Series) and value.attrs:
+        raise _Unkeyable(path, value)
+    if kind is pd.DataFrame:
+        columns = tuple(_pandas_values(col, path, pd) for _, col in value.items())
+        key = (axis(value.index), axis(value.columns), columns)
+        size = sum(value.memory_usage(index=False))
+    elif kind is pd.Series:
+        key = (axis(value.index), label(value.name), _pandas_values(value, path, pd))
+        size = value.nbytes
+    else:
+        key = axis(value)
+        size = value.nbytes
+    digest = hashlib.blake2b(repr((kind.__name__, key)).encode(), digest_size=12)
+    return digest.hexdigest(), int(size)
+
+
 def _text(value) -> str:
-    """A scalar as written, or its digest where it is long."""
-    text = repr(value)
-    if len(text) < SCALAR:
-        return text
-    return "#" + hashlib.blake2b(text.encode(), digest_size=8).hexdigest()
+    """Never persist string or byte contents, including short values."""
+    if isinstance(value, str):
+        data = b"s" + str.encode(value, "utf8", "surrogatepass")
+    elif isinstance(value, bytes):
+        data = b"b" + value
+    else:
+        text = repr(value)
+        if len(text) < SCALAR and isinstance(
+            value, (int, float, complex, type(None), np.number)
+        ):
+            return text
+        data = text.encode("utf8", "surrogatepass")
+    return "#" + hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
 def _array(value, path: str, scalars: list, arrays: list) -> int:
     """Key an array-like; its bytes bring `value` to a number of bytes."""
+    pd = sys.modules.get("pandas")
+    kind = type(value)
+    if (
+        pd is not None
+        and not isinstance(value, np.ndarray)
+        and isinstance(value, (pd.Series, pd.DataFrame, pd.Index))
+    ):
+        digest, size = _pandas_digest(value, path, pd)
+        arrays.append(digest)
+        return size
+    if isinstance(value, np.ma.MaskedArray) and kind is not np.ma.MaskedArray:
+        raise _Unkeyable(path, value)
     if not isinstance(value, np.ndarray):
         try:
             value = np.asarray(value)
@@ -487,6 +583,27 @@ def _array(value, path: str, scalars: list, arrays: list) -> int:
         raise _Unkeyable(path, value)
     arrays.append(_digest(value))
     return value.nbytes
+
+
+_DISPATCHER = type(np.sum)
+
+
+def _numpy_callable(value) -> str | None:
+    """Name an exported NumPy callable, verifying identity before ignoring state."""
+    kind = type(value)
+    if kind is types.BuiltinMethodType and isinstance(value.__self__, np.ufunc):
+        owner = _numpy_callable(value.__self__)
+        return f"{owner}.{value.__name__}" if owner else None
+    if kind is not np.ufunc and kind is not _DISPATCHER:
+        return None
+    module = getattr(value, "__module__", "numpy")
+    if not isinstance(module, str) or module.partition(".")[0] != "numpy":
+        return None
+    namespace = sys.modules.get(module)
+    name = value.__name__
+    if namespace is None or vars(namespace).get(name) is not value:
+        return None
+    return f"{module}.{name}"
 
 
 def _callable_members(value):
@@ -510,21 +627,16 @@ def _callable_members(value):
 
 def _members(value) -> list[tuple[str, object]] | None:
     """The `(path suffix, member)` pairs of a container, None for anything else."""
-    if isinstance(value, (tuple, list)):
-        return [(f"[{at}]", one) for at, one in enumerate(value)]
-    if isinstance(value, collections.abc.Mapping):
-        return [(f"[{key!r}]", value[key]) for key in sorted(value, key=repr)]
+    if isinstance(value, tuple):
+        return [(f"[{at}]", one) for at, one in enumerate(tuple.__iter__(value))]
+    if isinstance(value, list):
+        return [(f"[{at}]", one) for at, one in enumerate(list.__iter__(value))]
     if callable(value):
         held = _callable_members(value)
         if held is not None:
             return held
     if origin := typing.get_origin(value):
         return [(".origin", origin), (".args", typing.get_args(value))]
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return [
-            (f".{one.name}", getattr(value, one.name))
-            for one in dataclasses.fields(value)
-        ]
     return None
 
 
@@ -543,13 +655,19 @@ def _instance(value, path, scalars, arrays, depth):
             raise _Unkeyable(path, value)
     if kind is object:
         raise _Unkeyable(path, value)
+    return _state(value, path, scalars, arrays, depth)
+
+
+def _state(value, path, scalars, arrays, depth):
+    """Include storage outside a container payload or declared dataclass fields."""
+    kind = type(value)
     state = object.__getstate__(value)
     scalars.append(f"{path}:{kind.__module__}.{kind.__qualname__}")
     size = 0
     for storage in state if isinstance(state, tuple) else (state,):
         if storage and any(not isinstance(name, str) for name in storage):
             raise _Unkeyable(path, value)
-        names = sorted(storage or ())
+        names = list(storage or ())
         scalars.append(f"{path}={names!r}")
         for name in names:
             size += _walk(storage[name], f"{path}.{name}", scalars, arrays, depth + 1)
@@ -560,7 +678,8 @@ def _unordered(value, path, scalars, arrays, depth):
     """Order set elements by their complete keys, including array digests."""
     keys = []
     size = 0
-    for item in value:
+    base = set if isinstance(value, set) else frozenset
+    for item in base.__iter__(value):
         params, inputs = [], []
         size += _walk(item, path + "[]", params, inputs, depth + 1)
         keys.append((params, inputs))
@@ -571,27 +690,75 @@ def _unordered(value, path, scalars, arrays, depth):
     return size
 
 
-def _walk(value, path: str, scalars: list, arrays: list, depth: int = 0) -> int:
+_DEFAULT_FACTORY = collections.defaultdict.default_factory.__get__
+
+
+def _mapping(value, path, scalars, arrays, depth):
+    """Visit only known in-memory storage, keeping layers and insertion order."""
+    kind = type(value)
+    if kind in (collections.UserDict, collections.ChainMap):
+        return _state(value, path, scalars, arrays, depth)
+    if not isinstance(value, dict):
+        raise _Unkeyable(path, value)
+    size = 0
+    if kind is not dict:
+        size += _state(value, path, scalars, arrays, depth)
+    if isinstance(value, collections.defaultdict):
+        factory = _DEFAULT_FACTORY(value)
+        size += _walk(factory, path + ".default_factory", scalars, arrays, depth + 1)
+    base = (
+        collections.OrderedDict if isinstance(value, collections.OrderedDict) else dict
+    )
+    scalars.append(f"{path}:dict{dict.__len__(value)}")
+    for i, (key, item) in enumerate(base.items(value)):
+        size += _walk(key, f"{path}.key[{i}]", scalars, arrays, depth + 1)
+        size += _walk(item, f"{path}[{i}]", scalars, arrays, depth + 1)
+    return size
+
+
+def _walk(value, path, scalars, arrays, depth=0):
+    """Preserve the failing path and type without formatting exception text."""
+    try:
+        return _visit(value, path, scalars, arrays, depth)
+    except _Unkeyable:
+        raise
+    except Exception as bad:  # pylint: disable=broad-exception-caught
+        raise _Unkeyable(path, value) from bad
+
+
+def _visit(value, path: str, scalars: list, arrays: list, depth: int = 0) -> int:
     """Key `value` into `scalars` and `arrays`; the bytes of the arrays it holds."""
     if depth > NESTING:
         raise _Unkeyable(path, value)
-    if isinstance(value, np.ndarray) or (
-        hasattr(value, "__array__") and not isinstance(value, np.generic)
-    ):
-        return _array(value, path, scalars, arrays)
+    if isinstance(value, collections.abc.Mapping):
+        return _mapping(value, path, scalars, arrays, depth)
+    if label := _numpy_callable(value):
+        scalars.append(f"{path}={label}")
+        return 0
+    if isinstance(value, (list, tuple, set, frozenset)):
+        size = 0
+        if type(value) not in (list, tuple, set, frozenset):
+            size = _state(value, path, scalars, arrays, depth)
+        if isinstance(value, (set, frozenset)):
+            return size + _unordered(value, path, scalars, arrays, depth)
+        return size + _other(value, path, scalars, arrays, depth)
+    return _other(value, path, scalars, arrays, depth)
+
+
+def _other(value, path, scalars, arrays, depth):
     if value is None or isinstance(
         value, (bool, int, float, complex, str, bytes, np.generic)
     ):
         scalars.append(f"{path}={_text(value)}")
-    elif isinstance(value, (set, frozenset)):
-        return _unordered(value, path, scalars, arrays, depth)
     elif (members := _members(value)) is not None:
         scalars.append(f"{path}:{type(value).__name__}{len(members)}")
-        if isinstance(value, collections.abc.Mapping):
-            scalars.append(repr([at for at, _ in members]))
         return sum(
             _walk(one, path + at, scalars, arrays, depth + 1) for at, one in members
         )
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _state(value, path, scalars, arrays, depth)
+    elif isinstance(value, np.ndarray) or hasattr(value, "__array__"):
+        return _array(value, path, scalars, arrays)
     elif isinstance(value, logging.Logger):
         scalars.append(f"{path}:logger={_text(value.name)}")
     elif isinstance(value, _BY_REPR):
@@ -1740,6 +1907,26 @@ def _retained(row):
     return f", largest result holds {memory_size(size)}" if size else ""
 
 
+def _differences(group):
+    """Remove unchanged scalar fields using the structured argument records."""
+    variants = {}
+    for call in group:
+        key = call["params"]
+        if key not in variants:
+            variants[key] = [
+                token for _, values in call.get("arguments", ()) for token in values
+            ]
+    if len(variants) < 2:
+        return []
+    common = set(next(iter(variants.values())))
+    for tokens in variants.values():
+        common.intersection_update(tokens)
+    return [
+        ",".join(token for token in tokens if token not in common)
+        for tokens in variants.values()
+    ]
+
+
 def analyse(calls: list[dict]) -> tuple[list[dict], list[dict]]:
     """`(duplicates, siblings)` of a run's calls, each ranked by the time a merge saves."""
     same, near = _groups(calls)
@@ -1765,13 +1952,13 @@ def analyse(calls: list[dict]) -> tuple[list[dict], list[dict]]:
             )
     siblings = []
     for (scope, _, _), group in near.items():
-        variants = {c["params"] for c in group}
+        variants = _differences(group)
         if len(variants) > 1:
             siblings.append(
                 {
                     "op": _label(group),
                     "scope": scope,
-                    "variants": sorted(variants)[:6],
+                    "variants": sorted(filter(None, variants))[:6],
                     "count": len(variants),
                     "sites": sorted({c["site"].split("<")[0] for c in group}),
                     "seconds": sum(c["seconds"] for c in group),
@@ -2180,9 +2367,10 @@ def _sibling_lines(data: dict) -> list[str]:
         return []
     out = ["== siblings: same op on the same input bytes, different parameters"]
     for row in data["siblings"]:
+        examples = f"  e.g. {row['variants'][:3]}" if row["variants"] else ""
         out.append(
             f"  {row['seconds'] * 1e3:9.2f} ms  {row['count']} variants  {row['op']}"
-            f"  e.g. {row['variants'][:3]}\n      at {', '.join(row['sites'][:4])}"
+            f"{examples}\n      at {', '.join(row['sites'][:4])}"
         )
     return out
 

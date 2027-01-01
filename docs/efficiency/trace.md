@@ -236,14 +236,30 @@ A call is keyed by its signature, with defaults applied, so `fft(x, 8)`, `fft(x,
 `fft(a=x, n=8)` are one op. (`fft(x)` on an array of length 8 is not unified with them:
 `n=None` and `n=8` differ as written.) Each argument is keyed by its name and value:
 
-- a scalar or string by value (a long one by a digest);
+- numeric scalars by value and strings and bytes by digest, including short
+  values and dictionary keys;
 - a function by module, qualified name and what it does, with the values its closure and
   defaults hold, so `lambda v: v * k` made with two values of `k` is two calls;
-- an array by a blake2b digest of its dtype, shape and bytes;
+- exported NumPy dispatchers, ufuncs and their bound methods by verified
+  module and name;
+- an array by a BLAKE2b digest of its dtype, shape and bytes. Masked arrays
+  include the mask, fill value and hard-mask flag. Supported pandas frames
+  and series include typed data, axes, labels and names. Unsupported index
+  or extension types and opaque object values make a call unkeyable;
 - a logger by name and a date, time or datetime by its value;
 - a partial by its function and bound arguments, a method by its function and receiver;
-- a list, tuple, mapping or dataclass by what it holds, a set or frozenset by its members independent of order;
+- lists and tuples by position, sets and frozensets by unordered membership.
+  Container subclasses and dataclasses include stored attributes and slots;
+- dictionaries by keys and values in insertion order. A defaultdict includes
+  its factory and a ChainMap includes its layers. UserDict uses its stored
+  data. Other mappings, including `os.environ`, are unkeyable without
+  enumerating their contents;
 - an ordinary project instance by its class, stored attributes and slots. Standard bases `abc.ABC`, `typing.Generic` and `typing.Protocol` are supported. Cycles and state nested beyond six levels are unkeyable.
+
+Sibling examples show only differing fields. Digests allow equality
+comparisons across calls. They do not protect predictable values from
+guessing. Keep trace files private and regenerate older traces to remove
+previously recorded strings and use consistent keys.
 
 Corresponding NumPy and SciPy FFTs can share a duplicate group. For example,
 `numpy.fft.rfft(a=x)` and `scipy.fft.rfft(x, norm="backward")` match when

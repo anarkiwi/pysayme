@@ -229,9 +229,8 @@ def test_a_dict_and_a_dataclass_are_keyed_by_what_they_hold(project):
     x = signal(6)
     with tr.Trace() as trace:
         project.use(Capture(x, 1.0), {"a": x, "b": 2})
-        project.use(
-            Capture(x, 1.0), {"b": 2, "a": x}
-        )  # the same dict, written another way
+        project.use(Capture(x, 1.0), {"b": 2, "a": x})
+        project.use(Capture(x, 1.0), {"a": x, "b": 2})
         project.use(Capture(x * 2, 1.0), {"a": x, "b": 2})
         project.use(Capture(x, 2.0), {"a": x, "b": 2})
     assert duplicates_of(trace) == {("proj:use", 2)}
@@ -2317,3 +2316,94 @@ def test_bound_methods_with_standard_bases(project):
         for n in (1, 2, 1):
             project.use(Processor[int](n).run)
     assert duplicates_of(trace) == {("proj:use", 2)}
+
+
+@pytest.mark.parametrize("base", [dict, list, set, tuple, frozenset])
+def test_container_state_is_part_of_the_call(project, base):
+    class Tagged(base):  # pylint: disable=too-few-public-methods
+        """Container carrying metadata."""
+
+    project.named("use").use = lambda value: value.tag
+    with tr.Trace() as trace:
+        item = Tagged()
+        for tag in ("a", "b", "a"):
+            item.tag = tag
+            assert project.use(item) == tag
+    assert duplicates_of(trace) == {("proj:use", 2)}
+    assert trace.calls[0].params != trace.calls[1].params
+
+
+@pytest.mark.parametrize(
+    "left, right",
+    [
+        (collections.defaultdict(int), collections.defaultdict(list)),
+        (collections.ChainMap({"x": 1}, {"x": 2}), collections.ChainMap({"x": 1})),
+        ({"x": 1, "y": 2}, {"y": 2, "x": 1}),
+        (collections.OrderedDict(x=1, y=2), collections.OrderedDict(y=2, x=1)),
+    ],
+)
+def test_mapping_semantics_survive_trace(project, left, right):
+    project.named("use").use = lambda value: (len(value),)
+    with tr.Trace() as trace:
+        for value in (left, right, left):
+            project.use(value)
+    assert duplicates_of(trace) == {("proj:use", 2)}
+    assert trace.calls[0].params != trace.calls[1].params
+
+
+def test_lazy_mappings_are_never_read(project):
+    reads = []
+
+    class Lazy(collections.abc.Mapping):
+        """Mapping whose contents must stay untouched."""
+
+        def __getitem__(self, key):
+            reads.append(key)
+            raise KeyError(key)
+
+        def __len__(self):
+            reads.append("length")
+            return 1
+
+        def __iter__(self):
+            reads.append("iterate")
+            return iter(["secret"])
+
+    project.named("use").use = lambda obj: obj[0]
+    with tr.Trace() as trace:
+        project.use([Lazy()])
+        project.use([os.environ])
+    assert not reads
+    assert trace.calls[0].unkeyable_argument == f"obj[0] ({__name__}.Lazy)"
+    assert trace.calls[1].unkeyable_argument.startswith("obj[0] (os._Environ)")
+
+
+def test_private_state_and_sibling_projection(project, tmp_path):
+    @dataclasses.dataclass
+    class Options:
+        """Stored input with extra state beyond the declared fields."""
+
+        size: int
+
+    project.named("use").use = lambda x, options, mode: mode
+    x = np.arange(10, dtype=np.int32)
+    opts = Options(3)
+    vars(opts)["metadata"] = {"private-key": b"private-bytes"}
+    with tr.Trace() as trace:
+        for token in ("private-token", "another-token"):
+            vars(opts)["token"] = token
+            project.use(x, opts, "fixed-mode")
+    path = tmp_path / "trace.jsonl"
+    trace.dump(str(path))
+    report = tr.report(str(path))
+    for secret in (
+        "private-key",
+        "private-bytes",
+        "private-token",
+        "another-token",
+        "fixed-mode",
+    ):
+        assert secret not in path.read_text() and secret not in report
+    assert "options.token=" in report and "mode=" not in report
+    assert "options.size" not in report and "metadata" not in report
+    assert not tr.analysis([str(path)])["duplicates"]
