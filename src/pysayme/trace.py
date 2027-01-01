@@ -69,12 +69,14 @@ module imports numpy and not pytest, as every interpreter a traced run spawns im
 
 from __future__ import annotations
 
+import abc
 import argparse
 import atexit
 import collections
 import concurrent.futures
 import contextlib
 import dataclasses
+import datetime
 import decimal
 import enum
 import fnmatch
@@ -87,6 +89,7 @@ import importlib.abc
 import inspect
 import itertools
 import json
+import logging
 import multiprocessing.util
 import os
 import pathlib
@@ -97,6 +100,7 @@ import threading
 import time
 import tomllib
 import types
+import typing
 import warnings
 from dataclasses import dataclass, field
 
@@ -228,6 +232,9 @@ FLUSH_S = 5.0
 BLOCK = 1 << 16
 #: Types whose repr states their whole value, so a call holding one can be keyed by it.
 _BY_REPR = (
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
     fractions.Fraction,
     decimal.Decimal,
     enum.Enum,
@@ -438,6 +445,10 @@ def _result_bytes(result) -> int | None:
 class _Unkeyable(Exception):
     """An argument has no value the key can state."""
 
+    def __init__(self, path, value):
+        kind = type(value)
+        super().__init__(f"{path} ({kind.__module__}.{kind.__name__})")
+
 
 def _constant(flat: np.ndarray) -> bool:
     """Whether every element of a flat array equals its first, a block at a time."""
@@ -471,19 +482,44 @@ def _array(value, path: str, scalars: list, arrays: list) -> int:
         try:
             value = np.asarray(value)
         except Exception as bad:  # pylint: disable=broad-exception-caught
-            raise _Unkeyable(path) from bad
+            raise _Unkeyable(path, value) from bad
     if value.dtype.hasobject:
-        raise _Unkeyable(path)
+        raise _Unkeyable(path, value)
     arrays.append(_digest(value))
     return value.nbytes
+
+
+def _callable_members(value):
+    """State bound to a function before invocation."""
+    if isinstance(value, functools.partial):
+        return [
+            (".func", value.func),
+            (".args", value.args),
+            (".keywords", value.keywords),
+        ]
+    if isinstance(value, types.MethodType):
+        return [(".__func__", value.__func__), (".__self__", value.__self__)]
+    if (
+        isinstance(value, types.BuiltinMethodType)
+        and value.__self__ is not None
+        and not isinstance(value.__self__, types.ModuleType)
+    ):
+        return [(".__name__", value.__name__), (".__self__", value.__self__)]
+    return None
 
 
 def _members(value) -> list[tuple[str, object]] | None:
     """The `(path suffix, member)` pairs of a container, None for anything else."""
     if isinstance(value, (tuple, list)):
         return [(f"[{at}]", one) for at, one in enumerate(value)]
-    if isinstance(value, dict):
+    if isinstance(value, collections.abc.Mapping):
         return [(f"[{key!r}]", value[key]) for key in sorted(value, key=repr)]
+    if callable(value):
+        held = _callable_members(value)
+        if held is not None:
+            return held
+    if origin := typing.get_origin(value):
+        return [(".origin", origin), (".args", typing.get_args(value))]
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return [
             (f".{one.name}", getattr(value, one.name))
@@ -496,21 +532,23 @@ def _instance(value, path, scalars, arrays, depth):
     """Key project instance storage, including inherited slots."""
     kind = type(value)
     for base in kind.__mro__[:-1]:
+        if base is not kind and base in (abc.ABC, typing.Generic, typing.Protocol):
+            continue
         source = getattr(sys.modules.get(base.__module__), "__file__", None)
         if (
             not source
             or not project_file(source)
             or not in_scope(relative(source, settings()["base"]))
         ):
-            raise _Unkeyable(path)
+            raise _Unkeyable(path, value)
     if kind is object:
-        raise _Unkeyable(path)
+        raise _Unkeyable(path, value)
     state = object.__getstate__(value)
     scalars.append(f"{path}:{kind.__module__}.{kind.__qualname__}")
     size = 0
     for storage in state if isinstance(state, tuple) else (state,):
         if storage and any(not isinstance(name, str) for name in storage):
-            raise _Unkeyable(path)
+            raise _Unkeyable(path, value)
         names = sorted(storage or ())
         scalars.append(f"{path}={names!r}")
         for name in names:
@@ -518,24 +556,44 @@ def _instance(value, path, scalars, arrays, depth):
     return size
 
 
+def _unordered(value, path, scalars, arrays, depth):
+    """Order set elements by their complete keys, including array digests."""
+    keys = []
+    size = 0
+    for item in value:
+        params, inputs = [], []
+        size += _walk(item, path + "[]", params, inputs, depth + 1)
+        keys.append((params, inputs))
+    scalars.append(f"{path}:{type(value).__name__}{len(keys)}")
+    for params, inputs in sorted(keys):
+        scalars.append(repr((params, len(inputs))))
+        arrays.extend(inputs)
+    return size
+
+
 def _walk(value, path: str, scalars: list, arrays: list, depth: int = 0) -> int:
     """Key `value` into `scalars` and `arrays`; the bytes of the arrays it holds."""
     if depth > NESTING:
-        raise _Unkeyable(path)
+        raise _Unkeyable(path, value)
     if isinstance(value, np.ndarray) or (
         hasattr(value, "__array__") and not isinstance(value, np.generic)
     ):
         return _array(value, path, scalars, arrays)
-    members = _members(value)
-    if members is not None:
-        scalars.append(f"{path}:{type(value).__name__}{len(members)}")
-        return sum(
-            _walk(one, path + at, scalars, arrays, depth + 1) for at, one in members
-        )
     if value is None or isinstance(
         value, (bool, int, float, complex, str, bytes, np.generic)
     ):
         scalars.append(f"{path}={_text(value)}")
+    elif isinstance(value, (set, frozenset)):
+        return _unordered(value, path, scalars, arrays, depth)
+    elif (members := _members(value)) is not None:
+        scalars.append(f"{path}:{type(value).__name__}{len(members)}")
+        if isinstance(value, collections.abc.Mapping):
+            scalars.append(repr([at for at, _ in members]))
+        return sum(
+            _walk(one, path + at, scalars, arrays, depth + 1) for at, one in members
+        )
+    elif isinstance(value, logging.Logger):
+        scalars.append(f"{path}:logger={_text(value.name)}")
     elif isinstance(value, _BY_REPR):
         scalars.append(f"{path}={_text(value)}")
     elif isinstance(value, types.FunctionType):
@@ -573,7 +631,7 @@ def _cell(cell, path: str):
     try:
         return cell.cell_contents
     except ValueError as empty:
-        raise _Unkeyable(path) from empty
+        raise _Unkeyable(path, cell) from empty
 
 
 def _binder(function):
@@ -638,6 +696,8 @@ def _key(bind, args: tuple, kwargs: dict) -> tuple[str, tuple, int, str, tuple]:
                 start = len(scalars)
                 size += _walk(value, name, scalars, arrays)
                 arguments.append((name, tuple(scalars[start:])))
+    except _Unkeyable as failure:
+        return "", (), 0, str(failure), ()
     except Exception:  # pylint: disable=broad-exception-caught
         return "", (), 0, name, ()
     return ",".join(scalars), tuple(arrays), size, "", tuple(arguments)
@@ -1329,6 +1389,8 @@ def _patch(spec: str, load: bool = True) -> bool:
         if spec in _WRAPPED:
             return True
         found = _resolve(spec, load)
+        if spec in _WRAPPED:  # Resolution can trigger the import hook.
+            return True
         if found is None:
             return False
         owner, name, original = found
