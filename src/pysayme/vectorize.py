@@ -410,7 +410,7 @@ class _Finder:
                     self.comp(n, None, n, done)
         for n in self.sc.iterations():
             start = len(self.out)
-            self.grow(n)
+            growth = self.grow(n)
             if id(n) in done:
                 reason = "covered by outer loop"
             elif isinstance(n, ast.While):
@@ -422,7 +422,7 @@ class _Finder:
             if proved is not None:
                 for item in self.out[start:]:
                     if item.tier == PROVED:
-                        proved[n] = item
+                        proved[n] = item, growth
                         break
             if trace is not None:
                 emitted = self.out[start:]
@@ -866,7 +866,8 @@ class _Finder:
                 self.add(
                     s, "GROW", target, f"collect the pieces in a list, `{op}` once"
                 )
-                return
+                return call
+        return None
 
 
 def _read_elsewhere(loop, grow, name):

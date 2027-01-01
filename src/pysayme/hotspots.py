@@ -790,7 +790,7 @@ def _results(fn, scope, helpers, qual, external):
             path = getattr(helpers, "sources", {}).get(result)
             where = f"{path}:{result.lineno}" if path else f"line {result.lineno}"
             detail += f", {label} {_text(result)} at {where}"
-            yield call, kind, seconds, detail, action
+            yield name, (call, kind, seconds, detail, action)
 
 
 def _allocation_action(profile, key):
@@ -865,7 +865,16 @@ class Evidence:  # pylint: disable=too-few-public-methods
             ),
         )
 
-    def _costs(self, items, fn, profile, submissions):
+    def _costs(self, items, fn, profile, submissions, covered):
+        attributed = Counter()
+        for name in covered:
+            matches = self.external.get(name, ())
+            if len(matches) == 1:
+                origin, seconds, _ = matches[0]
+                attributed[origin] += seconds
+        direct = sum(
+            cost for dep, cost in attributed.items() if dep.name in {"numpy", "native"}
+        )
         half = self.total / 2
         startup = self.compilation.total()
         if startup:
@@ -878,7 +887,7 @@ class Evidence:  # pylint: disable=too-few-public-methods
                     "measure a warmed run separately from one-off compilation per specialization",
                 )
             )
-        if self.pool and (submissions or self.pool > half):
+        if 0 < self.pool <= self.total and (submissions or self.pool > half):
             target = ", ".join(sorted(submissions)) or "the submitted callable"
             items.append(
                 self._item(
@@ -893,6 +902,7 @@ class Evidence:  # pylint: disable=too-few-public-methods
             if (
                 dep.name not in {"numpy", "numba"}
                 and seconds > self.total / 2
+                and attributed[dep] <= seconds / 2
                 and not any(
                     dep.is_relative_to(root)
                     for root in getattr(profile, "included", ())
@@ -917,7 +927,9 @@ class Evidence:  # pylint: disable=too-few-public-methods
                     "try plain arrays with one reusable validity mask and check missing values",
                 )
             )
-        elif self.calls_cost.total() > self.total / 2:
+        elif self.calls_cost.total() > half:
+            if direct > self.calls_cost.total() / 2:
+                return
             ((label, amount),) = self.calls_cost.most_common(1)
             items.append(
                 self._item(
@@ -936,6 +948,7 @@ class Evidence:  # pylint: disable=too-few-public-methods
             if (
                 combined + startup > half
                 and combined
+                and direct + sum(attributed[dep] for dep in other) <= combined / 2
                 and max(other.values(), default=0) <= half
             ):
                 parts = Counter(self.calls_cost)
@@ -952,17 +965,18 @@ class Evidence:  # pylint: disable=too-few-public-methods
                     )
                 )
 
-    def extend(self, items, fn, scope, profile, helpers, submissions):
+    def extend(self, items, fn, scope, profile, helpers, submissions, covered):
         """Add non-loop findings and annotate all measured advice with heap traffic."""
-        self._costs(items, fn, profile, submissions)
         if any(
             len(matches) == 1 and matches[0][1] >= MIN_SLICE_SECONDS
             for matches in self.external.values()
         ):
-            for result in _results(fn, scope, helpers, self.qual, self.external):
+            for name, result in _results(fn, scope, helpers, self.qual, self.external):
+                covered.add(name)
                 items.append(
                     self._item(*result, duration=getattr(profile, "duration", 0))
                 )
+        self._costs(items, fn, profile, submissions, covered)
         key = f"{self.rel}:{self.qual}"
         volume = getattr(profile, "volumes", {}).get(key)
         if volume is not None:
