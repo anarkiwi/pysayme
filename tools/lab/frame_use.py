@@ -1,8 +1,8 @@
 """Block-local forwarding under an isolated Python frame contract."""
 
 from io import StringIO
-import subprocess
 
+from llvm_irbridge import split_input
 from tqdm import tqdm
 
 # pylint: disable=import-error
@@ -84,22 +84,16 @@ def evaluate(functions, metadata, opt):
     """Parse MLIR's generic assembly and verify rewritten modules independently."""
     if not functions:
         return {}, {}
-    separator = "// -----"
-    generic = subprocess.run(
-        [*pipeline.command(opt), "--split-input-file", "--mlir-print-op-generic"],
-        input=("\n" + separator + "\n").join(functions.values()) + "\n",
-        text=True,
-        check=True,
-        stdout=subprocess.PIPE,
-        timeout=120,
-    ).stdout
+    generic, _ = split_input(
+        [*pipeline.command(opt), "--mlir-print-op-generic"], functions.values()
+    )
     context = Context()
     for dialect in (builtin.Builtin, func.Func, scf.Scf, arith.Arith):
         context.load_dialect(dialect)
     results, rewritten = {}, {}
     for symbol, text in zip(
         tqdm(functions, desc="frame analysis", unit="module"),
-        generic.split(separator),
+        generic,
         strict=True,
     ):
         module = Parser(context, text).parse_module()
