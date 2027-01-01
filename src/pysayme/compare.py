@@ -4,7 +4,7 @@ the per-measure deltas between two runs, judging nothing."""
 
 from __future__ import annotations
 
-import re
+import string
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
@@ -110,9 +110,19 @@ def _other_measures(facts: Facts):
                 yield f"{kind} {row['line']}", metric, row[metric]
 
 
-_LINE = re.compile(
-    r"(site|copy|gil_site|gil_wait_site) (.+?):([0-9]+)(#[0-9a-fA-F]+(?: .*)?)"
-)
+def _line(key):
+    """The kind, path, line number and ``#digest context`` of a source line's key, or None."""
+    kind, _, place = key.partition(" ")
+    if kind not in ("site", "copy", "gil_site", "gil_wait_site"):
+        return None
+    at = place.find(":", 1)
+    while at > 0:
+        line, _, context = place[at + 1 :].partition("#")
+        digest = context.partition(" ")[0]
+        if line.isdecimal() and digest and not digest.strip(string.hexdigits):
+            return kind, place[:at], int(line), context
+        at = place.find(":", at + 1)
+    return None
 
 
 def _identities(keys):
@@ -120,12 +130,12 @@ def _identities(keys):
     groups = defaultdict(list)
     identities = {}
     for key in keys:
-        match = _LINE.fullmatch(key)
-        if match is None:
+        found = _line(key)
+        if found is None:
             identities[key] = key
         else:
-            kind, path, line, context = match.groups()
-            groups[kind, path, context].append((int(line), key))
+            kind, path, line, context = found
+            groups[kind, path, context].append((line, key))
     for group, occurrences in groups.items():
         for rank, (_, key) in enumerate(sorted(occurrences)):
             identities[key] = (group, rank)

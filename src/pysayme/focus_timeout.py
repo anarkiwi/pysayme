@@ -2,7 +2,6 @@
 
 import faulthandler
 import os
-import re
 import signal
 import subprocess
 
@@ -35,19 +34,20 @@ def location(path):
     active = False
     top = None
     for line in lines:
-        thread = re.match(r"(?:Current thread|Thread) 0x([0-9a-fA-F]+)", line)
-        if thread:
-            active = str(int(thread[1], 16)) == ident
-        frame = re.match(r'  File "(.*)", line (\d+)', line)
-        if active and frame:
-            filename = frame[1]
+        title, _, thread = line.partition(" 0x")
+        if title in ("Current thread", "Thread") and thread.strip():
+            active = str(int(thread.split()[0], 16)) == ident
+        filename, _, number = line.rpartition('", line ')
+        number = number.partition(" ")[0].strip()
+        if active and filename.startswith('  File "') and number.isdecimal():
+            filename = filename.removeprefix('  File "')
             if os.path.isabs(filename):
                 filename = os.path.realpath(filename)
                 if filename.startswith(_PACKAGE):
                     # Discard the sampler and any calls it made.
                     top = None
                     continue
-            place = names.line(filename, int(frame[2]))
+            place = names.line(filename, int(number))
             top = top or place
             if names.project(filename):
                 return top if place == top else f"{top} (called from {place})"

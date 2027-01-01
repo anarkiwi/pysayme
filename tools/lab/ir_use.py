@@ -1,7 +1,6 @@
 """Measure MLIR pass effects on the lab's structured Python witnesses."""
 
 from collections import Counter
-import re
 
 from tqdm import tqdm
 
@@ -9,8 +8,14 @@ from .pipeline import _execute, verify
 
 _STEPS = ("canonicalize", "cse", "loop-invariant-code-motion")
 _ARMS = {**{step: (step,) for step in _STEPS}, "combined": _STEPS}
-_CALL = re.compile(r"(?:func\.)?call\s+@(py_\w+_\d+)\(")
-_ASSIGN = re.compile(r"^%[^=]+?\s*=\s*")
+
+
+def _site(call):
+    """The ``py_KIND_N`` symbol a printed call names, None for another callee."""
+    symbol = call.partition("@")[2].partition("(")[0]
+    kind, _, number = symbol.rpartition("_")
+    known = kind.startswith("py_") and symbol.isidentifier() and number.isdecimal()
+    return symbol if known else None
 
 
 def _profile(text):
@@ -32,16 +37,16 @@ def _profile(text):
             if regions:
                 depth -= regions.pop()
             continue
-        op = _ASSIGN.sub("", line)
-        if match := _CALL.match(op):
-            site = match[1]
+        op = line.partition("=")[2].lstrip() if line.startswith("%") else line
+        kind = op.split()[0].partition("(")[0]
+        if kind in ("call", "func.call"):
+            site = _site(op)
+            if site is None:
+                raise ValueError(f"unexpected structural call {op}")
             if site in sites:
                 raise ValueError(f"duplicated external operation {site}")
             sites[site] = depth
             continue
-        kind = op.split()[0].partition("(")[0]
-        if kind in ("call", "func.call"):
-            raise ValueError(f"unexpected structural call {op}")
         plumbing[depth, op if kind == "arith.constant" else kind] += 1
         if op.endswith("{"):
             loop = kind in ("scf.for", "scf.while")

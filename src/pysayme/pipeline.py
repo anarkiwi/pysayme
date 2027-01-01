@@ -1,7 +1,6 @@
 """Resident high-water marks of disjoint project call intervals in the peak survey."""
 
 import os
-import re
 import sys
 
 from tqdm import tqdm
@@ -11,7 +10,6 @@ from .peak_report import memory_size
 
 ENV = "PYSAYME_PEAK_RESIDENT"
 _PAGE = os.sysconf("SC_PAGE_SIZE")
-_HWM = re.compile(rb"^VmHWM:\s+(\d+)", re.MULTILINE)
 
 
 def _open(name, flags):
@@ -40,9 +38,10 @@ class Resident:
         """Read the kernel mark without opening files at every monitored call."""
         if self.status is not None:
             try:
-                match = _HWM.search(os.pread(self.status, _PAGE, 0))
-                if match:
-                    return int(match[1]) * 1024
+                status = b"\n" + os.pread(self.status, _PAGE, 0)
+                _, _, mark = status.partition(b"\nVmHWM:")
+                if mark:
+                    return int(mark.split(None, 1)[0]) * 1024
             except OSError:
                 self.close()
         return runtime.peak()

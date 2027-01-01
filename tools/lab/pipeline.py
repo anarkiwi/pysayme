@@ -1,7 +1,6 @@
 """Run bounded, typed MLIR experiments in a separate process."""
 
 from hashlib import sha256
-import re
 
 from llvm_irbridge import MLIR, execute, split_input
 
@@ -86,7 +85,7 @@ def _execute(functions, passes, executable):
     modules, elapsed = split_input(argv, functions.values())
     outputs = {}
     for text in modules:
-        symbols = re.findall(r"func\.func @(\w+)\(", text)
+        symbols = [s.partition("(")[0] for s in text.split("func.func @")[1:]]
         if len(symbols) != 1 or symbols[0] in outputs:
             raise ValueError("invalid MLIR output")
         outputs[symbols[0]] = text

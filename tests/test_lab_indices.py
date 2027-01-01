@@ -2,7 +2,6 @@
 
 import ast
 import os
-import re
 from textwrap import indent
 
 import pytest
@@ -129,5 +128,5 @@ def test_negative_dividend_folds_like_python():
     assert not reason
     outputs, _ = pipeline.run("index", {"probe": code}, ["canonicalize"], opt)
     result = outputs["probe"]
-    name = re.search(r"memref.store (%\w+),", result).group(1)
+    name = result.partition("memref.store ")[2].partition(",")[0]
     assert f"{name} = arith.constant {(-9)%4} : index" in result

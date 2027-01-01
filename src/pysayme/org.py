@@ -1,7 +1,6 @@
 """Advisory cross-repository groups of normalized Python bodies."""
 
 import json
-import re
 import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -124,10 +123,8 @@ def audit(args):
 
 def run(args):
     """Print ranked candidates, preserving every location in the JSON report."""
-    if (
-        not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", args.owner)
-        or min(args.top, args.min_shingles) < 1
-    ):
+    named = args.owner.isascii() and args.owner.replace("-", "0").isalnum()
+    if not named or args.owner.startswith("-") or min(args.top, args.min_shingles) < 1:
         print("Provide a GitHub owner and positive limits.", file=sys.stderr)
         return 2
     try:
