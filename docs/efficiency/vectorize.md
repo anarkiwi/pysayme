@@ -36,7 +36,8 @@ pysayme advise --profile out.prof   # ranked by measured time
 
 - Every function, method and nested function is its own scope, named by qualname; the
   module body is the scope `<module>`.
-- Only files importing an `array-libs` module produce vectorization findings.
+- NumPy findings require an import from `array-libs`. A pandas import
+  also enables the `GROW` check for repeated `pandas.concat` calls.
   The standalone command also counts unmatched `for` loops over unannotated
   parameters, including direct iteration, slices, `enumerate`, `zip` and
   `range(len(x))`. The count is informational. Annotate array parameters
@@ -210,6 +211,7 @@ the module only.
 | `SELECT` | `if c: out.append(e)` or `.append(i)`, `e` varying with the element; a filtered comprehension | `e[mask]` (`numpy.compress`); `np.flatnonzero(mask)`, shifted by a range's start |
 | `ARGEXT` | `if x > best: best = x` (any of `>`, `>=`, `<`, `<=`, either side), optionally `pos = i` | `if np.any(e > best): pos = int(np.nanargmax(e)); best = np.nanmax(e)` (`nanargmin`, `nanmin`): no update when nothing beats `best`, NaNs skipped, the first of equal extremes under `>` or `<` and the last under `>=` or `<=` |
 | `OUTER` | a perfect nest of `for` loops ([the broadcast rewrite](#nested-loops-the-broadcast-rewrite)); or an outer loop around one inner `MAP`, `REDUCE` or `STENCIL` loop and plain statements | the broadcast expression; or a hint to broadcast the outer index (`numpy.einsum`) |
+| `GROW` | `x = pd.concat([x, row])` in a loop when nothing else reads the intermediate frame | accumulate the pieces in order, then call `pd.concat` once and check dtypes and indexes |
 | `GROW` | `x = np.append(x, ...)` (or `concatenate`, `vstack`, `hstack`) in a loop over an array or a `range`, or a `while`, when nothing else in the loop reads `x` | collect the pieces in a list, `np.concatenate` once |
 | `DEMOTE` | builtin `sum`, `max`, `min`, `any`, `all`, `sorted` of an array | `A.sum()`, ..., `np.sort(A)` |
 | `MAPCALL` (likely) | a comprehension over an array whose element goes through a call that does not translate, with a cast of the element among its arguments | a Python call per element: give the callee an array-valued form |
@@ -321,9 +323,9 @@ the loop says without the dtype or the caller:
 src/m.py:10 lp STENCIL: `for i in range(len(x) - 1): out.append(x[i + 1] - x[i])` -> `out.extend(x[1:] - x[:-1])` (numpy.diff)
 ```
 
-Each finding is `path:line qualname IDIOM: \`source\` -> \`numpy form\` (numpy.target)`,
-and its key is `path:qualname -> numpy:target`. Findings are de-duplicated by key, so a
-function has one entry per numpy callable, whatever the line:
+Each finding names its source, suggested rewrite and target. The allowlist
+key is `path:qualname -> numpy:target` or `path:qualname -> pandas:concat`.
+Findings are deduplicated by key, with one entry per target per function.
 
 ```toml
 [tool.pysayme.allow]
@@ -344,7 +346,7 @@ With both kinds of entry, gate with `vectorize = true` (or `check --vectorize`).
 | `vectorize-min-trip` | `64` | smallest literal loop length, array literal or nest product considered; `advise` uses it too |
 | `vectorize-confidence` | `"proved"` | `"likely"` adds `MAPCALL` and `TOLIST` |
 | `vectorize-exclude` | the test globs above | files `vectorize` and `advise` skip |
-| `array-libs` | `["numpy", "scipy"]` | top-level modules whose calls make arrays, and one of which a file must import to be scanned |
+| `array-libs` | `["numpy", "scipy"]` | top-level modules whose calls make arrays and enable the NumPy checks |
 
 | Command | Flags |
 |---|---|
@@ -438,8 +440,9 @@ Cost is a static proxy:
 `ARRAY_RESCAN` charges one array pass per iteration. `MORPHOLOGY`
 multiplies that by the footprint's bounding area, or the number of active
 pixels for a cross. The kernel must meet `--min-trip` in those units.
-Variable dimensions require a measured call. Both findings use the
-caller-specific time when a single matching call site is available.
+Variable dimensions require a measured call. When several direct calls
+match the same profile edge, one finding names the lines sharing its
+total time. A shared count cannot establish the loop's trip count.
 Check that the base image is stable and that the proposed rectangle
 arithmetic preserves the required precision.
 
@@ -538,9 +541,16 @@ measured seconds directly, with unit gain and no loop weighting.
   preserves masked-array and sliced-result findings in its callers.
   NumPy and Numba are excluded from automatic inclusion suggestions.
 - `CALL_COST` identifies functions spending more than half their cumulative
-  time in direct built-ins, extensions or NumPy calls. It names the largest
-  contributor. A majority spent in masked-array operations gets the more
-  specific finding below.
+  time in direct built-ins, extensions or NumPy calls. When costs are split
+  across libraries and no single dependency dominates, the majority check
+  combines external calls, including compilation. The report lists up to
+  three contributors and excludes compilation from the recurring cost.
+- `JIT_COMPILE` separates calls to recognized Numba, JAX and PyTorch
+  compiler entry points. A new specialization can trigger another compilation.
+  Compare a warmed profile before estimating steady-state savings.
+- `THREAD_POOL` identifies executor coordination and waiting. It names
+  the submitted callables when PySayMe can resolve the pool in the caller.
+  Profile the workers separately to measure their execution time.
 - `MASKED_ARRAY` identifies a majority spent in direct NumPy masked-array
   or `nan*` calls. Check NaN handling and masks before sharing a validity mask.
 - `SLICED_RESULT` checks a timed result used through a slice or
@@ -561,7 +571,10 @@ measured seconds directly, with unit gain and no loop weighting.
 
 - `REDUCED_RESULT` flags a timed result used only for scalar
   summaries such as minimum and maximum, including bounds found through
-  `np.nonzero`, `np.where` or `np.argwhere`. It follows one direct
+  `np.nonzero`, `np.where` or `np.argwhere`. It also recognizes OpenCV
+  summaries such as `cv2.boundingRect`, `cv2.countNonZero` and `cv2.minMaxLoc`,
+  including inputs passed through `cv2.dilate` or `cv2.erode` positionally
+  or by `src=`. It follows one direct
   helper call, including module-level imports from another scanned file
   when the helper resolves uniquely. The same time floors as
   `SLICED_RESULT` apply. A cProfile file records time and call counts.

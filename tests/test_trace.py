@@ -2162,3 +2162,25 @@ def test_untraced_library_time_is_separate_from_repeats(tmp_path):
     assert timings[0]["seconds"] >= timings[1]["seconds"] > 0
     assert tr.analysis([path], top=1)["untraced"] == timings[:1]
     assert "library calls seen but not traced" in tr.report(path)
+
+
+def test_unkeyable_method_names_argument_in_gate_and_report(project, tmp_path):
+    class Processor:  # pylint: disable=too-few-public-methods
+        """A receiver without a value key."""
+
+        def run(self, value):
+            return value
+
+    project.Processor = Processor
+    project.named("Processor.run")
+    with tr.Trace() as trace:
+        receiver = Processor()
+        for _ in range(2):
+            assert receiver.run(1) == 1
+    found, occurred, notice = tr.judge(calls_of(trace))
+    assert not found and not occurred
+    assert "2 calls  proj:Processor.run  argument self" in notice
+    path = str(tmp_path / "trace.jsonl")
+    trace.dump(path)
+    assert notice in tr.report(path)
+    assert tr.analysis([path])["unkeyable_calls"][0]["argument"] == "self"

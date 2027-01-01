@@ -101,24 +101,28 @@ class _Opaque(Exception):
 
 
 class Finding(NamedTuple):
-    """One loop that numpy should replace."""
+    """One loop with an array or dataframe rewrite."""
 
     path: str
     line: int
     qualname: str
     idiom: str
-    target: str  # numpy callable, e.g. "cumsum"
+    target: str
     source: str  # the offending code, one line
-    after: str  # the numpy form
+    after: str
     tier: str = PROVED
 
+    @property
+    def qualified_target(self):
+        return self.target if self.target == "pandas.concat" else f"numpy.{self.target}"
+
     def key(self):
-        return f"{self.path}:{self.qualname} -> numpy:{self.target}"
+        return f"{self.path}:{self.qualname} -> {self.qualified_target.replace('.', ':', 1)}"
 
     def __str__(self):
         return (
             f"{self.path}:{self.line} {self.qualname} {self.idiom}: "
-            f"`{self.source}` -> `{self.after}` (numpy.{self.target})"
+            f"`{self.source}` -> `{self.after}` ({self.qualified_target})"
         )
 
 
@@ -410,6 +414,23 @@ def _assigned_name(stmt):
     ):
         return stmt.targets[0].id
     return None
+
+
+def _pandas_growth(call, name):
+    """A concat input sequence containing the accumulator once, as a whole."""
+    parts = (
+        call.args[0]
+        if call.args
+        else next((kw.value for kw in call.keywords if kw.arg == "objs"), None)
+    )
+    if not isinstance(parts, (ast.List, ast.Tuple)) or len(parts.elts) < 2:
+        return False
+    reads = [
+        node
+        for node in ast.walk(call)
+        if isinstance(node, ast.Name) and node.id == name
+    ]
+    return len(reads) == 1 and reads[0] in parts.elts
 
 
 def _appended(stmt):

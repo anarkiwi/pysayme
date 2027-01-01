@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import NamedTuple
 
-from . import churn, dataflow
+from . import churn, dataflow, naming
 from .passes import analysis
 from .vecexpr import SCALARS, _assigned_name, _dotted, _text
 
@@ -263,6 +263,7 @@ class _Edge(NamedTuple):
     name: str
     calls: int
     seconds: float
+    lines: tuple = ()
 
 
 def _call_name(name):
@@ -270,11 +271,13 @@ def _call_name(name):
         return name.split("'")[1]
     if name.startswith("<built-in "):
         return name.rstrip(">").split()[-1].split(".")[-1]
+    if name.startswith("<") and name.endswith(">") and name[1:-1].isidentifier():
+        return name[1:-1]
     return name
 
 
-def _edge_counts(scope, edges):
-    """Map the root read of an unambiguous direct call to its measured edge."""
+def _edge_counts(scope, edges, *, shared=False):
+    """Match one measured edge to direct uses, requiring a unique site for trips."""
     counts, sites = defaultdict(list), defaultdict(list)
     for (_, _, name), (calls, seconds) in edges.items():
         name = _call_name(name)
@@ -297,11 +300,17 @@ def _edge_counts(scope, edges):
             sites[name].append(
                 root if node in direct and isinstance(root, ast.Name) else None
             )
-    return {
-        roots[0]: counts[name][0]
-        for name, roots in sites.items()
-        if len(roots) == len(counts[name]) == 1 and roots[0] is not None
-    }
+    matches = {}
+    for name, roots in sites.items():
+        if len(counts[name]) != 1 or None in roots:
+            continue
+        edge = counts[name][0]
+        if len(roots) == 1:
+            matches[roots[0]] = edge
+        elif shared:
+            lines = tuple(sorted(root.lineno for root in roots))
+            matches.update(dict.fromkeys(roots, edge._replace(lines=lines)))
+    return matches
 
 
 def profile_loops(scope, edges, calls):
@@ -463,18 +472,44 @@ _REDUCTIONS = frozenset(
 )
 
 
+_CV_REDUCTIONS = frozenset(
+    "boundingRect countNonZero hasNonZero minMaxLoc mean meanStdDev sumElems moments norm "
+    "contourArea arcLength minAreaRect minEnclosingCircle".split()
+)
+_SUMMARIES = _REDUCTIONS | _CV_REDUCTIONS
+_SOURCE_KEYWORDS = {"cv2": {"src", "array", "image"}, "numpy": {"a"}}
+
+
+def _input_call(value, parents, scope):
+    """Resolve the primary input to a library call, including keyword spelling."""
+    arg = parents[value]
+    call = parents[arg] if isinstance(arg, ast.keyword) else arg
+    if isinstance(call, ast.Call):
+        full = scope.res(call.func) or ""
+        if call.args and call.args[0] is value:
+            return call, full, call.args[1:]
+        if (
+            not call.args
+            and isinstance(arg, ast.keyword)
+            and arg.arg in _SOURCE_KEYWORDS.get(full.partition(".")[0], ())
+        ):
+            return call, full, ()
+    return None, "", ()
+
+
 def _consumer(value, parents, scope):
-    """One array method or NumPy call whose first argument is the value."""
+    """One array method or library call operating on the result."""
     parent = parents[value]
     if isinstance(parent, ast.Attribute):
         call = parents[parent]
         if isinstance(call, ast.Call) and call.func is parent:
             return call, parent.attr, call.args
-    elif isinstance(parent, ast.Call) and parent.args and parent.args[0] is value:
-        full = scope.res(parent.func) or ""
-        if full.startswith("numpy."):
-            return parent, full.removeprefix("numpy."), parent.args[1:]
-    return None, None, ()
+    call, full, args = _input_call(value, parents, scope)
+    if full.startswith("numpy."):
+        return call, full.removeprefix("numpy."), args
+    if full.startswith("cv2.") and full[4:] in _CV_REDUCTIONS:
+        return call, full, args
+    return None, "", ()
 
 
 def _scalar_reduction(call, args, coordinates):
@@ -519,7 +554,11 @@ def _reduction(values, parents, uses, scope):
                 and not call.keywords
             ):
                 pending.append((call, op == "argwhere"))
-            elif op in _REDUCTIONS and _scalar_reduction(call, args, coordinates):
+            elif (
+                op.startswith("cv2.")
+                or op in _REDUCTIONS
+                and _scalar_reduction(call, args, coordinates)
+            ):
                 terminal = call
             else:
                 return None
@@ -539,14 +578,14 @@ def _transformed(value, parents, scope):
     """Follow array views and arithmetic with a scalar literal."""
     while True:
         parent = parents[value]
-        if isinstance(parent, ast.Call) and parent.args and parent.args[0] is value:
-            if scope.res(parent.func) in {
-                "numpy.asarray",
-                "numpy.asanyarray",
-                "numpy.rot90",
-            }:
-                value = parent
-                continue
+        call, full, args = _input_call(value, parents, scope)
+        if full in {"numpy.asarray", "numpy.asanyarray", "numpy.rot90"} or (
+            full in {"cv2.erode", "cv2.dilate"}
+            and len(args) <= 1
+            and all(k.arg not in {"dst", None} for k in call.keywords)
+        ):
+            value = call
+            continue
         if isinstance(parent, ast.BinOp) and isinstance(
             parent.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)
         ):
@@ -566,7 +605,7 @@ def _write_sites(scope):
     }
 
 
-def _rebound_crop(name, scope, parents, start=None):
+def _rebound_result(name, scope, parents, start=None):
     """Follow the incoming argument through unambiguous local view assignments."""
     graph = scope.graph()
     if not graph.complete or name in scope.shared:
@@ -588,7 +627,9 @@ def _rebound_crop(name, scope, parents, start=None):
         parent = parents[read]
         if _crop(read, parent, scope):
             return parent
-        if not (target := _assigned_name(parent)) or target in scope.shared:
+        if not (target := _assigned_name(parent)):
+            return _reduction([read], parents, {}, scope)
+        if target in scope.shared:
             break
         definition = writes.get(parent.targets[0])
         name = target
@@ -609,9 +650,9 @@ def result_helpers(scopes):
         if not any(
             isinstance(n, ast.Subscript)
             or isinstance(n, ast.Attribute)
-            and n.attr in _REDUCTIONS
+            and n.attr in _SUMMARIES
             or isinstance(n, ast.Name)
-            and scope.res(n).split(".")[-1] in _REDUCTIONS
+            and scope.res(n).split(".")[-1] in _SUMMARIES
             for n in scope.nodes()
         ):
             continue
@@ -631,7 +672,7 @@ def result_helpers(scopes):
                 or read
                 and isinstance(parents[read], ast.Assign)
             ):
-                window = _rebound_crop(param.arg, scope, parents)
+                window = _rebound_result(param.arg, scope, parents)
             if window is None:
                 window = _reduction(uses.get(param.arg, ()), parents, uses, scope)
             if window:
@@ -684,7 +725,7 @@ def _window(call, parents, uses, helpers, scope, qual):
         read = _single(uses, local)
         if read is None:
             if scope.binds[local] > 1:
-                return _rebound_crop(local, scope, parents, parents[value].targets[0])
+                return _rebound_result(local, scope, parents, parents[value].targets[0])
             return None
         assignment = parents[value]
         if (read.lineno, read.col_offset) < (
@@ -737,7 +778,7 @@ def _results(fn, scope, helpers, qual, external):
                 result = _reduction([call], parents, uses, scope)
             if isinstance(result, ast.Subscript):
                 groups["cropped"].append((call, result))
-            elif result and name not in SCALARS and name not in _REDUCTIONS:
+            elif result and name not in SCALARS and name not in _SUMMARIES:
                 groups["reduced"].append((call, result))
         for use, group in groups.items():
             call, result = group[0]
@@ -769,6 +810,8 @@ class Evidence:  # pylint: disable=too-few-public-methods
         self.deps = Counter()
         self.masked = 0.0
         self.calls_cost = Counter()
+        self.compilation = Counter()
+        self.pool = 0.0
         roots = [Path(os.path.abspath(cfg.base / root)) for root in cfg.roots]
         for (path, _, name), (count, seconds) in edges.items():
             dep = (
@@ -779,6 +822,17 @@ class Evidence:  # pylint: disable=too-few-public-methods
             if seconds and (path == "~" or path.endswith(".py")):
                 origin = dep or Path("native" if path == "~" else "project")
                 self.external[_call_name(name)].append((origin, seconds, count))
+            compiler = naming.COMPILERS.get(name)
+            if compiler and ("/" + path).endswith(
+                "/" + compiler.replace(".", "/") + ".py"
+            ):
+                self.compilation[compiler] += seconds
+                continue
+            if path.endswith(
+                ("/concurrent/futures/thread.py", "/concurrent/futures/_base.py")
+            ):
+                self.pool += seconds
+                continue
             if path == "~" or (dep and dep.name == "numpy"):
                 self.calls_cost[name] += seconds
             if dep and seconds:
@@ -811,8 +865,30 @@ class Evidence:  # pylint: disable=too-few-public-methods
             ),
         )
 
-    def extend(self, items, fn, scope, profile, helpers):
-        """Add non-loop findings and annotate all measured advice with heap traffic."""
+    def _costs(self, items, fn, profile, submissions):
+        half = self.total / 2
+        startup = self.compilation.total()
+        if startup:
+            items.append(
+                self._item(
+                    fn,
+                    "JIT_COMPILE",
+                    startup,
+                    "JIT compilation via " + ", ".join(self.compilation),
+                    "measure a warmed run separately from one-off compilation per specialization",
+                )
+            )
+        if self.pool and (submissions or self.pool > half):
+            target = ", ".join(sorted(submissions)) or "the submitted callable"
+            items.append(
+                self._item(
+                    fn,
+                    "THREAD_POOL",
+                    self.pool,
+                    "executor coordination or waiting",
+                    f"profile {target} in the worker to measure its own execution time",
+                )
+            )
         for dep, seconds in self.deps.most_common(1):
             if (
                 dep.name not in {"numpy", "numba"}
@@ -852,6 +928,33 @@ class Evidence:  # pylint: disable=too-few-public-methods
                     "check for repeated inputs or opportunities to batch calls",
                 )
             )
+        else:
+            other = {
+                dep: cost for dep, cost in self.deps.items() if dep.name != "numpy"
+            }
+            combined = self.calls_cost.total() + sum(other.values())
+            if (
+                combined + startup > half
+                and combined
+                and max(other.values(), default=0) <= half
+            ):
+                parts = Counter(self.calls_cost)
+                for dep, cost in other.items():
+                    parts[dep.name] += cost
+                detail = ", ".join(f"{n} {t:.3g}s" for n, t in parts.most_common(3))
+                items.append(
+                    self._item(
+                        fn,
+                        "CALL_COST",
+                        combined,
+                        f"external calls ({detail})",
+                        "profile the largest contributors separately and check for repeated work",
+                    )
+                )
+
+    def extend(self, items, fn, scope, profile, helpers, submissions):
+        """Add non-loop findings and annotate all measured advice with heap traffic."""
+        self._costs(items, fn, profile, submissions)
         if any(
             len(matches) == 1 and matches[0][1] >= MIN_SLICE_SECONDS
             for matches in self.external.values()

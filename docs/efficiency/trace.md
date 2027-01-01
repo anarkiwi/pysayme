@@ -6,6 +6,13 @@ of it is copied. The trace gate finds that by running the project's tests and re
 what they compute. It is opt-in: a trace digests every traced array in full and slows the
 run it measures.
 
+When a monitoring slot is available, `check --trace` and `trace report` also
+list unwrapped project functions called directly from project or test code
+more than once across the run. The list ranks candidates for `trace-pure`
+by inclusive seconds. Nested calls overlap. Check that each function is
+pure in its arguments before adding it. Call counts alone cannot establish
+that inputs match and never fail the gate.
+
 ## Discover test helpers and resource costs
 
 Run `pytest -p pysayme.discovery` on representative tests. This separate advisory
@@ -187,7 +194,7 @@ notice with its most frequent keys. `trace-tests = true` gates them as well.
 
 Notices never fail a run:
 
-- test-driven repeats left out, as above;
+- test-driven repeats left out, with seconds spent on the extra calls, as above;
 - many repeats: up to 10 keys whose repeats are under `trace-min-bytes` but number at least
   100, most first, with their time share (a small solve repeated thousands of times can
   cost more than one large one); a key whose shared function is test code is left out of
@@ -245,7 +252,10 @@ without result dtype information keep the libraries separate.
 An argument that has no value to read (an object with only a default `repr`, an object
 array, a device tensor whose `__array__` cannot copy to the host) makes the whole call
 **unkeyable**: it is counted, and left out of duplicates and siblings, so it can neither
-hide a repeat nor invent one.
+hide a repeat nor invent one. The gate and report group excluded calls by
+operation and the first argument that failed to key, such as `self`, and show
+a sample call site. The JSON report includes these groups in `unkeyable_calls`
+and the project function candidates in `projects`.
 
 Arguments are keyed *before* the call, so a function that overwrites its input is keyed by
 what it was given, and the hashing is not part of the call's time. `out`, `overwrite_*`,

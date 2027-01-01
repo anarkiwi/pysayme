@@ -341,6 +341,8 @@ class _Advisor:
         self.fields = fields
         self.measured = measured
         self.out, self.marked = [], {}
+        self.submissions = set()
+        self.shared_edges = set()
         self.iterations = scope.iterations()
         self.trips, self.timings = hotspots.profile_loops(
             scope, ctx.get("edges"), measured and measured[2]
@@ -548,6 +550,14 @@ class _Advisor:
             elif edge:
                 score = 10 * math.log10(1 + edge.seconds * 1000)
                 why += f"; measured {edge.seconds:.3g}s over {edge.calls} calls to {edge.name}"
+                if edge.lines:
+                    if edge.name in self.shared_edges:
+                        return
+                    self.shared_edges.add(edge.name)
+                    lines = ", ".join(map(str, edge.lines))
+                    why += (
+                        f", shared across {len(edge.lines)} call sites on lines {lines}"
+                    )
             else:
                 total, own, calls = self.measured
                 seconds = total if kind in CUMULATIVE_KINDS else own
@@ -591,7 +601,7 @@ class _Advisor:
                 "VECTORIZE",
                 cost,
                 f"{found.idiom}, ~{trip} array elements",
-                f"{found.after}  (numpy.{found.target})",
+                f"{found.after}  ({found.qualified_target})",
             )
             return "reported"
         targets = _names(node.target) if isinstance(node, ast.For) else set()
@@ -707,7 +717,7 @@ class _Advisor:
     # -- algorithmic patterns -----------------------------------------------------
     @analysis
     def _direct_edges(self):
-        return hotspots._edge_counts(self.sc, self.ctx["edges"])
+        return hotspots._edge_counts(self.sc, self.ctx["edges"], shared=True)
 
     def _array_work(self, node, chain, stored, trip):
         root = node.func
@@ -1003,6 +1013,8 @@ class _Gil:
 
     def submission(self, call, target, fan, pool):
         """GIL_THREADS or NOGIL_MISSING for callable `target` run `fan` times by `pool`."""
+        if self.adv.measured:
+            self.adv.submissions.add(_text(target))
         name, fn = self.target(target)
         if fn is None:
             return
@@ -1228,10 +1240,11 @@ def trace_loops(
         if fn is not None and hasattr(profile, "observe"):
             profile.observe(rel, qual, fn, measured)
         ctx["edges"] = profile.edges(*key) if measured else {}
-        items = _Advisor(sc, rel, qual, ctx, measured, fields.get(fn, ())).run()
+        advisor = _Advisor(sc, rel, qual, ctx, measured, fields.get(fn, ()))
+        items = advisor.run()
         if measured and fn is not None:
             evidence = hotspots.Evidence(rel, qual, measured, ctx["edges"], cfg)
-            evidence.extend(items, fn, sc, profile, helpers)
+            evidence.extend(items, fn, sc, profile, helpers, advisor.submissions)
         if measured and hasattr(profile, "locations"):
             profile.bind(key, (rel, qual))
         out += items

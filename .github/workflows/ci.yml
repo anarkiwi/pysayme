@@ -94,6 +94,8 @@ jobs:
       - run: uv sync --group dev --group arrays
       - run: uv run pytest --durations=10 --cov-report=json
       - run: uv run python tools/coverage_floor.py
+      - name: Exercise real OpenCV and pandas profiles
+        run: uv run --with opencv-python-headless==5.1.0.95 --with pandas==3.1.2 pytest -n auto --dist=worksteal --no-cov tests/test_profile_benchmark.py
 
   build:
     runs-on: ubuntu-latest

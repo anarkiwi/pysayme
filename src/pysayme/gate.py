@@ -446,14 +446,14 @@ def _partial(result, deselected):
     return result
 
 
-def check_trace(cfg, calls, deselected=0):
+def check_trace(cfg, calls, deselected=0, projects=None):
     """Result of a traced run's `calls`: repeats on at least ``trace-min-bytes`` of
     input (`trace.judge`), test-driven ones only with ``trace-tests``, against the
     ``repeat:`` allowlist entries. An entry is stale when its key repeated nowhere in
     the run, at any size; when `deselected` tests did not run (``-k``, ``-m``, a
     pytest-split group), it is only a notice. The rest of the judgement is notices."""
     found, occurred, info = trace.judge(
-        calls, cfg.trace_min_bytes, cfg.wide, cfg.trace_tests
+        calls, cfg.trace_min_bytes, cfg.wide, cfg.trace_tests, projects
     )
     allow = {k: v for k, v in cfg.allow.items() if claims.repeat(k)}
     result = _verdict(
