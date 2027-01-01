@@ -4,18 +4,23 @@ should not count and what must not break the traced code are not."""
 # One file for one module, so that its fixtures are shared.
 # pylint: disable=too-many-lines
 
+import abc
+import collections
 import dataclasses
+import datetime
 import functools
 import importlib.abc
 import importlib.machinery
 import importlib.util
 import json
+import logging
 import runpy
 import os
 import sys
 import threading
 import time
 import types
+import typing
 import warnings
 from pathlib import Path
 
@@ -989,6 +994,12 @@ def test_importing_what_the_settings_name_on_demand_is_not_a_call_either(
         assert trace.patch_all() == []  # the plugin's post-collection pass
         assert "eager_pure" in sys.modules
         assert not trace.calls
+        module = importlib.import_module("eager_pure")
+        lock = threading.Lock()
+        for _ in range(2):
+            assert module.fn(lock) is lock
+    assert [call.op for call in trace.calls] == ["eager_pure:fn"] * 2
+    assert all(call.unkeyable for call in trace.calls)
 
 
 def test_importing_project_code_is_work_and_is_recorded(monkeypatch, tmp_path):
@@ -2165,8 +2176,13 @@ def test_untraced_library_time_is_separate_from_repeats(tmp_path):
 
 
 def test_unkeyable_method_names_argument_in_gate_and_report(project, tmp_path):
+    tr.use(Path(__file__).resolve().parents[1] / "pyproject.toml")
+
     class Processor:  # pylint: disable=too-few-public-methods
-        """A receiver without a value key."""
+        """A receiver with an opaque attribute."""
+
+        def __init__(self):
+            self.lock = threading.Lock()
 
         def run(self, value):
             return value
@@ -2179,11 +2195,13 @@ def test_unkeyable_method_names_argument_in_gate_and_report(project, tmp_path):
             assert receiver.run(1) == 1
     found, occurred, notice = tr.judge(calls_of(trace))
     assert not found and not occurred
-    assert "2 calls  proj:Processor.run  argument self" in notice
+    kind = type(receiver.lock)
+    detail = f"self.lock ({kind.__module__}.{kind.__name__})"
+    assert f"2 calls  proj:Processor.run  argument {detail}" in notice
     path = str(tmp_path / "trace.jsonl")
     trace.dump(path)
     assert notice in tr.report(path)
-    assert tr.analysis([path])["unkeyable_calls"][0]["argument"] == "self"
+    assert tr.analysis([path])["unkeyable_calls"][0]["argument"] == detail
 
 
 def test_project_method_keys_include_slots_and_instance_arrays(project):
@@ -2218,7 +2236,9 @@ def test_project_method_keys_include_slots_and_instance_arrays(project):
         receiver.run()
     assert duplicates_of(trace) == {("proj:ArrayProcessor.run", 2)}
     assert [call.nbytes for call in trace.calls[:4]] == [receiver.values.nbytes] * 4
-    assert [call.unkeyable_argument for call in trace.calls[4:]] == ["self", "self"]
+    cycle, invalid = trace.calls[4:]
+    assert cycle.unkeyable_argument.startswith("self.loop.")
+    assert invalid.unkeyable_argument == f"self ({__name__}.ArrayProcessor)"
 
 
 def test_unkeyable_outer_keeps_nested_repeats(project, tmp_path):
@@ -2247,3 +2267,53 @@ def test_unkeyable_outer_keeps_nested_repeats(project, tmp_path):
             Plain().outer(np.arange(10, dtype=np.int32))
     assert duplicates_of(trace) == {("proj:Plain.outer", 2)}
     assert len(trace.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda n: logging.Logger(str(n)),
+        lambda n: {n, "x"},
+        lambda n: frozenset((n, "x")),
+        lambda n: datetime.datetime(2026, 1, 1, fold=n),
+        lambda n: functools.partial(pow, 2, exp=n),
+        lambda n: [n].count,
+        lambda n: collections.UserDict(a=n),
+        lambda n: collections.UserDict({n: np.arange(3, dtype=np.int32)}),
+    ],
+)
+def test_trace_common_values(project, make):
+    project.named("use").use = lambda value: 0
+    with tr.Trace() as trace:
+        project.use(make(0))
+        project.use(make(1))
+        project.use(make(0))
+    assert not any(call.unkeyable for call in trace.calls)
+    assert duplicates_of(trace) == {("proj:use", 2)}
+
+
+def test_bound_methods_with_standard_bases(project):
+    tr.use(Path(__file__).resolve().parents[1] / "pyproject.toml")
+    item = typing.TypeVar("item")
+
+    class Interface(typing.Protocol):  # pylint: disable=too-few-public-methods
+        """Project protocol for processors."""
+
+        def run(self): ...
+
+    class Processor(
+        abc.ABC, Interface, typing.Generic[item]
+    ):  # pylint: disable=too-few-public-methods
+        """Generic implementation carrying instance state."""
+
+        def __init__(self, value):
+            self.value = value
+
+        def run(self):
+            return self.value
+
+    project.named("use").use = lambda method: 0
+    with tr.Trace() as trace:
+        for n in (1, 2, 1):
+            project.use(Processor[int](n).run)
+    assert duplicates_of(trace) == {("proj:use", 2)}

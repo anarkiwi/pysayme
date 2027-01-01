@@ -240,8 +240,10 @@ A call is keyed by its signature, with defaults applied, so `fft(x, 8)`, `fft(x,
 - a function by module, qualified name and what it does, with the values its closure and
   defaults hold, so `lambda v: v * k` made with two values of `k` is two calls;
 - an array by a blake2b digest of its dtype, shape and bytes;
-- a list, tuple, dict or dataclass by what it holds;
-- an ordinary project instance by its class, stored attributes and slots. Cycles and state nested beyond six levels are unkeyable.
+- a logger by name and a date, time or datetime by its value;
+- a partial by its function and bound arguments, a method by its function and receiver;
+- a list, tuple, mapping or dataclass by what it holds, a set or frozenset by its members independent of order;
+- an ordinary project instance by its class, stored attributes and slots. Standard bases `abc.ABC`, `typing.Generic` and `typing.Protocol` are supported. Cycles and state nested beyond six levels are unkeyable.
 
 Corresponding NumPy and SciPy FFTs can share a duplicate group. For example,
 `numpy.fft.rfft(a=x)` and `scipy.fft.rfft(x, norm="backward")` match when
@@ -255,8 +257,8 @@ An argument that has no value to read (an opaque library object, an object
 array, a device tensor whose `__array__` cannot copy to the host) makes the whole call
 **unkeyable**: it is counted, and left out of duplicates and siblings, so it can neither
 hide a repeat nor invent one. The gate and report group excluded calls by
-operation and the first argument that failed to key, such as `self`, and show
-a sample call site. The JSON report includes these groups in `unkeyable_calls`
+operation and the path and type of the first value that failed to key, such as
+`self.lock (_thread.lock)`, and show a sample call site. The JSON report includes these groups in `unkeyable_calls`
 and the project function candidates in `projects`.
 
 Arguments are keyed *before* the call, so a function that overwrites its input is keyed by
